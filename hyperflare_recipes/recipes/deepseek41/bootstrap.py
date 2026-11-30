@@ -104,10 +104,12 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
         ipc=core_storage.peer_storage)
 
 
-def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None, **kwargs):
+def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
+                   logit_slice=None, backbone=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
-    return PreparedDraft(*args, vocabulary_runtime=runtime, **kwargs)
+    return PreparedDraft(*args, vocabulary_runtime=runtime,
+                         logit_slice=logit_slice, backbone=backbone, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
@@ -329,6 +331,13 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
 
+def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
+    budget = packed_tokens - batch
+    if batch <= 1:
+        return min(max_drafts, budget)
+    return min(max_drafts, budget, (2 * budget + batch - 1) // batch + 1)
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device):
     if speculation is None:
@@ -358,7 +367,21 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                 proposal_only=True)
             source.prepare()
-            proposals[batch] = source
+            proposals[(batch, depth)] = source
+        if not config.is_dfly2:
+            needed_proposals = {
+                (batch, _packed_proposal_depth(batch, packed_tokens, config.draft_tokens))
+                for batch, packed_tokens in config.packed_speculative_shapes
+            }
+            for batch, eff_drafts in sorted(needed_proposals, reverse=True):
+                if (batch, eff_drafts) in proposals:
+                    continue
+                name = f"proposal{batch}x{eff_drafts + 1}"
+                backbone = getattr(proposals[(batch, config.draft_tokens)], "draft", None)
+                source = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
+                    proposal_only=True, draft_backbone=backbone)
+                source.prepare()
+                proposals[(batch, eff_drafts)] = source
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
@@ -371,11 +394,16 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         target = PreparedParallelDraftRound(speculation, batch, logical_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens)
         target.prepare()
-        name = f"packed-speculative{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
-        forward = PreparedPackedSpeculativeRound(proposals[batch], target, prefix_limits, confidence.device_view,
+        eff_drafts = (
+            config.draft_tokens
+            if config.is_dfly2
+            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+        )
+        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
             name=name)
         add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=config.draft_tokens)
+            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     return confidence
 
 

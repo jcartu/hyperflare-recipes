@@ -284,3 +284,231 @@ def test_ratio_two_compressor_commit_updates_even_pending_rows_and_preserves_ina
     assert torch.equal(pool.region("layer2.pending_values")[1], values[1])
     assert torch.equal(pool.region("layer2.pending_gates")[1], gates[1])
     assert pool.region("layer2.pending_values")[2:].eq(42).all()
+
+
+def test_packed_proposal_depth_across_batches_and_budgets():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _packed_proposal_depth
+
+    for max_drafts in (5, 7):
+        for batch in (1, 2, 4, 6, 8, 12, 16, 24, 32):
+            upper = min(128, batch * max_drafts + batch)
+            for packed_tokens in range(batch + 1, upper + 1):
+                depth = _packed_proposal_depth(batch, packed_tokens, max_drafts)
+                assert 1 <= depth <= max_drafts
+                assert depth <= packed_tokens - batch
+    assert _packed_proposal_depth(1, 2, 5) == 1
+    assert _packed_proposal_depth(1, 6, 5) == 5
+    assert _packed_proposal_depth(4, 5, 5) == 1
+    assert _packed_proposal_depth(4, 12, 5) == 5
+    assert _packed_proposal_depth(32, 64, 5) == 3
+    assert _packed_proposal_depth(32, 128, 7) == 7
+
+
+def test_prepared_draft_logit_slice_reuses_backbone_and_matches_full_block(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.deepseek41 import dspark
+
+    batch, block, hidden_dim, vocab = 2, 8, 4, 6
+    embedding_table = (torch.arange(16 * hidden_dim, dtype=torch.float32).view(16, hidden_dim) + 1) / 16
+    norm_weight = torch.tensor([1., 1.5, 2., 2.5], dtype=torch.bfloat16)
+    head_weight = (torch.arange(vocab * hidden_dim, dtype=torch.float32).view(vocab, hidden_dim) - 8) / 16
+
+    layer_builds = []
+    link_calls = []
+    window_func_calls = []
+    head_calls = []
+
+    class FakeEmbedding:
+        def __init__(self, weight, token_ids, out, *, num_rows, session, name):
+            self.weight = weight
+
+        def functional(self, *, session, dynamic_inputs):
+            return self
+
+        def __call__(self, *, token_ids, num_rows):
+            return self.weight[token_ids]
+
+    class FakeWindowMetadata:
+        def __init__(self, metadata, *, mode, tokens, page_size, width):
+            self.metadata = metadata
+
+        def functional(self):
+            window_func_calls.append(True)
+            return self
+
+        def __call__(self, metadata):
+            return "indices"
+
+    class FakeLayer:
+        def __init__(self, idx, *args, **kwargs):
+            layer_builds.append(idx)
+
+        def __call__(self, incoming, pre_mix, metadata, indices, selection):
+            # Distinct per-token shift across all 8 block positions.
+            shifted = (incoming[0].float() + 0.125).bfloat16()
+            return (shifted,), pre_mix, None, selection
+
+    class FakeHead:
+        def __init__(self, source, weight, local_out, out, **kwargs):
+            self.rows = source.shape[0]
+            self.weight = weight
+            self.name = kwargs["name"]
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, hidden):
+            assert hidden.shape[0] == self.rows
+            head_calls.append((self.name, hidden.shape[0]))
+            return torch.nn.functional.linear(hidden.float(), self.weight.float()).bfloat16()
+
+    monkeypatch.setattr(dspark, "PreparedEmbedding", FakeEmbedding)
+    monkeypatch.setattr(dspark, "Rotary", lambda cfg, dev: "rotary")
+    monkeypatch.setattr(dspark, "AttentionIndices", FakeWindowMetadata)
+    monkeypatch.setattr(dspark, "PreparedLayer", FakeLayer)
+    monkeypatch.setattr(dspark, "_link_fused_mhc_layers", lambda layers: link_calls.append(len(layers)))
+    monkeypatch.setattr(dspark, "PreparedVocabularyProjection", FakeHead)
+    monkeypatch.setattr(dspark, "register_finalizer", lambda session, fn: None)
+
+    weights = SimpleNamespace(
+        embedding=embedding_table.bfloat16(),
+        head=head_weight.bfloat16(),
+        shard=SimpleNamespace(rank=0, world_size=1),
+        config=SimpleNamespace(text={"rms_norm_eps": 1e-5}),
+        draft=SimpleNamespace(layers=[object(), object()], draft_head=None, norm=norm_weight),
+    )
+    scratch = SimpleNamespace(
+        embedding=torch.empty((batch * block, hidden_dim), dtype=torch.bfloat16),
+        hidden=torch.empty((batch * block, hidden_dim), dtype=torch.bfloat16),
+        local_logits=torch.empty((batch * block, vocab), dtype=torch.bfloat16),
+        logits=torch.empty((batch * block, vocab), dtype=torch.bfloat16),
+    )
+    metadata = Metadata.allocate(batch * block, batch, 4, "cpu", samples=batch * block)
+
+    backbone = dspark.PreparedDraft(
+        weights, scratch, metadata, pool=None, runtime=None, vocabulary_runtime=None,
+        coordinator=None, session=None, name="proposal2x9.draft", workspace=None,
+    )
+    assert layer_builds == [0, 1]
+    assert link_calls == [2]
+    assert window_func_calls == [True]
+    assert backbone.logit_pre_sliced is False
+    assert backbone.logit_shape == (batch * block, vocab)
+
+    sliced = dspark.PreparedDraft(
+        weights, scratch, metadata, pool=None, runtime=None, vocabulary_runtime=None,
+        coordinator=None, session=None, name="proposal2x4.draft", workspace=None,
+        logit_slice=(1, 4), backbone=backbone,
+    )
+    assert layer_builds == [0, 1]
+    assert link_calls == [2]
+    assert window_func_calls == [True]
+    assert sliced.embedding is backbone.embedding
+    assert sliced.window_metadata is backbone.window_metadata
+    assert sliced.layers is backbone.layers
+    assert sliced.logit_pre_sliced is True
+    assert sliced.head_hidden_shape == (batch * block, hidden_dim)
+    assert sliced.logit_shape == (batch * 3, vocab)
+    assert sliced.local_logit_shape == (batch * 3, vocab)
+
+    tokens = torch.arange(batch * block, dtype=torch.int64).view(batch, block)
+    run_meta = Metadata.pack(
+        torch.zeros(batch, dtype=torch.int64),
+        torch.full((batch,), block, dtype=torch.int32),
+        torch.arange(batch, dtype=torch.int64),
+        torch.zeros((batch, 4), dtype=torch.int32),
+        tokens,
+        torch.tensor([batch], dtype=torch.int32),
+        token_capacity=batch * block,
+        sample_count=batch * block,
+    )
+    full_logits, _, full_features = backbone(run_meta)
+    slice_logits, _, slice_features = sliced(run_meta)
+    assert slice_features["head_hidden"].shape == (batch, block, hidden_dim)
+    assert torch.equal(slice_features["head_hidden"], full_features["head_hidden"])
+    assert head_calls == [("proposal2x9.draft.head", batch * block), ("proposal2x4.draft.head", batch * 3)]
+    assert torch.equal(slice_logits.view(batch, 3, vocab), full_logits.view(batch, block, vocab)[:, 1:4])
+
+    for bad_slice in ((-1, 2), (3, 3), (2, block + 1)):
+        with pytest.raises(ValueError, match="logit_slice"):
+            dspark.PreparedDraft(
+                weights, scratch, metadata, pool=None, runtime=None, vocabulary_runtime=None,
+                coordinator=None, session=None, name="bad.draft", workspace=None,
+                logit_slice=bad_slice, backbone=backbone,
+            )
+
+
+def test_parallel_draft_accepts_param_and_pre_sliced_logit_indexing():
+    from functools import partial
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound, _draft_accepts_param
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _prepare_draft
+    from hyperflare_recipes.recipes.deepseek41.dfly2 import PreparedDFly2Draft
+
+    dspark_factory = partial(_prepare_draft, draft_vocabulary_runtime=None, mla_compute_mode="auto")
+    assert _draft_accepts_param(dspark_factory, "logit_slice") is True
+    assert _draft_accepts_param(dspark_factory, "backbone") is True
+    assert _draft_accepts_param(PreparedDFly2Draft, "logit_slice") is False
+    assert _draft_accepts_param(PreparedDFly2Draft, "backbone") is False
+
+    # Verify non-vocab-parallel propose() uses i (not i + logit_offset) when logit_pre_sliced is True.
+    requests = SimpleNamespace(
+        capacity=2, vocab_size=5, histogram=torch.zeros(2, 5, dtype=torch.int32),
+        consumed_tokens=torch.tensor([3, 7]), pending_token=torch.tensor([1, 2]),
+        generation=torch.tensor([4, 5]), seed=torch.tensor([101, 102], dtype=torch.int64),
+    )
+    inputs = SimpleNamespace(
+        row_slot_ids=torch.tensor([0, 1], dtype=torch.int32),
+        query_lengths=torch.tensor([3, 3], dtype=torch.int32),
+        request_state_rows=torch.tensor([[1], [2]]),
+        page_tables=torch.tensor([[0], [1]], dtype=torch.int32),
+        live_rows=torch.tensor([2], dtype=torch.int32),
+    )
+    owner = SimpleNamespace(
+        requests=requests, inputs=inputs, block_size=8, logit_offset=1,
+        weights=SimpleNamespace(config=SimpleNamespace(draft=SimpleNamespace(noise_token=4))),
+        generation=torch.tensor([4, 5]), offset=torch.tensor([0, 0]),
+    )
+    operation = object.__new__(PreparedParallelDraftRound)
+    operation.owner, operation.batch, operation.width = owner, 2, 3
+    operation.generate_proposals, operation.vocabulary_parallel = True, False
+    operation.validator = SimpleNamespace(
+        validate=lambda: (torch.zeros(1, 5), torch.tensor([True, True])),
+        begin=lambda totals, present: SimpleNamespace(lengths=torch.tensor([1, 1])),
+    )
+    operation.validation = lambda values: values
+    pre_sliced_logits = torch.arange(2 * 2 * 5, dtype=torch.bfloat16).view(2, 2, 5)
+
+    class PreSlicedDraft:
+        logit_pre_sliced = True
+
+        def __call__(self, metadata):
+            return pre_sliced_logits.view(4, 5), None, {"head_hidden": torch.zeros(2, 8, 4)}
+
+    seen_source_logits = []
+
+    class StepSampler:
+        has_source_logits = True
+        layout = {"probabilities": ((2, 1, 5), torch.float32), "valid": ((2, 1), torch.bool)}
+
+        def __init__(self, idx):
+            self.idx = idx
+
+        def run(self, scratch, logits, *, source_logits, shortlist_ids, candidates, seed, offset, sampled):
+            seen_source_logits.append((self.idx, source_logits.clone()))
+            sampled.fill_(self.idx + 1)
+            scratch["valid"].fill_(True)
+            scratch["probabilities"].fill_(0.2)
+            return scratch["probabilities"]
+
+    operation.draft = PreSlicedDraft()
+    operation.operations = None, (StepSampler(0), StepSampler(1)), None, None
+    operation.shortlisted_selector = operation.selector = operation.markov = None
+    operation.full_proposal = operation.proposal_block = None
+    probabilities = torch.empty(2, 2, 5)
+    operation.propose(probabilities=probabilities)
+    assert len(seen_source_logits) == 2
+    assert torch.equal(seen_source_logits[0][1], pre_sliced_logits[:, 0])
+    assert torch.equal(seen_source_logits[1][1], pre_sliced_logits[:, 1])

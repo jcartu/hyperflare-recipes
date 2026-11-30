@@ -11,7 +11,11 @@ import pytest
 import torch
 
 from ignition.preparation.execution import GraphSignature
-from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _prepare_speculation_catalog
+from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    PreparationConfig,
+    _packed_proposal_depth,
+    _prepare_speculation_catalog,
+)
 
 
 @pytest.fixture
@@ -24,6 +28,7 @@ def register_catalog(monkeypatch):
         def __init__(self, owner, batch, width, name, **options):
             self.owner, self.batch, self.width, self.name = owner, batch, width, name
             self.options, self.prepared = options, False
+            self.draft = SimpleNamespace(tag=(batch, width, name)) if options.get("proposal_only") else None
             constructed.append(self)
 
         def prepare(self):
@@ -76,8 +81,13 @@ def test_default_catalog_contains_only_packed_rounds_and_width_one_continuations
         assert signature.speculation_enabled
         if "speculative_prefix_limits" in signature.inputs:
             capacities[signature.batch_capacity].append(signature.packed_token_capacity)
-            assert signature.token_capacity == 6 and signature.draft_tokens == 5
-            assert signature.confidence_width == 5
+            expected_drafts = _packed_proposal_depth(
+                signature.batch_capacity, signature.packed_token_capacity, 5
+            )
+            assert signature.token_capacity == 6 and signature.draft_tokens == expected_drafts
+            assert signature.confidence_width == expected_drafts
+            assert forward.source.batch == signature.batch_capacity
+            assert forward.source.width == expected_drafts + 1
             assert "query_lengths" not in signature.inputs
             assert "speculative_prefix_limits" in signature.inputs
             assert forward.prefix_limits is buffers["speculative_prefix_limits"]
@@ -98,7 +108,19 @@ def test_default_catalog_contains_only_packed_rounds_and_width_one_continuations
     assert {s.batch_capacity for _, _, s in records if s.kind == "speculative"} == {1, 2, 4, 8, 16, 32}
     assert all(not name.startswith(("proposal", "verification")) for name, _, _ in records)
     proposals = [round for round in constructed if round.options.get("proposal_only")]
-    assert len(proposals) == 6 and all(round.width == 6 and round.prepared for round in proposals)
+    packed_batches = {batch for batch, _ in config.packed_speculative_shapes}
+    expected_proposal_pairs = {
+        (batch, _packed_proposal_depth(batch, packed_tokens, 5))
+        for batch, packed_tokens in config.packed_speculative_shapes
+    } | {(batch, 5) for batch in packed_batches}
+    assert {(round.batch, round.width - 1) for round in proposals} == expected_proposal_pairs
+    assert len(proposals) == len(expected_proposal_pairs) and all(round.prepared for round in proposals)
+    full_drafts = {round.batch: round.draft for round in proposals if round.width == 6}
+    for round in proposals:
+        if round.width < 6:
+            assert round.options.get("draft_backbone") is full_drafts[round.batch]
+        else:
+            assert "draft_backbone" not in round.options
     assert hosts == [("proposal_confidence", (2, 32, 5), torch.float32)]
     assert storage is None
 
