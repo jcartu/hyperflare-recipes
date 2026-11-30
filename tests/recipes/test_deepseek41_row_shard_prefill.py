@@ -3,7 +3,7 @@
 
 """DeepSeek V4.1 PCIe row-sharded encoder prefill eligibility, shard clamping, and Engram selection."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from types import SimpleNamespace
 
@@ -1659,3 +1659,366 @@ def test_prepared_decoder_boundary_roce_encoder_only_and_terminal():
     assert c_out.shape == (128, 4, 4) and torch.all(c_out == 2.5)
     assert n_out.shape == (128, 5120)
     assert attn_mix.shape == (128, 4) and torch.all(attn_mix == 0.5)
+
+
+def test_prepared_decoder_hoists_roce_shard_attention_inputs_and_image_mask(monkeypatch):
+    from hyperflare_recipes.components import collectives as recipe_collectives
+    from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention, decoder as ds_decoder
+
+    tokens, world = 512, 4
+    shard_tokens = tokens // world
+    monkeypatch.setattr(recipe_collectives, "_roce", lambda rt: isinstance(rt, _FakeRoceRuntime))
+    monkeypatch.setattr(
+        recipe_collectives,
+        "row_shard_surfaces",
+        lambda rt: isinstance(rt, _FakeRoceRuntime)
+        and hasattr(rt, "should_reduce_scatter")
+        and hasattr(rt, "should_gather_shards"),
+    )
+    monkeypatch.setattr(ds_decoder, "row_shard_surfaces", recipe_collectives.row_shard_surfaces)
+
+    recorded_calls = []
+
+    class FakeIndices:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self):
+            return self
+
+        def __call__(self, metadata, **kwargs):
+            r1 = ds_attention.CompressionGeometry(
+                slots=torch.arange(tokens, dtype=torch.int64),
+                lengths=torch.arange(1, tokens + 1, dtype=torch.int32),
+                index_lengths=torch.arange(1, tokens + 1, dtype=torch.int32).clamp(max=512),
+                active_width=torch.tensor([tokens], dtype=torch.int32),
+                position=torch.arange(tokens, dtype=torch.int64),
+            )
+            r2 = ds_attention.CompressionGeometry(
+                slots=torch.arange(tokens, dtype=torch.int64) // 2,
+                lengths=(torch.arange(1, tokens + 1, dtype=torch.int32) // 2),
+                index_lengths=(torch.arange(1, tokens + 1, dtype=torch.int32) // 2).clamp(max=512),
+                active_width=torch.tensor([tokens // 2], dtype=torch.int32),
+                position=torch.arange(tokens, dtype=torch.int64),
+            )
+            return ds_attention.AttentionGeometry(
+                window_slots=torch.arange(tokens, dtype=torch.int64),
+                window_indices=torch.arange(tokens * 4, dtype=torch.int32).view(tokens, 4),
+                window_lengths=torch.arange(tokens, dtype=torch.int32),
+                window_page_size=128 + tokens,
+                position=torch.arange(tokens, dtype=torch.int64),
+                ratios={1: r1, 2: r2},
+                angles={
+                    (False, 0): torch.arange(tokens * 64, dtype=torch.float32).view(tokens, 64),
+                    (True, 0): (torch.arange(tokens * 64, dtype=torch.float32).view(tokens, 64) + 1000.0),
+                    (True, 2): (torch.arange(tokens * 64, dtype=torch.float32).view(tokens, 64) + 2000.0),
+                },
+            )
+
+    class FakeLayer:
+        def __init__(self, index, *args, **kwargs):
+            self.index = index
+            self.has_image_mask = True
+            self.row_shard_dma = kwargs["row_shard_dma"]
+            self.row_shard_roce = kwargs["row_shard_roce"]
+            self.row_shard_attn = kwargs["row_shard_attn"]
+            self.boundary = kwargs["boundary"]
+            self.attention = SimpleNamespace(
+                selectors=[object()],
+                plans=lambda: (),
+                use_request_page_table=(index == 2),
+            )
+            self.post = None if kwargs["defer_post"] else object()
+
+        def __call__(self, incoming, pre_mix, metadata, indices, selection, **kwargs):
+            recorded_calls.append((self.index, kwargs.get("shard_inputs"), kwargs.get("image_mask")))
+            return incoming, pre_mix, f"rec{self.index}", selection
+
+    class FakeBoundary:
+        def __init__(self, index, layer, source, target, packing, pool, rotary, **kwargs):
+            self.packing = packing
+
+        def __call__(self, incoming, pre_mix, metadata, indices, indexer=None):
+            suffix = self.packing.begin(metadata)
+            zeros_4d = torch.zeros((128, 4, 5120), dtype=torch.bfloat16)
+            state = (
+                zeros_4d,
+                torch.zeros((128, 4), dtype=torch.float32),
+                torch.zeros((128, 4, 4), dtype=torch.float32),
+                torch.zeros((128, 5120), dtype=torch.bfloat16),
+            )
+            return suffix, state, torch.zeros((128, 4), dtype=torch.float32)
+
+    class FakeTableRequests:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __call__(self, md):
+            return "h"
+
+        def commit(self, *a):
+            pass
+
+    class FakeEmbedding:
+        def __init__(self, *a, **kw):
+            pass
+
+        def functional(self, **k):
+            return self
+
+        def __call__(self, **kw):
+            return torch.zeros((tokens, 5120), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(ds_decoder, "PreparedTableRequests", FakeTableRequests)
+    monkeypatch.setattr(ds_decoder, "PreparedEmbedding", FakeEmbedding)
+    monkeypatch.setattr(ds_decoder, "Rotary", lambda *a, **kw: None)
+    monkeypatch.setattr(ds_decoder, "AttentionIndices", FakeIndices)
+    monkeypatch.setattr(ds_decoder, "PreparedLayer", FakeLayer)
+    monkeypatch.setattr(ds_decoder, "PreparedDecoderBoundary", FakeBoundary)
+    monkeypatch.setattr(ds_decoder, "register_finalizer", lambda *a, **kw: None)
+    def fake_prepare_head(self, **kw):
+        self.compact_head = False
+        self.compact_logits = False
+        self.head = lambda h, **k: torch.zeros((1, 16))
+
+    monkeypatch.setattr(ds_decoder.PreparedDecoder, "_prepare_head", fake_prepare_head)
+
+    @dataclass(frozen=True)
+    class FakeLayerWeights:
+        engram: object
+        attention: dict
+
+    layers = tuple(FakeLayerWeights(engram=None, attention={"compressor": object()} if i == 2 else {}) for i in range(22))
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            decoder_start=20,
+            sources=(SimpleNamespace(layer=2),),
+            text={"compress_ratios": [0, 0, *([2] * 18), 1, 1], "rms_norm_eps": 1e-6},
+            draft=SimpleNamespace(target_layers=(21,)),
+        ),
+        draft=None,
+        layers=layers,
+        replicated_attention={i: {"q_b_full": object(), "output_full": object(), "sink_full": object()} for i in range(20)},
+        shard=TensorParallelShard(2, world),
+        embedding=torch.zeros((16, 5120), dtype=torch.bfloat16),
+        norm=torch.ones(5120, dtype=torch.bfloat16),
+        head=torch.zeros((16, 5120), dtype=torch.bfloat16),
+    )
+    scratch = SimpleNamespace(
+        embedding=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+        residual=torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16),
+        attention=SimpleNamespace(
+            output=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+            window_values=torch.zeros((tokens, 512), dtype=torch.bfloat16),
+        ),
+        attention_output=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+        attention_hc=SimpleNamespace(normalized=torch.zeros((tokens, 5120), dtype=torch.bfloat16)),
+        hidden=torch.zeros((128, 5120), dtype=torch.bfloat16),
+        local_logits=torch.zeros((128, 16), dtype=torch.float32),
+        logits=torch.zeros((128, 16), dtype=torch.float32),
+    )
+    metadata = Metadata.allocate(tokens, 1, 8, "cpu")
+    metadata.lengths.fill_(tokens)
+    metadata.live_counts.copy_(torch.tensor([tokens, 1], dtype=torch.int32))
+    metadata.token_ids[2 * shard_tokens + 7] = 130000
+    metadata.requests.copy_(torch.arange(tokens, dtype=torch.int64))
+    metadata = replace(metadata, token_page_table=torch.arange(tokens * 8, dtype=torch.int32).view(tokens, 8))
+
+    dec = ds_decoder.PreparedDecoder(
+        weights, None, scratch, metadata, None, mode="prefill",
+        runtime=_FakeRoceRuntime(world_size=world), vocabulary_runtime=None, coordinator=None,
+        session=None, name="roce_hoist", workspace=ScratchArena("cpu", overlap=True),
+        encoder_only=False, row_shard_prefill=True, row_shard_attention=True,
+    )
+    assert dec.row_shard_roce_attn is True
+
+    real_index_select = torch.index_select
+    index_select_calls = [0]
+
+    def counting_index_select(*args, **kwargs):
+        index_select_calls[0] += 1
+        return real_index_select(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "index_select", counting_index_select)
+    dec(metadata)
+    monkeypatch.setattr(torch, "index_select", real_index_select)
+
+    # 1 embedding + 2 window + 2 angles (only key[1]==0) + 2 ratio1 + 2 ratio2 + 1 page_table + 1 requests + 1 image_mask = 12 total (independent of 20 encoder layers!)
+    assert index_select_calls[0] == 12
+    enc_calls = [(idx, sh, im) for idx, sh, im in recorded_calls if idx < 20]
+    dec_calls = [(idx, sh, im) for idx, sh, im in recorded_calls if idx >= 20]
+    assert len(enc_calls) == 20 and len(dec_calls) == 2
+    first_sh = enc_calls[0][1]
+    first_im = enc_calls[0][2]
+    assert first_sh is not None
+    assert (True, 2) not in first_sh.angles
+    assert set(first_sh.angles) == {(False, 0), (True, 0)}
+    assert set(first_sh.index_lengths) == {1, 2}
+    assert set(first_sh.compressed_lengths) == {1, 2}
+    assert first_im.shape == (shard_tokens,) and bool(first_im[7]) and first_im.sum().item() == 1
+    assert all(sh is first_sh and im is first_im for _, sh, im in enc_calls)
+    assert all(sh is None and im.shape == (128,) for _, sh, im in dec_calls)
+
+
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize("use_req_table", [False, True])
+def test_prepared_attention_roce_consumes_hoisted_shard_inputs_with_zero_index_select(
+    monkeypatch, ratio, use_req_table
+):
+    from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention
+
+    if ratio == 0 and use_req_table:
+        return
+
+    tokens, world = 64, 4
+    shard_tokens = tokens // world
+    rank = 1
+    s0 = rank * shard_tokens
+    shard_rows = torch.arange(s0, s0 + shard_tokens, dtype=torch.int64)
+
+    attn = object.__new__(ds_attention.PreparedAttention)
+    attn.layer = 2
+    attn.mode = "prefill"
+    attn.ratio = ratio
+    attn.dfly_indexed = False
+    attn.use_compressed_rope = bool(ratio)
+    attn.eps = 1e-6
+    attn.owns_window_metadata = False
+    attn.shard_rows = shard_rows
+    attn.window_page_size = 128 + tokens
+    attn.window = torch.zeros((2, attn.window_page_size * 528), dtype=torch.uint8)
+    attn.projections = {
+        "qkv_a": lambda src: torch.cat((src[:, :1280], src[:, :512]), dim=1),
+    }
+    attn.fused_qkv_norm_rope = False
+    attn.norm_quant = None
+    attn.norm_quant_fused_kv_rope = False
+    attn.query_norm = lambda x: x
+    attn.window_norm = lambda x: x
+    attn.angles = SimpleNamespace(apply=lambda vals, ang: vals.add_(ang[:, :1].to(vals.dtype)))
+    attn.concurrent_query = None
+    attn._project_q_b_with_rope = lambda ql, ang, encoded_bases=None: (ql[:, :64] + ang[:, :64]).view(shard_tokens, 1, 64)
+    attn.window_gather = lambda wv: wv.repeat(world, 1)
+    attn.window_writer = lambda *a, **kw: None
+    class FakeGlobalKV:
+        def __init__(self, ratio):
+            self.ratio = ratio
+
+        def __call__(self, src, sel, m, g, angles=None):
+            return "kv_rec"
+
+    attn.global_kv = FakeGlobalKV(ratio) if ratio else None
+    attn.selectors = [SimpleNamespace(cache="cache", uses_multiquery=use_req_table)] if ratio else []
+    attn.use_request_page_table = use_req_table
+    attn.indexer_query_rows = shard_tokens
+    attn.candidate_source = 10
+    attn._project_index_q_with_rope = lambda ql, ang, rows: (ql[:, :128] + ang[:, :64].repeat(1, 2)).view(rows, 1, 128)
+    attn.index_weight = lambda src: torch.ones((src.shape[0], 32), dtype=torch.float32)
+    attn.token_offsets = torch.arange(shard_tokens, dtype=torch.int64)
+    attn.output_projection = lambda attended, *, positions, cos_sin_cache: attended.squeeze(1) + cos_sin_cache[:, :64].to(attended.dtype)
+    attn.commit = lambda *a, **kw: None
+
+    monkeypatch.setattr(ds_attention, "gather_rows", lambda *a, **kw: None)
+
+    seen_selector = []
+
+    class FakeSelector:
+        cache = "cache"
+        uses_multiquery = use_req_table
+
+        def __call__(self, iq, iw, pt, lengths, active_width, **kw):
+            seen_selector.append((pt.clone(), lengths.clone(), None if kw.get("request_ids") is None else kw["request_ids"].clone()))
+            return torch.full((iq.shape[0], 512), 1, dtype=torch.int32)
+
+    attn.selectors = [FakeSelector()] if ratio else []
+
+    seen_attention = []
+
+    def fake_attention(q, win_idx, win_len, *, indexed_indices, indexed_lengths, page_table, window):
+        seen_attention.append((
+            win_idx.clone(),
+            win_len.clone(),
+            None if indexed_lengths is None else indexed_lengths.clone(),
+            None if page_table is None else page_table.clone(),
+        ))
+        return q
+
+    attn.attention = fake_attention
+
+    md = Metadata.allocate(tokens, 2, 8, "cpu")
+    md.state_rows.copy_(torch.tensor([0, 1], dtype=torch.int64))
+    md.requests.copy_(torch.arange(tokens, dtype=torch.int64) % 2)
+    md.token_page_table.copy_(torch.arange(tokens * 8, dtype=torch.int32).view(tokens, 8))
+    geom = ds_attention.CompressionGeometry(
+        slots=torch.arange(tokens, dtype=torch.int64),
+        lengths=torch.arange(1, tokens + 1, dtype=torch.int32),
+        index_lengths=(torch.arange(1, tokens + 1, dtype=torch.int32) * 2),
+        active_width=torch.tensor([tokens], dtype=torch.int32),
+        position=torch.arange(tokens, dtype=torch.int64),
+    )
+    indices = ds_attention.AttentionGeometry(
+        window_slots=torch.arange(tokens, dtype=torch.int64),
+        window_indices=torch.arange(tokens * 4, dtype=torch.int32).view(tokens, 4),
+        window_lengths=torch.arange(tokens, dtype=torch.int32),
+        window_page_size=attn.window_page_size,
+        position=torch.arange(tokens, dtype=torch.int64),
+        ratios={ratio: geom} if ratio else {},
+        angles={
+            (False, 0): torch.arange(tokens * 64, dtype=torch.float32).view(tokens, 64),
+            (True, 0): torch.arange(tokens * 64, dtype=torch.float32).view(tokens, 64) + 50.0,
+            **({(True, ratio): torch.zeros((tokens, 64), dtype=torch.float32)} if ratio else {}),
+        },
+    )
+    src = torch.ones((shard_tokens, 5120), dtype=torch.bfloat16)
+    sel_in = (torch.full((shard_tokens, 512), -1, dtype=torch.int32), None, None)
+
+    out_ref, _, _ = attn(src, md, sel_in, indices=indices, window_cache=torch.zeros((2, attn.window_page_size * 528), dtype=torch.uint8))
+    ref_sel = list(seen_selector)
+    ref_att = list(seen_attention)
+    seen_selector.clear()
+    seen_attention.clear()
+
+    sh_in = ds_attention.ShardAttentionInputs(
+        window_indices=indices.window_indices.index_select(0, shard_rows),
+        window_lengths=indices.window_lengths.index_select(0, shard_rows),
+        angles={k: v.index_select(0, shard_rows) for k, v in indices.angles.items() if k[1] == 0},
+        index_lengths={ratio: geom.index_lengths.index_select(0, shard_rows)} if ratio else {},
+        compressed_lengths={ratio: geom.lengths.index_select(0, shard_rows)} if ratio else {},
+        page_table=md.token_page_table.index_select(0, shard_rows) if ratio else None,
+        requests=md.requests.index_select(0, shard_rows) if use_req_table else None,
+    )
+
+    real_index_select = torch.index_select
+    real_tensor_index_select = torch.Tensor.index_select
+    count = [0]
+
+    def count_fn(*a, **kw):
+        count[0] += 1
+        return real_index_select(*a, **kw)
+
+    def count_method(self_t, *a, **kw):
+        count[0] += 1
+        return real_tensor_index_select(self_t, *a, **kw)
+
+    monkeypatch.setattr(torch, "index_select", count_fn)
+    monkeypatch.setattr(torch.Tensor, "index_select", count_method)
+    out_hoist, _, _ = attn(
+        src, md, sel_in, indices=indices,
+        window_cache=torch.zeros((2, attn.window_page_size * 528), dtype=torch.uint8),
+        shard_inputs=sh_in,
+    )
+    monkeypatch.setattr(torch, "index_select", real_index_select)
+    monkeypatch.setattr(torch.Tensor, "index_select", real_tensor_index_select)
+
+    assert count[0] == 0
+    assert torch.equal(out_hoist, out_ref)
+    for (p1, l1, r1), (p2, l2, r2) in zip(seen_selector, ref_sel, strict=True):
+        assert torch.equal(p1, p2) and torch.equal(l1, l2)
+        assert (r1 is None) == (r2 is None)
+        if r1 is not None:
+            assert torch.equal(r1, r2)
+    for a1, a2 in zip(seen_attention, ref_att, strict=True):
+        for t1, t2 in zip(a1, a2, strict=True):
+            assert (t1 is None) == (t2 is None)
+            if t1 is not None:
+                assert torch.equal(t1, t2)

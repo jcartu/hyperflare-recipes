@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather, ConcurrentAllReduce, ConcurrentAllToAll, ConcurrentGatherShards,
     ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedChunkedGatherShards,
@@ -738,6 +739,7 @@ class PreparedLayer:
             and shard.world_size > 1
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
+            and (not collectives._roce(runtime) or tokens <= 48)
             and supports_split_lagged(
                 source.device, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype)
             and supports_split_lagged(
@@ -1356,7 +1358,7 @@ class PreparedLayer:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,
-                    defer_launch=s.ffn_hc.normalized.shape[0] > 4)
+                    defer_launch=s.ffn_hc.normalized.shape[0] > 64)
             self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
             self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
@@ -2022,15 +2024,16 @@ class PreparedLayer:
         return incoming, next_mix, records, selection
 
     def _run_row_shard_roce(self, incoming, pre_mix, metadata, indices, selection, *,
-                            window_cache=None, image_mask=None):
+                            window_cache=None, image_mask=None, shard_inputs=None):
         s_tok = self.shard_tokens
         if self.engram is not None:
             incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
         if self.row_shard_attn:
+            attn_kw = {} if shard_inputs is None else {"shard_inputs": shard_inputs}
             attention_output, records, selection = self.attention(
-                norm_sh, metadata, selection, indices=indices, window_cache=window_cache)
+                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw)
         else:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
@@ -2042,7 +2045,8 @@ class PreparedLayer:
         if self.has_image_mask:
             if image_mask is None:
                 image_mask = metadata.token_ids >= 129280
-            mask_sh = torch.index_select(image_mask, 0, self.shard_rows)
+            mask_sh = (image_mask if image_mask.shape[0] == s_tok
+                       else torch.index_select(image_mask, 0, self.shard_rows))
         else:
             mask_sh = None
         valid_sh = (metadata.live_counts[:1] - self.shard_offset).clamp(0, s_tok).to(torch.int32)
@@ -2065,7 +2069,7 @@ class PreparedLayer:
                 ffn_engram_overlaps=ffn_engram_overlaps, shard_inputs=shard_inputs)
         if getattr(self, "row_shard_roce", False):
             return self._run_row_shard_roce(incoming, pre_mix, metadata, indices, selection,
-                window_cache=window_cache, image_mask=image_mask)
+                window_cache=window_cache, image_mask=image_mask, shard_inputs=shard_inputs)
         if self.engram is not None:
             if engram_gathered is not None:
                 incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
@@ -2315,16 +2319,25 @@ class PreparedLayer:
             routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                                   selected_logits=route.selected_logits, image_mask=image_mask,
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s)
-            shared = (self.shared(normalized) if self.concurrent_shared is None
-                      else self.concurrent_shared.finish(pending, routed))
             if pending_ffn_hc is not None:
+                shared = (self.shared(normalized) if self.concurrent_shared is None
+                          else self.concurrent_shared.finish(pending, routed))
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
                 incoming = (routed, shared, residual, post, comb)
             else:
-                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
-                output = (self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
-                          if getattr(self.mlp_reduce, "fused_addend", False)
-                          else self.mlp_reduce(routed + shared, dependencies=(pending_ffn_hc.pre_out,)))
+                if (self.concurrent_shared is None
+                        and not getattr(self.mlp_reduce, "fused_addend", False)
+                        and getattr(self.shared, "supports_residual", False)):
+                    summed = self.shared(normalized, residual=routed)
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
+                    output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
+                else:
+                    shared = (self.shared(normalized) if self.concurrent_shared is None
+                              else self.concurrent_shared.finish(pending, routed))
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                    output = (self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
+                              if getattr(self.mlp_reduce, "fused_addend", False)
+                              else self.mlp_reduce(routed + shared, dependencies=(pending_ffn_hc.pre_out,)))
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
                 incoming = ((self.post(output, residual, post, comb),) if self.post is not None
                             else (output, residual, post, comb))
@@ -2942,6 +2955,37 @@ class PreparedDecoder:
                 page_table=sh_pt,
                 active_width_a=active_a,
             )
+        elif getattr(self, "row_shard_roce_attn", False) and isinstance(indices, AttentionGeometry):
+            rs = self.shard_rows
+            decoder_start = self.weights.config.decoder_start
+            sh_angles = {
+                key: torch.index_select(val, 0, rs)
+                for key, val in (indices.angles or {}).items()
+                if key[1] == 0
+            }
+            sh_idx_len = {
+                ratio: torch.index_select(geom.index_lengths, 0, rs)
+                for ratio, geom in indices.ratios.items()
+            }
+            sh_comp_len = {
+                ratio: torch.index_select(geom.lengths, 0, rs)
+                for ratio, geom in indices.ratios.items()
+            }
+            sh_pt = torch.index_select(metadata.token_page_table, 0, rs) if indices.ratios else None
+            needs_req = any(
+                getattr(getattr(layer, "attention", None), "use_request_page_table", False)
+                for layer in self.layers[:decoder_start]
+            )
+            sh_req = torch.index_select(metadata.requests, 0, rs) if needs_req else None
+            shard_inputs = ShardAttentionInputs(
+                window_indices=torch.index_select(indices.window_indices, 0, rs),
+                window_lengths=torch.index_select(indices.window_lengths, 0, rs),
+                angles=sh_angles,
+                index_lengths=sh_idx_len,
+                compressed_lengths=sh_comp_len,
+                page_table=sh_pt,
+                requests=sh_req,
+            )
         if getattr(self, "row_shard_attention", False):
             selection = ((None, None), None, None)
         else:
@@ -2954,6 +2998,11 @@ class PreparedDecoder:
         suffix, records = None, []
         has_image_mask = any(layer.has_image_mask for layer in self.layers)
         image_mask = metadata.token_ids >= 129280 if has_image_mask else None
+        image_mask_sh = (
+            torch.index_select(image_mask, 0, self.shard_rows)
+            if image_mask is not None and getattr(self, "row_shard_roce", False)
+            else None
+        )
         engram_states = {consumer: {"partial": None, "chunks": []} for consumer in self.engram_consumers}
         decoder_start = self.weights.config.decoder_start
         for index, layer in enumerate(self.layers):
@@ -3001,9 +3050,10 @@ class PreparedDecoder:
                 layer_kw["ffn_engram_overlaps"] = ffn_engram_overlaps
             if shard_inputs is not None and (decoder_start is None or index < decoder_start):
                 layer_kw["shard_inputs"] = shard_inputs
+            layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
                 boundary=boundary, window_cache=None if staging is None else staging[index],
-                image_mask=image_mask, engram_projected=engram_projected, engram_gathered=engram_gathered,
+                image_mask=layer_image_mask, engram_projected=engram_projected, engram_gathered=engram_gathered,
                 engram_overlap=engram_overlap, engram_project=engram_project, **layer_kw)
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)

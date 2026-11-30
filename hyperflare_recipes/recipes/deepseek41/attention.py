@@ -73,15 +73,16 @@ def indexer_query_rows_for_layer(layer: int, candidate_source: int) -> int:
 
 @dataclass(frozen=True)
 class ShardAttentionInputs:
-    """Rank-local slices of shared encoder attention geometry across microbatch halves."""
+    """Rank-local slices of shared encoder attention geometry across microbatch halves or a RoCE shard."""
 
-    window_indices: tuple[torch.Tensor, torch.Tensor]
-    window_lengths: tuple[torch.Tensor, torch.Tensor]
-    angles: dict[tuple[bool, int], tuple[torch.Tensor, torch.Tensor]]
-    index_lengths: tuple[torch.Tensor, torch.Tensor] | None = None
-    compressed_lengths: tuple[torch.Tensor, torch.Tensor] | None = None
-    page_table: tuple[torch.Tensor, torch.Tensor] | None = None
+    window_indices: tuple[torch.Tensor, torch.Tensor] | torch.Tensor
+    window_lengths: tuple[torch.Tensor, torch.Tensor] | torch.Tensor
+    angles: dict[tuple[bool, int], tuple[torch.Tensor, torch.Tensor] | torch.Tensor]
+    index_lengths: tuple[torch.Tensor, torch.Tensor] | dict[int, torch.Tensor] | torch.Tensor | None = None
+    compressed_lengths: tuple[torch.Tensor, torch.Tensor] | dict[int, torch.Tensor] | torch.Tensor | None = None
+    page_table: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
     active_width_a: torch.Tensor | None = None
+    requests: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1467,21 +1468,33 @@ class PreparedAttention:
             page_table=metadata.token_page_table[sl] if self.ratio else None, window=window_cache)
         return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
 
-    def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None):
+    def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+                 shard_inputs=None):
         output, record, selection, _ = self._run(source, metadata, selection, indices=indices,
-                                               replay_start=replay_start, window_cache=window_cache)
+                                               replay_start=replay_start, window_cache=window_cache,
+                                               shard_inputs=shard_inputs)
         return output, record, selection
 
-    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None):
+    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+             shard_inputs=None):
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)
         rows_index = getattr(self, "shard_rows", None)
         def rank_rows(full):
             return full if rows_index is None else full.index_select(0, rows_index)
-        window_indices = rank_rows(indices.window_indices)
-        window_lengths = rank_rows(indices.window_lengths)
-        page_table = rank_rows(m.token_page_table)
+        if shard_inputs is not None:
+            window_indices = shard_inputs.window_indices
+            window_lengths = shard_inputs.window_lengths
+            page_table = (
+                shard_inputs.page_table
+                if shard_inputs.page_table is not None
+                else (rank_rows(m.token_page_table) if (self.ratio or self.dfly_indexed) else None)
+            )
+        else:
+            window_indices = rank_rows(indices.window_indices)
+            window_lengths = rank_rows(indices.window_lengths)
+            page_table = rank_rows(m.token_page_table) if (self.ratio or self.dfly_indexed) else None
         if window_cache is None:
             window_cache = self.window if self.mode == "decode" else torch.empty(
                 (m.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=source.device)
@@ -1493,7 +1506,12 @@ class PreparedAttention:
         projected = (qkv(source, encoded_bases=qkv_encoded_bases) if isinstance(qkv, QuantizedProjection)
                      else qkv(source))
         encoded_bases = None
-        layer_angles = rank_rows(indices.angles[(self.use_compressed_rope, 0)])
+        angle_key = (self.use_compressed_rope, 0)
+        layer_angles = (
+            shard_inputs.angles[angle_key]
+            if shard_inputs is not None and angle_key in shard_inputs.angles
+            else rank_rows(indices.angles[angle_key])
+        )
         if self.fused_qkv_norm_rope:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
@@ -1506,9 +1524,18 @@ class PreparedAttention:
             query_low, window_values, encoded_bases = self.norm_quant(projected)
         pending = None
         if self.concurrent_query is not None:
+            concurrent_index_angles = (
+                (
+                    shard_inputs.angles[(True, 0)]
+                    if shard_inputs is not None and (True, 0) in shard_inputs.angles
+                    else rank_rows(indices.angles[(True, 0)])
+                )
+                if self.concurrent_query.has_indexer
+                else None
+            )
             pending = self.concurrent_query.start(
                 query_low, source, layer_angles,
-                index_angles=rank_rows(indices.angles[(True, 0)]) if self.concurrent_query.has_indexer else None,
+                index_angles=concurrent_index_angles,
                 encoded_bases=encoded_bases)
         if not self.fused_qkv_norm_rope and not getattr(self, "norm_quant_fused_kv_rope", False):
             if self.window_norm is not None:
@@ -1525,8 +1552,22 @@ class PreparedAttention:
         records = None
         if self.ratio:
             geometry = indices.compressed(self.ratio)
-            lengths = rank_rows(geometry.lengths)
-            index_lengths = rank_rows(geometry.index_lengths)
+            if (shard_inputs is not None
+                    and isinstance(shard_inputs.compressed_lengths, dict)
+                    and self.ratio in shard_inputs.compressed_lengths):
+                lengths = shard_inputs.compressed_lengths[self.ratio]
+            elif shard_inputs is not None and isinstance(shard_inputs.compressed_lengths, torch.Tensor):
+                lengths = shard_inputs.compressed_lengths
+            else:
+                lengths = rank_rows(geometry.lengths)
+            if (shard_inputs is not None
+                    and isinstance(shard_inputs.index_lengths, dict)
+                    and self.ratio in shard_inputs.index_lengths):
+                index_lengths = shard_inputs.index_lengths[self.ratio]
+            elif shard_inputs is not None and isinstance(shard_inputs.index_lengths, torch.Tensor):
+                index_lengths = shard_inputs.index_lengths
+            else:
+                index_lengths = rank_rows(geometry.index_lengths)
             global_dep = None
             if self.global_kv is not None:
                 records = self.global_kv(source, self.selectors[0], m, geometry,
@@ -1539,7 +1580,11 @@ class PreparedAttention:
                         pending, window_cache, global_dependency=global_dep)
                     index_query = iq_flat.view(source.shape[0], 32, 128)
                 else:
-                    index_layer_angles = rank_rows(indices.angles[(True, 0)])
+                    index_layer_angles = (
+                        shard_inputs.angles[(True, 0)]
+                        if shard_inputs is not None and (True, 0) in shard_inputs.angles
+                        else rank_rows(indices.angles[(True, 0)])
+                    )
                     index_query = self._project_index_q_with_rope(query_low, index_layer_angles, source.shape[0])
                     index_weights = self.index_weight(source)
                     index_weights.mul_(128 ** -.5 * 32 ** -.5)
@@ -1548,7 +1593,11 @@ class PreparedAttention:
                     getattr(sel, "uses_multiquery", False) for sel in self.selectors
                 )
                 selector_req_ids = (
-                    rank_rows(m.requests)[:source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
+                    (
+                        shard_inputs.requests
+                        if shard_inputs is not None and shard_inputs.requests is not None
+                        else rank_rows(m.requests)
+                    )[:source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
                     if use_req_any
                     else None
                 )
