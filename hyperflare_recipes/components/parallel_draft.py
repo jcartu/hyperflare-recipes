@@ -540,11 +540,29 @@ class PreparedParallelDraftRound:
                     )
                     step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
+                    precompute = getattr(self.recurrent, "precompute_hidden", None)
+                    hid_proj_all = (
+                        precompute(hidden[:, o.logit_offset:o.logit_offset + proposal_steps].transpose(0, 1).contiguous())
+                        if precompute is not None
+                        else None
+                    )
                     for index in range(proposal_steps):
-                        state, logits = self.recurrent.step(state, markov_token,
-                            hidden[:, index + o.logit_offset].contiguous(), context,
-                            None if base is None else base[:, index])
-                        scores[:, index].copy_(logits)
+                        target_scores = scores[:, index]
+                        step_base = None if base is None else base[:, index]
+                        if hid_proj_all is not None:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                step_base, hid_proj=hid_proj_all[index], out=target_scores,
+                            )
+                        else:
+                            state, logits = self.recurrent.step(
+                                state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                step_base,
+                            )
+                        if logits is not target_scores:
+                            target_scores.copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
