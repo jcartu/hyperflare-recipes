@@ -361,10 +361,17 @@ class PreparedAllReduce:
                 raise ValueError("RoCE reductions require contiguous BF16 16-byte packs within the runtime's capacity")
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime._group
+            if has_addend and getattr(runtime, "supports_all_peer_auxiliary", False):
+                self.fused_addend = True
+            zero_addend = torch.zeros_like(source) if self.fused_addend else None
 
             def prepare(state):
-                return PreparedCall(run=lambda: state.all_reduce(source, out=output), output=output,
-                                    owners=(runtime,))
+                return PreparedCall(
+                    run=((lambda: state.all_reduce(source, out=output, addend=zero_addend))
+                         if zero_addend is not None else (lambda: state.all_reduce(source, out=output))),
+                    output=output,
+                    owners=(runtime,) if zero_addend is None else (runtime, zero_addend),
+                )
         elif isinstance(runtime, pcie.DmaAllReduce):
             # Copy-engine ring for prefill-sized activations.
             from b12x.comm.pcie._dma_preparation import query_from_metadata
@@ -1653,7 +1660,8 @@ def _gather_columns(source, output, handle, gate=None):
         return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
     if owner.roce:
-        runtime.all_gather(source, dim=-1, out=output, plan=owner.plan)
+        kwargs = {} if gate is None else {"gate": gate}
+        runtime.all_gather(source, dim=-1, out=output, plan=owner.plan, **kwargs)
         return
     kwargs = {} if gate is None else {"gate": gate}
     runtime.all_gather_heads(
@@ -1974,11 +1982,18 @@ class PreparedAllGather:
                 raise ValueError("RoCE gathers require BF16 or FP32 column partitions within the byte capacity")
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_gather")
             ranks = tuple(dist.get_process_group_ranks(runtime._group))
+            if has_gate and getattr(runtime, "supports_gated_all_gather", False):
+                self.gated = True
+            one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
             # Priming runs before the plan is published, so it launches the materialized gather directly.
             declare(session, (self.plan.request(name=name,
                 prepare_call=lambda state: PreparedCall(
-                    run=lambda: runtime._run_prepared_all_gather(transport_source, prepared=state, dim=-1, out=transport_output),
-                    output=output, owners=(runtime,)),
+                    run=((lambda: runtime._run_prepared_all_gather(
+                        transport_source, prepared=state, dim=-1, out=transport_output, gate=one_gate))
+                         if one_gate is not None
+                         else (lambda: runtime._run_prepared_all_gather(
+                             transport_source, prepared=state, dim=-1, out=transport_output))),
+                    output=output, owners=(runtime,) if one_gate is None else (runtime, one_gate)),
                 collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
