@@ -24,7 +24,9 @@ from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from .weights import QwenWeightLoader
+from .steering import SteeringSidecar, steer_attention
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -72,13 +74,15 @@ class ModelWeights:
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     geometry: QwenGeometry = QWEN38_GEOMETRY
+    steering: SteeringSidecar | None = None
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
-             tiered_packer=None) -> ModelWeights:
+             tiered_packer=None,
+             steering_sidecar: str | None = None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -169,8 +173,13 @@ class ModelWeights:
                  "norm_query.weight", "norm_conv.weight")))
             vision = VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
+        steering = None if steering_sidecar is None else SteeringSidecar.load(
+            steering_sidecar, device, hidden_size=g.hidden_size
+        )
+        if steering is not None and len(layers) <= max(steering.layers):
+            raise ValueError("steering sidecar names a layer outside the Qwen decoder")
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard, g)
+                   allocated_tensor_bytes(device) - before, shard, g, steering)
 
 
 @dataclass(frozen=True)
@@ -1291,7 +1300,8 @@ class PreparedDecoder:
         gate_full = packed_full[:, route_end:route_end + 1]
         return moe.run_gathered_runtime(mixed_full, route_ids, route_weights, gate_full)
 
-    def _run_row_shard_dma(self, runtime, residual, capture):
+    def _run_row_shard_dma(self, runtime, residual, capture, *, token_scale=None):
+        steering = getattr(self.weights, "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
         # Layer 0 stays un-sharded so PLE runs on the full [tokens, 10240] residual before row sharding.
@@ -1305,11 +1315,16 @@ class PreparedDecoder:
         out_b = attention0(mixed_b, metadata=gdn_b)
         att_a = cr_att_0.finish(p_att_a, out_b)
         p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+        layer0_steering = None if steering is None else steering.layers.get(0)
+        if layer0_steering is not None:
+            att_a = steer_attention(att_a, layer0_steering, token_scale[:h])
         res_a, norm_a = attn_hc0.combine_norm_runtime(res_a, att_a, attn_inj_a)
         mixed_a, mlp_inj_a = mlp_hc0.mix_runtime(res_a, norm_a)
         moe_a = moe0(mixed_a)
         att_b = cr_att_1.finish(p_att_b, moe_a)
         p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+        if layer0_steering is not None:
+            att_b = steer_attention(att_b, layer0_steering, token_scale[h:])
         res_b, norm_b = attn_hc0.combine_norm_runtime(res_b, att_b, attn_inj_b)
         mixed_b, mlp_inj_b = mlp_hc0.mix_runtime(res_b, norm_b)
         moe_b = moe0(mixed_b)
@@ -1328,6 +1343,8 @@ class PreparedDecoder:
             residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
         res_a = torch.index_select(residual, 0, self.shard_rows_a)
         res_b = torch.index_select(residual, 0, self.shard_rows_b)
+        scale_a = None if steering is None else torch.index_select(token_scale, 0, self.shard_rows_a)
+        scale_b = None if steering is None else torch.index_select(token_scale, 0, self.shard_rows_b)
         sharded_ctx_slots: dict[int, torch.Tensor] = {}
         last_layer = len(self.layers) - 1
 
@@ -1458,6 +1475,9 @@ class PreparedDecoder:
                 last_block = reduced_tail[:, :hidden_size].contiguous()
                 last_res = reduced_tail[:, hidden_size:res_end].contiguous()
                 last_inj = reduced_tail[:, res_end:res_end + hc_count].contiguous()
+                layer_steering = None if steering is None else steering.layers.get(index)
+                if layer_steering is not None:
+                    last_block = steer_attention(last_block, layer_steering, torch.index_select(token_scale, 0, last_idx))
                 last_res, last_norm = attn_hc.combine_norm_runtime(last_res, last_block, last_inj)
                 last_mixed, last_mlp_inj = mlp_hc.mix_runtime(last_res, last_norm)
                 if (getattr(self._tail_reductions[1], "fused_addend", False)
@@ -1470,6 +1490,7 @@ class PreparedDecoder:
                 hidden, _ = self.final_mixer.mix_runtime(last_res, None)
                 return last_res, hidden
 
+            layer_steering = None if steering is None else steering.layers.get(index)
             if not is_qsa:
                 # Step 1: overlap half-A input projections with previous layer's half-B MoE RS.
                 proj_a = attention.project_input_runtime(attn_a_full)
@@ -1497,6 +1518,8 @@ class PreparedDecoder:
                 proj_b = attention.project_input_runtime(attn_b_full)
                 att_a = cr_att_0.finish(p_att_a, proj_b[0])
                 # Step 4: prepare half-A FFN shard, then overlap half-A FFN gather with half-B GDN sequence.
+                if layer_steering is not None:
+                    att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send = self._prepare_ffn_shard(moe, mixed_a_sh)
@@ -1534,6 +1557,8 @@ class PreparedDecoder:
                 att_a = cr_att_0.finish(p_att_a, stage_b.send)
                 gathered_b = attention.gather_row_runtime(stage_b, gather_dependencies=(att_a,))
                 # Step 4: prepare half-A FFN shard, then overlap half-A FFN gather with half-B sparse attention.
+                if layer_steering is not None:
+                    att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send = self._prepare_ffn_shard(moe, mixed_a_sh)
@@ -1560,6 +1585,8 @@ class PreparedDecoder:
                 p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,))
                 out_b = attention(attn_b_full, qsa_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
+                if layer_steering is not None:
+                    att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send = self._prepare_ffn_shard(moe, mixed_a_sh)
@@ -1572,6 +1599,8 @@ class PreparedDecoder:
             att_b = cr_att_1.finish(p_att_b, moe_a)
             # Step 6: overlap half-A MoE RS with half-B FFN shard preparation.
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+            if layer_steering is not None:
+                att_b = steer_attention(att_b, layer_steering, scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b_sh, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
             ffn_b_send = self._prepare_ffn_shard(moe, mixed_b_sh)
@@ -1649,7 +1678,8 @@ class PreparedDecoder:
         hid_b = self.final_hidden_gather_b(hid_b_sh, dependencies=(hid_a,))
         return residual, torch.cat((hid_a, hid_b), dim=0)
 
-    def _run_pipelined(self, runtime, residual, capture):
+    def _run_pipelined(self, runtime, residual, capture, *, token_scale=None):
+        steering = getattr(self.weights, "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
         res_a, res_b = residual[:h], residual[h:]
@@ -1723,6 +1753,9 @@ class PreparedDecoder:
                 last_block = torch.where(in_a, torch.index_select(out_a, 0, idx_a), torch.index_select(out_b, 0, idx_b))
                 last_inj = torch.where(in_a, torch.index_select(attn_inj_a, 0, idx_a), torch.index_select(attn_inj_b, 0, idx_b))
                 last_block = self._tail_reductions[0](last_block)
+                layer_steering = None if steering is None else steering.layers.get(index)
+                if layer_steering is not None:
+                    last_block = steer_attention(last_block, layer_steering, torch.index_select(token_scale, 0, last_idx))
                 last_res, last_norm = attn_hc.combine_norm_runtime(last_res, last_block, last_inj)
                 last_mixed, last_mlp_inj = mlp_hc.mix_runtime(last_res, last_norm)
                 if (getattr(self._tail_reductions[1], "fused_addend", False)
@@ -1786,12 +1819,17 @@ class PreparedDecoder:
                 att_a = cr_att_0.finish(p_att_a, out_b)
 
             p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+            layer_steering = None if steering is None else steering.layers.get(index)
+            if layer_steering is not None:
+                att_a = steer_attention(att_a, layer_steering, token_scale[:h])
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
             mixed_a, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
             moe_a = moe(mixed_a)
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+            if layer_steering is not None:
+                att_b = steer_attention(att_b, layer_steering, token_scale[h:])
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
             moe_b = moe(mixed_b)
@@ -1847,13 +1885,23 @@ class PreparedDecoder:
             records = GDNLayerRecords.allocate(layers, rows, embedding.device,
                 key_heads=key_heads, value_heads=value_heads, width=width)
         capture = None if self.context_capture is None else self.context_capture.begin(runtime.capture_metadata)
+        steering = getattr(self.weights, "steering", None)
+        token_scale = None
+        if steering is not None:
+            if getattr(runtime, "inputs", None) is None or getattr(runtime.inputs, "steering_scales", None) is None:
+                raise ValueError("steering-enabled Qwen decoder requires submission-row steering_scales")
+            token_scale = gather_token_steering_scale(
+                runtime.inputs.steering_scales,
+                runtime.qsa.request_ids,
+                runtime.qsa.query_positions >= 0,
+            )
         hidden = None
         if self.row_shard_dma:
-            residual, hidden = self._run_row_shard_dma(runtime, residual, capture)
+            residual, hidden = self._run_row_shard_dma(runtime, residual, capture, token_scale=token_scale)
             normalized = None
             prefetched_mix = None
         elif self.pipelined_prefill:
-            residual, normalized = self._run_pipelined(runtime, residual, capture)
+            residual, normalized = self._run_pipelined(runtime, residual, capture, token_scale=token_scale)
             prefetched_mix = None
         else:
             normalized = None
@@ -1893,6 +1941,10 @@ class PreparedDecoder:
                     injection = torch.index_select(injection, 0, last_idx)
                 if self.reductions:
                     block = self.reductions[index][0](block)
+                layer_steering = None if steering is None else steering.layers.get(index)
+                if layer_steering is not None:
+                    block_scale = torch.index_select(token_scale, 0, last_idx) if is_single_row_tail else token_scale
+                    block = steer_attention(block, layer_steering, block_scale)
                 if attn_hc.has_combine_mix:
                     residual, mixed, injection = attn_hc.combine_mix_runtime(residual, block, injection)
                     normalized = None

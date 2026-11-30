@@ -121,6 +121,16 @@ class Qwen38Parameters(RecipeParameters):
         help="quantize fused BF16 MTP routed experts online to NVFP4 W4A16",
         status_label=lambda v: f"MTP experts {v.upper()}" if v else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -142,6 +152,12 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            if self.shard_hyperconnections:
+                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
