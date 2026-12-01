@@ -612,3 +612,265 @@ def test_deepseek41_and_qwen38_contracts_bind_text_forwards_and_exclude_maintena
         assert [b for b in by_kind_ds[mk]["inputs"] if b["buffer"] == "steering_scales"] == []
 
     assert bind_steering_contract({"prefill": {}}, enabled=False) == ()
+
+
+def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(tmp_path: Path) -> None:
+    """Verify steer_attention linearity in real arithmetic and two-layer linked ffn_fused_mhc handoff."""
+    from hyperflare_recipes.components.mhc_overlap import link_fused_mhc_layers
+
+    syn = _write_deepseek_sidecar(tmp_path / "ds_fused.safetensors")
+    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"))
+    layer = sc.layers[4]
+    g = torch.Generator().manual_seed(2026)
+
+    # 1. Device mismatch fails loudly rather than silently launching cross-device pointers
+    with pytest.raises(ValueError, match="same device"):
+        project_subspace_steering(
+            torch.zeros((2, DS_HIDDEN), dtype=torch.bfloat16),
+            layer.direction.to("meta"),
+            layer.alpha,
+            torch.zeros((2, 1), dtype=torch.float32),
+        )
+
+    # 2. Pre-AllReduce algebraic linearity in real arithmetic (FP32) + BF16 -0.0/0.0 bit preservation
+    partials = [torch.randn((4, DS_HIDDEN), generator=g, dtype=torch.bfloat16) for _ in range(4)]
+    partials[0][0] = torch.tensor(-0.0, dtype=torch.bfloat16)
+    scales = torch.tensor([[0.0], [-0.0], [0.5], [1.0]], dtype=torch.float32)
+
+    pre_sum_fp32 = sum(
+        project_subspace_steering(
+            p.float(), layer.direction, layer.alpha, scales, gain_delta=layer.attention_gain_delta
+        )
+        for p in partials
+    )
+    post_sum_fp32 = project_subspace_steering(
+        sum(p.float() for p in partials),
+        layer.direction,
+        layer.alpha,
+        scales,
+        gain_delta=layer.attention_gain_delta,
+    )
+    assert torch.allclose(pre_sum_fp32, post_sum_fp32, atol=1e-5, rtol=1e-5)
+
+    steered_p0 = ds_steer_attention(partials[0], layer, scales)
+    assert torch.equal(steered_p0[:2].view(torch.uint16), partials[0][:2].view(torch.uint16))
+    assert not torch.equal(steered_p0[3].view(torch.uint16), partials[0][3].view(torch.uint16))
+
+    # 3. Two actually linked layers through real `link_fused_mhc_layers([layer0, layer1])`:
+    #    layer0 (steered) sets `defer_mlp_reduce = True`, feeds steered `attended` into `ffn_fused_mhc`,
+    #    and hands `(routed, steered_shared, residual, post, comb)` into layer1's `attn_fused_mhc`.
+    tokens = 4
+    raw_attended_0 = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    raw_routed_0 = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    raw_shared_0 = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    raw_attended_1 = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    res_in = torch.zeros((tokens, 4, DS_HIDDEN), dtype=torch.bfloat16)
+    norm_in = torch.zeros((tokens, DS_HIDDEN), dtype=torch.bfloat16)
+    post_t = torch.zeros((tokens, 4), dtype=torch.float32)
+    comb_t = torch.zeros((tokens, 4), dtype=torch.float32)
+    mix_t = torch.zeros((tokens, 4), dtype=torch.float32)
+
+    shared_runtime = object()
+    seen_l0_fused_x: list[torch.Tensor] = []
+    seen_l1_attn_sum: list[torch.Tensor] = []
+
+    class _MockAttnFusedMhc:
+        runtime = shared_runtime
+
+        def __call__(self, prev_routed, prev_res, prev_post, prev_comb, *, pre_mix, input_addend=None):
+            assert input_addend is not None
+            seen_l1_attn_sum.append(prev_routed + input_addend)
+            return prev_res, norm_in, None, None
+
+    layer0 = SimpleNamespace(
+        row_shard_dma=False,
+        row_shard_roce=False,
+        engram=None,
+        carry=False,
+        pipelined_ffn=False,
+        pipelined_attn=None,
+        pipelined_attn_hc=False,
+        split_mhc=True,
+        attn_fused_mhc=None,
+        ffn_fused_mhc=lambda x, r, p, c, *, pre_mix, dependencies=(): (seen_l0_fused_x.append(x) or (r, norm_in, None, None)),
+        fused_mhc_runtime=shared_runtime,
+        defer_mlp_reduce=False,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        steering=layer,
+        concurrent_shared=None,
+        post=None,
+        attention_hc=SimpleNamespace(
+            post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
+            start_sinkhorn=lambda r, dep: "attn_tok_0",
+            finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+        ),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
+        ffn_hc=SimpleNamespace(
+            start_sinkhorn=lambda r, dep: "ffn_tok_0",
+            finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+        ),
+        router_projection=lambda x: x,
+        router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
+        experts=lambda norm, ids, w, **kw: raw_routed_0,
+        shared=lambda norm: raw_shared_0,
+    )
+    layer1 = SimpleNamespace(
+        row_shard_dma=False,
+        row_shard_roce=False,
+        engram=None,
+        carry=True,
+        pipelined_ffn=False,
+        pipelined_attn=None,
+        pipelined_attn_hc=False,
+        split_mhc=True,
+        attn_fused_mhc=_MockAttnFusedMhc(),
+        ffn_fused_mhc=lambda x, r, p, c, *, pre_mix, dependencies=(): (r, norm_in, None, None),
+        fused_mhc_runtime=shared_runtime,
+        defer_mlp_reduce=False,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        steering=None,
+        concurrent_shared=None,
+        post=None,
+        attention_hc=SimpleNamespace(
+            start_sinkhorn=lambda r, dep: "attn_tok_1",
+            finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+        ),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
+        ffn_hc=SimpleNamespace(
+            start_sinkhorn=lambda r, dep, *extra: SimpleNamespace(pre_out=None),
+            finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+        ),
+        router_projection=lambda x: x,
+        router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
+        experts=lambda norm, ids, w, **kw: raw_routed_0,
+        shared=lambda norm: raw_shared_0,
+        mlp_reduce=lambda x, dependencies=(): x,
+    )
+
+    link_fused_mhc_layers([layer0, layer1])
+    assert layer0.defer_mlp_reduce is True
+    assert layer1.defer_mlp_reduce is False
+
+    meta = SimpleNamespace(steering_scale=scales, token_ids=torch.zeros(tokens, dtype=torch.int64))
+    incoming_01, mix_01, _, _ = DeepSeekPreparedLayer.__call__(layer0, (res_in,), mix_t, meta, None, None)
+    assert len(seen_l0_fused_x) == 1
+    expected_att_0 = ds_steer_attention(raw_attended_0, layer, scales)
+    assert torch.equal(seen_l0_fused_x[0].view(torch.uint16), expected_att_0.view(torch.uint16))
+    assert len(incoming_01) == 5
+
+    DeepSeekPreparedLayer.__call__(layer1, incoming_01, mix_01, meta, None, None)
+    assert len(seen_l1_attn_sum) == 1
+    expected_l1_sum = raw_routed_0 + ds_steer_shared(raw_shared_0, layer, scales)
+    assert torch.equal(seen_l1_attn_sum[0].view(torch.uint16), expected_l1_sum.view(torch.uint16))
+    assert torch.equal(seen_l1_attn_sum[0][:2].view(torch.uint16), (raw_routed_0 + raw_shared_0)[:2].view(torch.uint16))
+    assert not torch.equal(seen_l1_attn_sum[0][3].view(torch.uint16), (raw_routed_0 + raw_shared_0)[3].view(torch.uint16))
+
+
+def test_triton_subspace_steering_sm120_offline_compile() -> None:
+    """Compile all production sm_120 Triton steering specializations (including gain-only) on CPU."""
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from hyperflare_recipes.components.steering import _project_subspace_steering_kernel
+
+    target = GPUTarget("cuda", 120, 32)
+    base_sig = {
+        "InPtr": "*bf16",
+        "OutPtr": "*bf16",
+        "BasisPtr": "*fp32",
+        "GainPtr": "*fp32",
+        "ScalePtr": "*fp32",
+        "strength": "fp64",  # Verify FP64 scalar input under torch.compile casts cleanly to FP32
+        "in_row_stride": "i32",
+        "out_row_stride": "i32",
+        "basis_row_stride": "i32",
+        "scale_row_stride": "i32",
+    }
+    for hidden, rank, has_strength, has_gain in (
+        (5120, 1, True, True),
+        (5120, 1, True, False),
+        (5120, 1, False, True),
+        (2560, 2, True, False),
+    ):
+        src = ASTSource(
+            fn=_project_subspace_steering_kernel,
+            signature=base_sig,
+            constexprs={
+                "HIDDEN": hidden,
+                "RANK": rank,
+                "HAS_STRENGTH": has_strength,
+                "HAS_GAIN": has_gain,
+                "BLOCK_D": 1024,
+            },
+        )
+        compiled = triton.compile(src, target=target, options={"num_warps": 8})
+        assert compiled.asm.get("ptx")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton parity check")
+def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hyperflare_recipes.components.steering as st_mod
+
+    ref_fn = st_mod._project_subspace_steering_torch
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(777)
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("CUDA BF16 Triton test unexpectedly fell back to PyTorch reference")
+
+    for hidden, rank, strength, has_gain in (
+        (5120, 1, 1.35, True),
+        (5120, 1, 1.35, False),
+        (5120, 1, 0.0, True),
+        (2560, 2, 1.35, False),
+    ):
+        # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
+        backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)
+        x = backing[::2]
+        x[0] = torch.tensor(-0.0, device=dev, dtype=torch.bfloat16)
+        x[1, 0] = torch.tensor(0x7FC1, device=dev, dtype=torch.uint16).view(torch.bfloat16)
+        raw_b = torch.randn((rank, hidden), generator=g, device=dev, dtype=torch.float32)
+        basis, _ = torch.linalg.qr(raw_b.t(), mode="reduced")
+        basis = basis.t().contiguous()
+        gain = torch.randn((hidden,), generator=g, device=dev, dtype=torch.float32) * 0.05 if has_gain else None
+        scales = torch.tensor(
+            [[0.0], [-0.0], [0.25], [0.5], [1.0]] + [[float(i % 3) * 0.5] for i in range(12)],
+            device=dev,
+            dtype=torch.float32,
+        )
+        basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
+        out_torch = ref_fn(x, basis_2d, strength, scales, gain_delta=gain)
+        with monkeypatch.context() as mp:
+            mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
+            out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+        zero_rows = (scales[:, 0] == 0.0)
+        nz_rows = ~zero_rows
+        assert torch.equal(out_triton[zero_rows].view(torch.uint16), x[zero_rows].view(torch.uint16))
+        assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x[nz_rows].view(torch.uint16))
+        assert torch.allclose(out_triton[nz_rows].float(), out_torch[nz_rows].float(), atol=1e-4, rtol=2 * (2**-7))
+
+    # CUDA graph capture + replay toggling live scales in-place (0.0 <-> 1.0)
+    x_g = torch.randn((4, 5120), generator=g, device=dev, dtype=torch.bfloat16)
+    b_g = torch.randn((1, 5120), generator=g, device=dev, dtype=torch.float32)
+    b_g = b_g / b_g.norm()
+    gd_g = torch.randn((5120,), generator=g, device=dev, dtype=torch.float32) * 0.05
+    s_g = torch.zeros((4, 1), device=dev, dtype=torch.float32)
+    # Warmup before capture
+    _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    s_g.fill_(0.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g.view(torch.uint16), x_g.view(torch.uint16))
+    s_g.copy_(torch.tensor([[0.0], [1.0], [0.5], [1.0]], device=dev, dtype=torch.float32))
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_g = ref_fn(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    assert torch.equal(out_g[0].view(torch.uint16), x_g[0].view(torch.uint16))
+    assert not torch.equal(out_g[1].view(torch.uint16), x_g[1].view(torch.uint16))
+    assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))

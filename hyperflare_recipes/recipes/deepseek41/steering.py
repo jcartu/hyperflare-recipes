@@ -108,7 +108,7 @@ class SteeringSidecar:
 def steer_attention(
     output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
 ) -> torch.Tensor:
-    """Apply scaled directional removal and row-gain rescaling to replicated attention output."""
+    """Apply scaled directional removal and row-gain rescaling to attention outputs or zero-bias TP partials."""
     return project_subspace_steering(
         output,
         steering.direction,

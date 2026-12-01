@@ -1414,7 +1414,6 @@ class PreparedLayer:
             self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
             use_ffn_fused_mhc = (
                 self.split_mhc
-                and self.steering is None
                 and PreparedFusedMhcAllReducePostYNorm.fits(
                     runtime, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype,
                     device=source.device,
@@ -2550,6 +2549,8 @@ class PreparedLayer:
             if getattr(self, "ffn_fused_mhc", None) is not None:
                 if pending_attn_hc is None:
                     pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
+                if steering is not None:
+                    attended = steer_attention(attended, steering, token_scale)
                 post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
                 residual, normalized, prequant_v, prequant_s = self.ffn_fused_mhc(
                     attended, residual, post, comb, pre_mix=attn_mix, dependencies=att_reduce_deps)
