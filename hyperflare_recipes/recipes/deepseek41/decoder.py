@@ -17,7 +17,8 @@ from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather, ConcurrentAllReduce, ConcurrentAllToAll, ConcurrentGatherShards,
     ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedAllToAll,
-    PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, row_shard_surfaces,
+    PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, _roce_reserve_sms,
+    row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
@@ -1308,9 +1309,11 @@ class PreparedLayer:
                 self.ffn_meta_gather = PreparedGatherShards(
                     local_meta, full_meta,
                     runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta")
+            roce_reserve_sms = _roce_reserve_sms(runtime) if workspace.overlap else 0
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids, s.router.weights, s.routed, session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales)
+                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
+                reserve_sms=roce_reserve_sms)
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared",
                 workspace=workspace, swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
@@ -1365,7 +1368,7 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan)
+                workspace=workspace, router_plan=self.router.plan, reserve_sms=2)
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",

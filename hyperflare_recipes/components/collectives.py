@@ -149,6 +149,18 @@ def _roce(runtime):
     return isinstance(runtime, roce.AllReduce)
 
 
+def _roce_reserve_sms(runtime) -> int:
+    """SM count to reserve for concurrent RoCE pipelined kernels (gridX=pipe_blocks, default 4)."""
+    pipe_blocks = getattr(runtime, "pipe_blocks", None)
+    if pipe_blocks is None:
+        pipe_blocks = getattr(runtime, "_pipe_blocks", None)
+    if pipe_blocks is None:
+        return 4
+    if isinstance(pipe_blocks, bool) or not isinstance(pipe_blocks, int) or pipe_blocks <= 0:
+        raise ValueError(f"RoCE runtime pipe_blocks must be a positive integer, got {pipe_blocks!r}")
+    return pipe_blocks
+
+
 def _accepts_keyword(fn, name: str) -> bool:
     """True when ``fn`` declares an explicit parameter named ``name``."""
     if not callable(fn):

@@ -471,10 +471,16 @@ class PreparedDecoder:
                 name=name, workspace=workspace, pipelined=self.pipelined, device=self.device,
             )
         self.layers = []
+        n_layers = len(language.layers)
         for index, (module, layer_weights, layer_state) in enumerate(zip(
                 language.layers, weights.layers, state.layers, strict=True)):
             indexed = module.block_type == "indexed_attention"
             layer_rs_attn = (use_row_shard_mla and indexed) or (use_row_shard_kda and not indexed)
+            next_indexed = index + 1 < n_layers and language.layers[index + 1].block_type == "indexed_attention"
+            next_layer_rs_attn = (
+                index + 1 < n_layers
+                and ((use_row_shard_mla and next_indexed) or (use_row_shard_kda and not next_indexed))
+            )
             layer_template = None
             if layer_rs_attn:
                 if indexed:
@@ -502,6 +508,7 @@ class PreparedDecoder:
                 kda_records=None if kda_records is None or indexed else kda_records.layer(index),
                 pipelined=self.pipelined,
                 row_shard_attention=layer_rs_attn,
+                next_row_shard_attention=next_layer_rs_attn,
                 replicated_attention=layer_template,
                 runtime_weights=layer_rs_attn,
                 full_attention_input=full_attention_input if (self.pipelined and indexed and not use_row_shard_mla) else None,
