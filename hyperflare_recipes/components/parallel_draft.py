@@ -4,6 +4,7 @@
 
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 
@@ -33,6 +34,47 @@ def _draft_accepts_param(draft_factory, param_name: str) -> bool:
         return param_name in inspect.signature(draft_factory).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _decoder_accepts_draft_ctx(decoder) -> bool:
+    if decoder is None:
+        return False
+    flag = getattr(decoder, "accepts_draft_ctx", None)
+    if flag is not None:
+        return bool(flag)
+    try:
+        sig = inspect.signature(decoder)
+    except (TypeError, ValueError):
+        return False
+    return "draft_ctx" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def gather_packed_draft_ctx(
+    features: Mapping[str, torch.Tensor] | None,
+    metadata: Metadata,
+    *,
+    batch: int,
+    logit_offset: int,
+) -> torch.Tensor | None:
+    """Gather packed verification draft context rows aligned with ``metadata``."""
+    if not isinstance(features, Mapping):
+        return None
+    hh = features.get("head_hidden")
+    if hh is None:
+        return None
+    if hh.ndim == 2:
+        hh = hh.view(batch, -1, hh.shape[-1])
+    elif hh.ndim != 3 or hh.shape[0] != batch:
+        return None
+    t_pack = int(metadata.positions.shape[0])
+    req = metadata.requests.long()
+    col = torch.arange(t_pack, device=hh.device, dtype=torch.int64) - metadata.query_start_loc[req].long()
+    src_col = (col - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
+    gathered = hh[req, src_col]
+    valid = metadata.positions >= 0
+    return torch.where(valid[:, None], gathered, gathered.new_zeros(()))
 
 
 def prepare_sampling_broadcasts(proposals, verification, *, collectives, session, name, result_runtime=None):
@@ -135,6 +177,7 @@ class PreparedParallelDraftRound:
             **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
             **({"compact_logits": True} if self.use_compact_target_logits else {}),
         )
+        self._decoder_accepts_draft_ctx = _decoder_accepts_draft_ctx(self.decoder)
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -804,7 +847,18 @@ class PreparedParallelDraftRound:
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets)
-        hidden, logits, auxiliary, records = self.decoder(metadata)
+        accepts_ctx = getattr(self, "_decoder_accepts_draft_ctx", None)
+        if accepts_ctx is None:
+            accepts_ctx = _decoder_accepts_draft_ctx(self.decoder)
+        draft_ctx = (
+            gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=o.logit_offset)
+            if accepts_ctx
+            else None
+        )
+        if draft_ctx is not None:
+            hidden, logits, auxiliary, records = self.decoder(metadata, draft_ctx=draft_ctx)
+        else:
+            hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
         if getattr(self, "overlap_context", False):

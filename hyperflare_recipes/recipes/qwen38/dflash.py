@@ -178,9 +178,16 @@ class PreparedTarget:
             self.replay.functional(session=self.session, dynamic_metadata=True)
         self.scratch = self.auxiliary = self.commit_counts = None
 
-    def __call__(self, metadata):
+    @property
+    def accepts_draft_ctx(self) -> bool:
+        return bool(getattr(self.forward, "accepts_draft_ctx", False))
+
+    def __call__(self, metadata, *, draft_ctx: torch.Tensor | None = None):
         runtime = self.state.begin_runtime(metadata)
-        hidden, logits, auxiliary, records = self.forward(runtime)
+        if draft_ctx is not None:
+            hidden, logits, auxiliary, records = self.forward(runtime, draft_ctx=draft_ctx)
+        else:
+            hidden, logits, auxiliary, records = self.forward(runtime)
         return hidden, logits, auxiliary.draft_features, records
 
     def commit(self, counts, records=None, metadata=None):

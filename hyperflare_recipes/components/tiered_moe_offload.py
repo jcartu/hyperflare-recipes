@@ -173,6 +173,42 @@ def _fake_fork_direct_prefetch(
 
 
 @torch.library.custom_op(
+    "flare::tiered_moe_shadow_init_ctx",
+    mutates_args=("pred_scratch",),
+)
+def _op_shadow_init_ctx(
+    state: list[torch.Tensor],
+    pred_scratch: list[torch.Tensor],
+    draft_ctx: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    ctx_weights: list[torch.Tensor | None],
+    da_nw: torch.Tensor,
+    da_kvw: torch.Tensor,
+    ctx_mode: int,
+    t_cap: int,
+    cache_dir: str,
+) -> None:
+    _kernel_mod(cache_dir).tiered_moe_shadow_init_ctx(
+        state[0], state[2],
+        draft_ctx.contiguous() if draft_ctx is not None else None,
+        num_valid_tokens,
+        pred_scratch[1], pred_scratch[2], pred_scratch[3],
+        ctx_weights[0], ctx_weights[1], ctx_weights[2], ctx_weights[3], ctx_weights[4],
+        ctx_weights[5], ctx_weights[6],
+        da_nw, da_kvw,
+        ctx_mode, t_cap,
+    )
+
+
+@_op_shadow_init_ctx.register_fake
+def _fake_shadow_init_ctx(
+    state, pred_scratch, draft_ctx, num_valid_tokens,
+    ctx_weights, da_nw, da_kvw, ctx_mode, t_cap, cache_dir,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
     "flare::tiered_moe_fork_predict_shadow_recur",
     mutates_args=("state", "pred_scratch"),
 )
@@ -209,6 +245,10 @@ def _op_fork_predict_shadow_recur(
     top_k_margin: int,
     auxiliary_stream: int,
     cache_dir: str,
+    kv_slot_offset: int = 0,
+    start_slot: int = 0,
+    run_l0_gru: int = 0,
+    l0_add_ctx: int = 0,
 ) -> None:
     del order_dep
     main = torch.cuda.current_stream(source.device)
@@ -239,6 +279,7 @@ def _op_fork_predict_shadow_recur(
             cal_alpha_dma, cal_beta_dma,
             cal_alpha_nvme, cal_beta_nvme,
             use_calibrated, top_k_margin,
+            kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx,
         )
 
 
@@ -249,6 +290,7 @@ def _fake_fork_predict_shadow_recur(
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     inv_h_scale, gamma_dma, gamma_nvme, cal_alpha_dma, cal_beta_dma, cal_alpha_nvme, cal_beta_nvme,
     use_calibrated, top_k_margin, auxiliary_stream, cache_dir,
+    kv_slot_offset=0, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
 ) -> None:
     pass
 
@@ -351,6 +393,9 @@ def _op_embed_prefetch(
     use_calibrated: int,
     top_k_margin: int,
     cache_dir: str,
+    draft_ctx: torch.Tensor | None = None,
+    fc1_ctx_w: torch.Tensor | None = None,
+    gamma_ctx: float = 0.0,
 ) -> None:
     _kernel_mod(cache_dir).tiered_moe_embed_prefetch(
         state[0], state[1], state[2],
@@ -364,6 +409,9 @@ def _op_embed_prefetch(
         w_router_tgt, bias_tgt,
         target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
         gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin,
+        draft_ctx.contiguous() if draft_ctx is not None else None,
+        fc1_ctx_w,
+        gamma_ctx,
     )
 
 
@@ -373,6 +421,7 @@ def _fake_embed_prefetch(
     fc1_w, fc1_b, fc2_w, fc2_b, w_router_tgt, bias_tgt,
     target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin, cache_dir,
+    draft_ctx=None, fc1_ctx_w=None, gamma_ctx=0.0,
 ) -> None:
     pass
 
@@ -485,6 +534,18 @@ SHADOW_LAYER_NVME_KEYS: tuple[str, ...] = (
 )
 SHADOW_LAYER_KEYS: tuple[str, ...] = (*SHADOW_LAYER_REQUIRED_KEYS, *SHADOW_LAYER_NVME_KEYS)
 EMBED_RESHAPER_KEYS: tuple[str, ...] = ("fc1_w", "fc1_b", "fc2_w", "fc2_b")
+SHADOW_CTX_KEYS: tuple[str, ...] = (
+    "ctx.norm_w",
+    "ctx.fc1_w",
+    "ctx.fc1_b",
+    "ctx.fc2_w",
+    "ctx.fc2_b",
+)
+SHADOW_CTX_OPTIONAL_KEYS: tuple[str, ...] = (
+    "ctx.h0_gate",
+    "ctx.h0_null",
+    "ctx.meta",
+)
 
 
 def validate_offload_checkpoint(
@@ -624,6 +685,7 @@ def validate_offload_checkpoint(
             raise ValueError(f"predictor checkpoint missing Embed-Reshaper tensors: {', '.join(missing_emb)}")
         allowed_keys.update(f"{prefix}{k}" for k in EMBED_RESHAPER_KEYS)
         allowed_keys.add(f"{prefix}meta")
+        allowed_keys.add(f"{prefix}fc1_ctx_w")
 
         fc1_shape = tuple(raw[f"{prefix}fc1_w"].shape)
         if len(fc1_shape) != 2 or fc1_shape[1] != hidden_size:
@@ -636,12 +698,65 @@ def validate_offload_checkpoint(
         _expect_shape(f"{prefix}fc1_b", (r_e,))
         _expect_shape(f"{prefix}fc2_w", (num_experts, r_e))
         _expect_shape(f"{prefix}fc2_b", (num_experts,))
+        if f"{prefix}fc1_ctx_w" in raw:
+            _expect_shape(f"{prefix}fc1_ctx_w", (r_e, hidden_size))
+            if not raw[f"{prefix}fc1_ctx_w"].is_floating_point():
+                raise ValueError(
+                    f"predictor checkpoint tensor '{prefix}fc1_ctx_w' must have floating-point dtype, "
+                    f"got {raw[f'{prefix}fc1_ctx_w'].dtype}"
+                )
         if f"{prefix}meta" in raw and (raw[f"{prefix}meta"].ndim != 1 or raw[f"{prefix}meta"].numel() < 3):
             raise ValueError(
                 f"predictor checkpoint tensor '{prefix}meta' has shape {tuple(raw[f'{prefix}meta'].shape)}, "
                 f"expected 1D with >= 3 elements"
             )
         max_embed_r = max(max_embed_r, r_e)
+
+    ctx_present = any(k.startswith("ctx.") for k in raw)
+    if ctx_present:
+        missing_ctx = [k for k in SHADOW_CTX_KEYS if k not in raw]
+        if missing_ctx:
+            raise ValueError(
+                f"predictor checkpoint has partial draft-context tensors; missing: {', '.join(missing_ctx)}"
+            )
+        allowed_keys.update(SHADOW_CTX_KEYS)
+        allowed_keys.update(SHADOW_CTX_OPTIONAL_KEYS)
+        for ck in SHADOW_CTX_KEYS:
+            if not raw[ck].is_floating_point():
+                raise ValueError(
+                    f"predictor checkpoint tensor {ck!r} must have floating-point dtype, got {raw[ck].dtype}"
+                )
+        _expect_shape("ctx.norm_w", (hidden_size,))
+        ctx_fc1_shape = tuple(raw["ctx.fc1_w"].shape)
+        if len(ctx_fc1_shape) != 2 or ctx_fc1_shape[1] != hidden_size:
+            raise ValueError(
+                f"predictor checkpoint tensor 'ctx.fc1_w' has shape {ctx_fc1_shape}, expected (R_ctx, {hidden_size})"
+            )
+        ctx_r = int(ctx_fc1_shape[0])
+        if ctx_r <= 0 or ctx_r > 1024 or (ctx_r % 8) != 0:
+            raise ValueError(f"ShadowRecurDepthAttn 'ctx.fc1_w' rank must be a multiple of 8 in (0, 1024], got {ctx_r}")
+        _expect_shape("ctx.fc1_b", (ctx_r,))
+        _expect_shape("ctx.fc2_w", (d_model, ctx_r))
+        _expect_shape("ctx.fc2_b", (d_model,))
+        for opt_vec in ("ctx.h0_gate", "ctx.h0_null"):
+            if opt_vec in raw:
+                _expect_shape(opt_vec, (d_model,))
+                if not raw[opt_vec].is_floating_point():
+                    raise ValueError(
+                        f"predictor checkpoint tensor {opt_vec!r} must have floating-point dtype, "
+                        f"got {raw[opt_vec].dtype}"
+                    )
+        if "ctx.meta" in raw:
+            cm = raw["ctx.meta"]
+            if cm.ndim != 1 or cm.numel() < 1:
+                raise ValueError(
+                    f"predictor checkpoint tensor 'ctx.meta' has shape {tuple(cm.shape)}, expected 1D with >= 1 element"
+                )
+            if not (cm.is_floating_point() or cm.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)):
+                raise ValueError(f"predictor checkpoint tensor 'ctx.meta' has unsupported dtype {cm.dtype}")
+            raw_mode = float(cm.float().reshape(-1)[0].item())
+            if raw_mode not in (0.0, 1.0, 2.0):
+                raise ValueError(f"predictor checkpoint 'ctx.meta' ctx_mode must be 0, 1, or 2, got {raw_mode}")
 
     unexpected = sorted(set(raw.keys()) - allowed_keys)
     if unexpected:
@@ -1194,7 +1309,7 @@ class TieredMoeRuntime:
                 (2 * 8 * E + 4 * 8 * d_model + 2 * 8 * 512,), dtype=torch.float32, device=self.device,
             )
             self.shadow_state = persistent_zeros((8, d_model), dtype=torch.float32, device=self.device)
-            self.shadow_kv_cache = persistent_zeros((L, 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device)
+            self.shadow_kv_cache = persistent_zeros((L + 1, 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device)
         elif config.predictor_mode == "direct":
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
             self.logits_scratch = persistent_zeros((2 * 8 * E,), dtype=torch.float32, device=self.device)
@@ -1258,11 +1373,16 @@ class TieredMoeRuntime:
 
         # 6. Upload validated knapsack weights, priority order, and ShadowRecurDepthAttn / Embed-Reshaper tensors.
         self.shadow_shared_weights: list[torch.Tensor] = []
+        self.shadow_ctx_weights: list[torch.Tensor | None] = []
+        self.has_ctx_predictor: bool = False
+        self.ctx_mode: int = 0
+        self.has_ctx_h0_null: bool = False
         self.layer_pred_weights: dict[int, list[torch.Tensor | None]] = {}
         self.layer_pred_meta: dict[int, tuple[float, float, float, float, float, float, int]] = {}
         self.layer_inv_h_scale: dict[int, float] = {}
         self.embed_pred_weights: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        self.embed_pred_meta: dict[int, tuple[float, float, float, int, int]] = {}
+        self.embed_pred_ctx_weights: dict[int, torch.Tensor | None] = {}
+        self.embed_pred_meta: dict[int, tuple[float, float, float, int, int, float]] = {}
         layer_w_cpu = torch.full((L,), 1.0 / L, dtype=torch.float32)
         prio_cpu = torch.arange(E, dtype=torch.int32).unsqueeze(0).expand(L, E).contiguous()
 
@@ -1303,6 +1423,22 @@ class TieredMoeRuntime:
                             self.layer_inv_h_scale[l] = float(m[6])
                     else:
                         self.layer_pred_meta[l] = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0)
+                if "ctx.norm_w" in raw_ckpt:
+                    self.has_ctx_predictor = True
+                    ctx_items: list[torch.Tensor | None] = []
+                    for ck in (*SHADOW_CTX_KEYS, "ctx.h0_gate", "ctx.h0_null"):
+                        if ck in raw_ckpt:
+                            tc = persistent_copy(raw_ckpt[ck].to(device=self.device, dtype=torch.bfloat16).contiguous())
+                            record_numeric_tensor(tc)
+                            ctx_items.append(tc)
+                        else:
+                            ctx_items.append(None)
+                    self.shadow_ctx_weights = ctx_items
+                    self.has_ctx_h0_null = ctx_items[6] is not None
+                    if "ctx.meta" in raw_ckpt:
+                        self.ctx_mode = int(round(float(raw_ckpt["ctx.meta"].float().reshape(-1)[0].item())))
+                    else:
+                        self.ctx_mode = 0
                 for el in (0, 1, 2, 3):
                     if el < L and f"embed_L{el}.fc1_w" in raw_ckpt:
                         ed_list = []
@@ -1313,15 +1449,25 @@ class TieredMoeRuntime:
                             record_numeric_tensor(t)
                             ed_list.append(t)
                         self.embed_pred_weights[el] = tuple(ed_list)
+                        ctx_wk = f"embed_L{el}.fc1_ctx_w"
+                        if ctx_wk in raw_ckpt:
+                            tcw = persistent_copy(
+                                raw_ckpt[ctx_wk].to(device=self.device, dtype=torch.bfloat16).contiguous()
+                            )
+                            record_numeric_tensor(tcw)
+                            self.embed_pred_ctx_weights[el] = tcw
+                        else:
+                            self.embed_pred_ctx_weights[el] = None
                         em_k = f"embed_L{el}.meta"
                         if em_k in raw_ckpt:
                             em = raw_ckpt[em_k].float().tolist()
                             top_k_m = int(round(em[3])) if len(em) >= 4 else 0
+                            gamma_ctx = float(em[4]) if len(em) >= 5 else 0.0
                             self.embed_pred_meta[el] = (
-                                float(em[0]), float(em[1]), float(em[2]), 1 if em[1] > 0.0 else 0, top_k_m,
+                                float(em[0]), float(em[1]), float(em[2]), 1 if em[1] > 0.0 else 0, top_k_m, gamma_ctx,
                             )
                         else:
-                            self.embed_pred_meta[el] = (1.0, 0.0, 0.0, 0, 0)
+                            self.embed_pred_meta[el] = (1.0, 0.0, 0.0, 0, 0, 0.0)
 
         self.layer_weights = persistent_copy(layer_w_cpu.to(device=self.device))
         self.priority_order = persistent_copy(prio_cpu.to(device=self.device))
@@ -1438,11 +1584,74 @@ class TieredMoeRuntime:
                     return experts.runtime
         return None
 
+    @property
+    def uses_draft_ctx(self) -> bool:
+        """True when loaded predictor weights consume speculative draft context."""
+        if self.config.predictor_mode != "learned":
+            return False
+        if self.has_ctx_predictor:
+            return True
+        if any(w is not None for w in self.embed_pred_ctx_weights.values()):
+            return True
+        return any(len(m) >= 6 and m[5] != 0.0 for m in self.embed_pred_meta.values())
+
+    def step_shadow_params(self, has_draft_ctx: bool) -> tuple[int, int, int, int]:
+        """Return ``(kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx)`` for this step."""
+        if not self.has_ctx_predictor:
+            return (0, 0, 0, 0)
+        if has_draft_ctx:
+            return (
+                1,
+                0,
+                1 if self.ctx_mode == 1 else 0,
+                1 if self.ctx_mode == 2 else 0,
+            )
+        return (
+            1,
+            1,
+            1 if (self.ctx_mode == 1 and self.has_ctx_h0_null) else 0,
+            0,
+        )
+
+    def prepare_step_context(
+        self,
+        embedding: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None,
+        *,
+        draft_ctx: torch.Tensor | None = None,
+        spec_width: int | None = None,
+    ) -> None:
+        """Initialize optional Slot-0 draft context / initial GRU state and run ``embed_prefetch``."""
+        if self.config.predictor_mode != "learned":
+            return
+        if embedding.shape[0] > 8:
+            return  # Decode / low-concurrency speculative path only
+        if self.has_ctx_predictor and (draft_ctx is not None or (self.ctx_mode == 1 and self.has_ctx_h0_null)):
+            _op_shadow_init_ctx(
+                self.state_tensors,
+                self.pred_scratch,
+                draft_ctx,
+                num_valid_tokens,
+                self.shadow_ctx_weights,
+                self.shadow_shared_weights[10],
+                self.shadow_shared_weights[12],
+                self.ctx_mode,
+                int(embedding.shape[0]),
+                self.cache_dir,
+            )
+        self.embed_prefetch(
+            embedding,
+            num_valid_tokens,
+            draft_ctx=draft_ctx,
+            spec_width=spec_width,
+        )
+
     def embed_prefetch(
         self,
         embedding: torch.Tensor,
         num_valid_tokens: torch.Tensor | None,
         *,
+        draft_ctx: torch.Tensor | None = None,
         spec_width: int | None = None,
     ) -> None:
         """Pre-warm Layers 0..3 from token embeddings right after the embedding lookup."""
@@ -1459,7 +1668,12 @@ class TieredMoeRuntime:
             if m_dma_el == 0 and m_nvme_el == 0:
                 continue
             fc1_w, fc1_b, fc2_w, fc2_b = self.embed_pred_weights[el]
-            gamma_e, cal_a, cal_b, use_cal, top_k_m = self.embed_pred_meta.get(el, (1.0, 0.0, 0.0, 0, 0))
+            meta = self.embed_pred_meta.get(el, (1.0, 0.0, 0.0, 0, 0, 0.0))
+            gamma_e, cal_a, cal_b, use_cal, top_k_m = meta[:5]
+            gamma_ctx = meta[5] if len(meta) >= 6 else 0.0
+            fc1_ctx_w = self.embed_pred_ctx_weights.get(el) if draft_ctx is not None else None
+            eff_ctx = draft_ctx if (draft_ctx is not None and (fc1_ctx_w is not None or gamma_ctx != 0.0)) else None
+            eff_gamma_ctx = gamma_ctx if eff_ctx is not None else 0.0
             _op_embed_prefetch(
                 self.state_tensors, self.pred_scratch,
                 embedding, num_valid_tokens,
@@ -1467,6 +1681,7 @@ class TieredMoeRuntime:
                 self.router_weights[el], self.router_biases[el],
                 el, m_dma_el, m_nvme_el, width, self.config.router_score_code,
                 self.config.max_bg_inflight, gamma_e, cal_a, cal_b, use_cal, top_k_m, self.cache_dir,
+                eff_ctx, fc1_ctx_w, eff_gamma_ctx,
             )
 
     def horizons_for_layer(self, layer: int) -> tuple[int, int]:
@@ -1756,6 +1971,8 @@ class TieredMoeAttachment:
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime + shared S_active staging."""
 
+    accepts_draft_ctx: ClassVar[bool] = True
+
     @classmethod
     def from_offloaded_scales(
         cls,
@@ -1911,6 +2128,7 @@ class PreparedTieredRoutedExperts:
         prequant_a_values: torch.Tensor | None = None,
         prequant_a_scales: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
+        has_draft_ctx: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask
         if a_scales is not None:
@@ -1940,6 +2158,11 @@ class PreparedTieredRoutedExperts:
             if do_pred:
                 if rt.config.predictor_mode == "learned":
                     gd, gn, cad, cbd, can, cbn, use_cal = self._pred_meta
+                    step_fn = getattr(rt, "step_shadow_params", None)
+                    if step_fn is not None:
+                        kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx = step_fn(has_draft_ctx)
+                    else:
+                        kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx = (0, 0, 0, 0)
                     _op_fork_predict_shadow_recur(
                         rt.state_tensors, rt.pred_scratch,
                         source, ids, weights, num_valid_tokens,
@@ -1951,6 +2174,10 @@ class PreparedTieredRoutedExperts:
                         rt.config.max_bg_inflight,
                         self._inv_h_scale, gd, gn, cad, cbd, can, cbn, use_cal, self.top_k,
                         self.stream_handle, rt.cache_dir,
+                        kv_slot_offset,
+                        start_slot,
+                        run_l0_gru if self.layer == 0 else 0,
+                        l0_add_ctx if self.layer == 0 else 0,
                     )
                 else:
                     _op_fork_direct_prefetch(

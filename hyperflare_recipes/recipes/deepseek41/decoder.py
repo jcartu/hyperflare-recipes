@@ -2229,7 +2229,7 @@ class PreparedLayer:
 
     def __call__(self, incoming, pre_mix, metadata, indices, selection, *, boundary=None, window_cache=None,
                  image_mask=None, engram_projected=None, engram_gathered=None, engram_overlap=None,
-                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None):
+                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False):
         if getattr(self, "row_shard_dma", False):
             return self._run_row_shard_dma(incoming, pre_mix, metadata, indices, selection,
                 window_cache=window_cache, image_mask=image_mask, engram_projected=engram_projected,
@@ -2498,9 +2498,12 @@ class PreparedLayer:
             router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
                              if getattr(self, "has_valid_tokens", False) else {})
             route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
+            expert_kwargs = dict(router_kwargs)
+            if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
+                expert_kwargs["has_draft_ctx"] = True
             routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                                   selected_logits=route.selected_logits, image_mask=image_mask,
-                                  prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **router_kwargs)
+                                  prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **expert_kwargs)
             if pending_ffn_hc is not None:
                 shared = (self.shared(normalized) if self.concurrent_shared is None
                           else self.concurrent_shared.finish(pending, routed))
@@ -2535,8 +2538,11 @@ class PreparedLayer:
         router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
                          if getattr(self, "has_valid_tokens", False) else {})
         route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
+        expert_kwargs = dict(router_kwargs)
+        if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
+            expert_kwargs["has_draft_ctx"] = True
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
-                              selected_logits=route.selected_logits, image_mask=image_mask, **router_kwargs)
+                              selected_logits=route.selected_logits, image_mask=image_mask, **expert_kwargs)
         if (self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
@@ -3125,7 +3131,12 @@ class PreparedDecoder:
         self.scratch = self.metadata = self.output_scratch = self.output_metadata = None
         self.auxiliary = self.safe_tokens = self.head_hidden = self.local_logits = None
 
-    def __call__(self, metadata):
+    @property
+    def accepts_draft_ctx(self) -> bool:
+        rt = getattr(self, "_offload_runtime", None)
+        return bool(rt is not None and getattr(rt, "uses_draft_ctx", False))
+
+    def __call__(self, metadata, *, draft_ctx: torch.Tensor | None = None):
         source_metadata = metadata
         raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
@@ -3135,7 +3146,8 @@ class PreparedDecoder:
             self.vision.inject(metadata, embedding)
         offload_runtime = getattr(self, "_offload_runtime", None)
         if offload_runtime is not None and self.mode in ("decode", "verify"):
-            offload_runtime.embed_prefetch(embedding, metadata.live_counts[:1])
+            offload_runtime.prepare_step_context(embedding, metadata.live_counts[:1], draft_ctx=draft_ctx)
+        has_draft_ctx = draft_ctx is not None
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
             res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
@@ -3289,6 +3301,8 @@ class PreparedDecoder:
                 layer_kw["ffn_engram_overlaps"] = ffn_engram_overlaps
             if shard_inputs is not None and (decoder_start is None or index < decoder_start):
                 layer_kw["shard_inputs"] = shard_inputs
+            if has_draft_ctx:
+                layer_kw["has_draft_ctx"] = True
             layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
                 boundary=boundary, window_cache=None if staging is None else staging[index],

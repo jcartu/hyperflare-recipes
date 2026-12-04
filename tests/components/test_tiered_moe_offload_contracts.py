@@ -25,6 +25,8 @@ from hyperflare_recipes.components.tiered_moe_offload import (
     OffloadedLayerScales,
     PreparedTieredRoutedExperts,
     SHADOW_ATTN_DIM,
+    SHADOW_CTX_KEYS,
+    SHADOW_CTX_OPTIONAL_KEYS,
     SHADOW_LAYER_NVME_KEYS,
     SHADOW_LAYER_REQUIRED_KEYS,
     SHADOW_SHARED_KEYS,
@@ -859,3 +861,393 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+
+def _with_shadow_ctx_keys(
+    base: dict[str, torch.Tensor],
+    *,
+    hidden_size: int = 32,
+    d_model: int = 16,
+    ctx_r: int = 16,
+    ctx_mode: int = 0,
+    include_h0_gate: bool = False,
+    include_h0_null: bool = False,
+    include_embed_ctx: bool = False,
+) -> dict[str, torch.Tensor]:
+    ckpt = dict(base)
+    ckpt["ctx.norm_w"] = torch.ones((hidden_size,), dtype=torch.bfloat16)
+    ckpt["ctx.fc1_w"] = torch.zeros((ctx_r, hidden_size), dtype=torch.bfloat16)
+    ckpt["ctx.fc1_b"] = torch.zeros((ctx_r,), dtype=torch.bfloat16)
+    ckpt["ctx.fc2_w"] = torch.zeros((d_model, ctx_r), dtype=torch.bfloat16)
+    ckpt["ctx.fc2_b"] = torch.zeros((d_model,), dtype=torch.bfloat16)
+    ckpt["ctx.meta"] = torch.tensor([float(ctx_mode)], dtype=torch.float32)
+    if include_h0_gate:
+        ckpt["ctx.h0_gate"] = torch.zeros((d_model,), dtype=torch.bfloat16)
+    if include_h0_null:
+        ckpt["ctx.h0_null"] = torch.zeros((d_model,), dtype=torch.bfloat16)
+    if include_embed_ctx:
+        embed_r = int(ckpt["embed_L0.fc1_w"].shape[0])
+        ckpt["embed_L0.fc1_ctx_w"] = torch.zeros((embed_r, hidden_size), dtype=torch.bfloat16)
+        ckpt["embed_L0.meta"] = torch.tensor([1.0, 2.0, 0.0, 2.0, 0.25], dtype=torch.float32)
+    return ckpt
+
+
+def test_validate_offload_checkpoint_shadow_ctx_all_or_nothing_and_shapes():
+    v1 = _build_synthetic_shadow_recur_ckpt()
+    assert len(SHADOW_SHARED_KEYS) == 44
+    assert len(SHADOW_CTX_KEYS) == 5
+    assert SHADOW_CTX_OPTIONAL_KEYS == ("ctx.h0_gate", "ctx.h0_null", "ctx.meta")
+
+    # v1 checkpoint remains accepted with identical schema dict.
+    assert validate_offload_checkpoint(
+        v1, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+    ) == {"d_model": 16, "e_dim": 8, "d_attn": 256, "max_embed_r": 16}
+
+    # Valid v2 checkpoints across all 3 ctx_modes + optional gate/null/embed fc1_ctx_w.
+    for mode in (0, 1, 2):
+        v2 = _with_shadow_ctx_keys(
+            v1,
+            ctx_mode=mode,
+            include_h0_gate=(mode == 2),
+            include_h0_null=(mode == 1),
+            include_embed_ctx=True,
+        )
+        info = validate_offload_checkpoint(
+            v2, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+        assert info == {"d_model": 16, "e_dim": 8, "d_attn": 256, "max_embed_r": 16}
+
+    # All-or-nothing group semantics for SHADOW_CTX_KEYS.
+    for drop_key in SHADOW_CTX_KEYS:
+        partial = _with_shadow_ctx_keys(v1)
+        del partial[drop_key]
+        with pytest.raises(ValueError, match="partial draft-context tensors"):
+            validate_offload_checkpoint(
+                partial, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+            )
+
+    only_meta = dict(v1)
+    only_meta["ctx.meta"] = torch.tensor([0.0], dtype=torch.float32)
+    with pytest.raises(ValueError, match="partial draft-context tensors"):
+        validate_offload_checkpoint(
+            only_meta, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    # Shape and dtype checks for ctx.* and embed_L0.fc1_ctx_w.
+    bad_norm = _with_shadow_ctx_keys(v1)
+    bad_norm["ctx.norm_w"] = torch.ones((16,), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ctx.norm_w"):
+        validate_offload_checkpoint(
+            bad_norm, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_rank = _with_shadow_ctx_keys(v1, ctx_r=12)
+    with pytest.raises(ValueError, match="ctx.fc1_w"):
+        validate_offload_checkpoint(
+            bad_rank, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_fc2 = _with_shadow_ctx_keys(v1)
+    bad_fc2["ctx.fc2_w"] = torch.zeros((8, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ctx.fc2_w"):
+        validate_offload_checkpoint(
+            bad_fc2, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_gate = _with_shadow_ctx_keys(v1, include_h0_gate=True)
+    bad_gate["ctx.h0_gate"] = torch.zeros((8,), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ctx.h0_gate"):
+        validate_offload_checkpoint(
+            bad_gate, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_null_dtype = _with_shadow_ctx_keys(v1, include_h0_null=True)
+    bad_null_dtype["ctx.h0_null"] = torch.zeros((16,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="ctx.h0_null.*floating-point"):
+        validate_offload_checkpoint(
+            bad_null_dtype, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_mode = _with_shadow_ctx_keys(v1, ctx_mode=3)
+    with pytest.raises(ValueError, match="ctx_mode must be 0, 1, or 2"):
+        validate_offload_checkpoint(
+            bad_mode, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+    bad_embed_ctx = _with_shadow_ctx_keys(v1, include_embed_ctx=True)
+    bad_embed_ctx["embed_L0.fc1_ctx_w"] = torch.zeros((16, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="embed_L0.fc1_ctx_w"):
+        validate_offload_checkpoint(
+            bad_embed_ctx, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+        )
+
+
+def test_runtime_step_shadow_params_and_prepare_step_context(tmp_path, monkeypatch):
+    import hyperflare_recipes.components.tiered_moe_offload as offload_mod
+
+    cfg = TieredMoeConfig(
+        num_layers=5,
+        num_experts=8,
+        hidden_size=32,
+        intermediate_size=16,
+        top_k=2,
+        extents_dir=tmp_path / "ext",
+        predictor_mode="learned",
+        predictor_weights_path=tmp_path / "dummy.safetensors",
+    )
+
+    def _make_rt(*, has_ctx: bool, ctx_mode: int = 0, has_h0_null: bool = False, has_embed_ctx: bool = False):
+        rt = object.__new__(TieredMoeRuntime)
+        rt.config = cfg
+        rt.k_dma = 2
+        rt.k_nvme = 4
+        rt.cache_dir = str(tmp_path)
+        rt.state_tensors = [torch.zeros(1)] * 22
+        rt.pred_scratch = [torch.zeros(1)] * 4
+        rt.shadow_shared_weights = [torch.zeros(1)] * 44
+        rt.shadow_ctx_weights = [torch.zeros(1)] * 5 + [None, torch.zeros(1) if has_h0_null else None]
+        rt.has_ctx_predictor = has_ctx
+        rt.ctx_mode = ctx_mode
+        rt.has_ctx_h0_null = has_h0_null
+        rt.embed_pred_weights = {0: (torch.zeros(1), torch.zeros(1), torch.zeros(1), torch.zeros(1))}
+        rt.embed_pred_ctx_weights = {0: torch.zeros(1) if has_embed_ctx else None}
+        rt.embed_pred_meta = {0: (1.0, 0.0, 0.0, 0, 0, 0.5 if has_embed_ctx else 0.0)}
+        rt.router_weights = tuple(torch.zeros((8, 32), dtype=torch.bfloat16) for _ in range(5))
+        rt.router_biases = (None,) * 5
+        return rt
+
+    # v1 runtime: bit-exact v1 params regardless of has_draft_ctx.
+    rt_v1 = _make_rt(has_ctx=False)
+    assert rt_v1.uses_draft_ctx is False
+    assert rt_v1.step_shadow_params(False) == (0, 0, 0, 0)
+    assert rt_v1.step_shadow_params(True) == (0, 0, 0, 0)
+
+    # v2 runtime across all 3 ctx_modes.
+    rt_m0 = _make_rt(has_ctx=True, ctx_mode=0)
+    assert rt_m0.uses_draft_ctx is True
+    assert rt_m0.step_shadow_params(True) == (1, 0, 0, 0)
+    assert rt_m0.step_shadow_params(False) == (1, 1, 0, 0)
+
+    rt_m1_null = _make_rt(has_ctx=True, ctx_mode=1, has_h0_null=True)
+    assert rt_m1_null.step_shadow_params(True) == (1, 0, 1, 0)
+    assert rt_m1_null.step_shadow_params(False) == (1, 1, 1, 0)
+
+    rt_m1_nonull = _make_rt(has_ctx=True, ctx_mode=1, has_h0_null=False)
+    assert rt_m1_nonull.step_shadow_params(True) == (1, 0, 1, 0)
+    assert rt_m1_nonull.step_shadow_params(False) == (1, 1, 0, 0)
+
+    rt_m2 = _make_rt(has_ctx=True, ctx_mode=2, has_embed_ctx=True)
+    assert rt_m2.step_shadow_params(True) == (1, 0, 0, 1)
+    assert rt_m2.step_shadow_params(False) == (1, 1, 0, 0)
+
+    init_calls: list[tuple] = []
+    embed_calls: list[tuple] = []
+    monkeypatch.setattr(offload_mod, "_op_shadow_init_ctx", lambda *args: init_calls.append(args))
+    monkeypatch.setattr(offload_mod, "_op_embed_prefetch", lambda *args: embed_calls.append(args))
+
+    emb = torch.zeros((4, 32), dtype=torch.bfloat16)
+    ctx = torch.ones((4, 32), dtype=torch.bfloat16)
+    nv = torch.tensor([4], dtype=torch.int32)
+
+    # Prefill guard (>8 tokens) skips both init_ctx and embed_prefetch.
+    rt_m2.prepare_step_context(torch.zeros((9, 32), dtype=torch.bfloat16), nv, draft_ctx=torch.zeros((9, 32), dtype=torch.bfloat16))
+    assert init_calls == [] and embed_calls == []
+
+    # Decode/verify with draft_ctx invokes both init_ctx and embed_prefetch with ctx + gamma_ctx.
+    rt_m2.prepare_step_context(emb, nv, draft_ctx=ctx)
+    assert len(init_calls) == 1
+    assert init_calls[0][2] is ctx
+    assert init_calls[0][7] == 2
+    assert init_calls[0][8] == 4
+    assert len(embed_calls) == 1
+    assert embed_calls[0][-3] is ctx
+    assert embed_calls[0][-2] is rt_m2.embed_pred_ctx_weights[0]
+    assert embed_calls[0][-1] == 0.5
+
+    # v1 runtime never calls init_ctx and passes None/0.0 to embed_prefetch even if draft_ctx is supplied.
+    init_calls.clear()
+    embed_calls.clear()
+    rt_v1.prepare_step_context(emb, nv, draft_ctx=ctx)
+    assert init_calls == []
+    assert len(embed_calls) == 1
+    assert embed_calls[0][-3] is None
+    assert embed_calls[0][-2] is None
+    assert embed_calls[0][-1] == 0.0
+
+    # Custom op registrations exist under torch.ops.flare.
+    assert hasattr(torch.ops.flare, "tiered_moe_shadow_init_ctx")
+    assert hasattr(torch.ops.flare, "tiered_moe_fork_predict_shadow_recur")
+    assert hasattr(torch.ops.flare, "tiered_moe_embed_prefetch")
+
+
+@pytest.mark.parametrize("logit_offset", [0, 1])
+def test_gather_packed_draft_ctx_ragged_dspark_and_dflash2(logit_offset: int):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel_draft import gather_packed_draft_ctx
+
+    batch, block, width, hidden, cap = 2, 5, 5, 8, 8
+    # Encode unique identifiable vectors hh[req, c] = req * 100 + c + 1.
+    hh = torch.zeros((batch, block, hidden), dtype=torch.bfloat16)
+    for r in range(batch):
+        for c in range(block):
+            hh[r, c] = float(r * 100 + c + 1)
+
+    # Ragged limits [3, 2] packed into token_capacity=8 -> rows 5..7 are -1 pad rows.
+    starts = torch.tensor([10, 20], dtype=torch.int64)
+    limits = torch.tensor([3, 2], dtype=torch.int32)
+    state_rows = torch.tensor([0, 1], dtype=torch.int64)
+    pages = torch.zeros((batch, 2), dtype=torch.int32)
+    candidates = torch.arange(batch * width, dtype=torch.int64).view(batch, width)
+    live_rows = torch.tensor([2], dtype=torch.int32)
+
+    meta = Metadata.pack(
+        starts, limits, state_rows, pages, candidates, live_rows,
+        token_capacity=cap, sample_count=batch * width, max_query_tokens=width,
+    )
+    packed = gather_packed_draft_ctx({"head_hidden": hh}, meta, batch=batch, logit_offset=logit_offset)
+    assert packed is not None
+    assert packed.shape == (cap, hidden)
+    assert packed.dtype == torch.bfloat16
+
+    expected = torch.zeros((cap, hidden), dtype=torch.bfloat16)
+    # Request 0: packed rows 0, 1, 2 (cols 0, 1, 2)
+    # Request 1: packed rows 3, 4    (cols 0, 1)
+    # Pad rows:  5, 6, 7             (positions == -1 -> zero)
+    for row_idx, (req_idx, col_idx) in enumerate(((0, 0), (0, 1), (0, 2), (1, 0), (1, 1))):
+        src_col = max(0, min(block - 1, col_idx - 1 + logit_offset))
+        expected[row_idx] = hh[req_idx, src_col]
+    assert torch.equal(packed, expected)
+    assert torch.all(meta.positions[5:] == -1)
+    assert torch.all(packed[5:] == 0)
+
+    # Inactive request 0 (limits = [0, 2]) gathers request 1 into packed rows 0..1 and zeroes 2..7.
+    meta_inactive = Metadata.pack(
+        starts, torch.tensor([0, 2], dtype=torch.int32), state_rows, pages, candidates,
+        torch.tensor([1], dtype=torch.int32),
+        token_capacity=cap, sample_count=batch * width, max_query_tokens=width,
+    )
+    packed_inact = gather_packed_draft_ctx({"head_hidden": hh}, meta_inactive, batch=batch, logit_offset=logit_offset)
+    assert packed_inact is not None
+    expected_inact = torch.zeros((cap, hidden), dtype=torch.bfloat16)
+    for row_idx, col_idx in enumerate((0, 1)):
+        src_col = max(0, min(block - 1, col_idx - 1 + logit_offset))
+        expected_inact[row_idx] = hh[1, src_col]
+    assert torch.equal(packed_inact, expected_inact)
+
+
+def test_parallel_draft_verify_forwards_draft_ctx_only_when_decoder_accepts(monkeypatch):
+    from hyperflare_recipes.components import parallel_draft
+
+    batch, width, block, hidden, vocab, cap = 2, 4, 4, 8, 6, 6
+
+    def _run_verify(decoder_obj):
+        rnd = object.__new__(parallel_draft.PreparedParallelDraftRound)
+        rnd.batch = batch
+        rnd.width = width
+        rnd.target_token_capacity = cap
+        rnd.vocabulary_parallel = False
+        rnd.use_compact_target_logits = False
+        rnd.decoder = decoder_obj
+        rnd.context = None
+        rnd.owner = SimpleNamespace(
+            logit_offset=0,
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.tensor([0, 1], dtype=torch.int32),
+                query_lengths=torch.tensor([3, 2], dtype=torch.int32),
+                request_state_rows=torch.tensor([[0], [1]], dtype=torch.int64),
+                page_tables=torch.zeros((2, 2), dtype=torch.int32),
+                live_rows=torch.tensor([2], dtype=torch.int32),
+            ),
+            requests=SimpleNamespace(capacity=2),
+            pool=SimpleNamespace(last_hidden=torch.zeros((2, hidden), dtype=torch.bfloat16)),
+            weights=SimpleNamespace(config=SimpleNamespace(text={"hidden_size": hidden})),
+            completion=None,
+        )
+        target_op = SimpleNamespace(
+            layout={"probabilities": ((batch, width, vocab), torch.float32), "valid": ((batch, width), torch.bool)},
+            run=lambda scratch, logits, **kw: (scratch["probabilities"].fill_(1.0 / vocab), scratch["valid"].fill_(True)),
+        )
+        verify_op = SimpleNamespace(
+            layout={},
+            run=lambda scratch, *a, **kw: SimpleNamespace(valid=torch.ones((batch, width), dtype=torch.bool)),
+        )
+        commit_op = lambda logits, **kw: SimpleNamespace(emitted_count=torch.ones(batch, dtype=torch.int64))
+        rnd.operations = (target_op, (), verify_op, commit_op)
+
+        hh = torch.arange(batch * block * hidden, dtype=torch.bfloat16).view(batch, block, hidden)
+        proposal = parallel_draft.DraftProposalState(
+            before=torch.tensor([5, 9], dtype=torch.int64),
+            active=torch.tensor([True, True]),
+            candidates=torch.zeros((batch, width), dtype=torch.int64),
+            drafts=torch.zeros((batch, width - 1), dtype=torch.int64),
+            valid=torch.ones((batch, width - 1), dtype=torch.bool),
+            base_offset=torch.zeros(batch, dtype=torch.int64),
+            metadata=None,
+            features={"head_hidden": hh},
+        )
+        monkeypatch.setattr(parallel_draft, "save_hidden", lambda *a, **kw: None)
+        rnd.verify(probabilities=torch.full((batch, width - 1, vocab), 1.0 / vocab), proposal=proposal)
+
+    seen_ctx = {}
+
+    class _CtxDecoder:
+        accepts_draft_ctx = True
+
+        def __call__(self, metadata, *, draft_ctx=None):
+            seen_ctx["draft_ctx"] = draft_ctx
+            seen_ctx["metadata"] = metadata
+            return (
+                torch.zeros((batch * width, hidden), dtype=torch.bfloat16),
+                torch.zeros((batch * width, vocab), dtype=torch.float32),
+                None,
+                None,
+            )
+
+        def commit(self, counts, records, metadata):
+            pass
+
+    _run_verify(_CtxDecoder())
+    assert seen_ctx["draft_ctx"] is not None
+    assert seen_ctx["draft_ctx"].shape == (cap, hidden)
+    assert torch.all(seen_ctx["draft_ctx"][5:] == 0)
+
+    called_legacy = []
+
+    class _LegacyDecoder:
+        def __call__(self, metadata):
+            called_legacy.append(metadata)
+            return (
+                torch.zeros((batch * width, hidden), dtype=torch.bfloat16),
+                torch.zeros((batch * width, vocab), dtype=torch.float32),
+                None,
+                None,
+            )
+
+        def commit(self, counts, records, metadata):
+            pass
+
+    _run_verify(_LegacyDecoder())
+    assert len(called_legacy) == 1
+
+
+def test_dflash2_prepared_draft_call_returns_head_hidden_features():
+    from hyperflare_recipes.components.dflash2 import PreparedDraft
+
+    batch, block_size, hidden_size, vocab = 2, 4, 16, 32
+    draft = object.__new__(PreparedDraft)
+    draft.block_size = block_size
+    draft.hidden_size = hidden_size
+
+    hidden = torch.arange(batch * block_size * hidden_size, dtype=torch.bfloat16).view(batch * block_size, hidden_size)
+    logits = torch.zeros((batch * block_size, vocab), dtype=torch.float32)
+    sel_feats = torch.ones((batch, block_size, 8), dtype=torch.bfloat16)
+    draft.forward = lambda metadata: (hidden, logits, sel_feats)
+
+    result = draft(metadata=SimpleNamespace())
+    assert len(result) == 3
+    out_logits, out_sel, features = result
+    assert out_logits is logits
+    assert out_sel is sel_feats
+    assert isinstance(features, dict) and "head_hidden" in features
+    assert features["head_hidden"].shape == (batch, block_size, hidden_size)
+    assert torch.equal(features["head_hidden"], hidden.view(batch, block_size, hidden_size))

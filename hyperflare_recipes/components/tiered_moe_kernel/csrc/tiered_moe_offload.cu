@@ -36,6 +36,7 @@ constexpr uint64_t BOUNCE_HOST_OFFSET = 0xffffffffffffffffULL;
 
 constexpr int SMEM_CAP = 1024;
 constexpr int MAX_STAGING_SLOTS = 128;
+constexpr int MAX_DEPTH_SLOTS = 136;
 
 struct alignas(64) ControlHeader {
     // Cache line 0 (0..64): startup geometry populated by Helios before tuning graphs run.
@@ -1322,6 +1323,185 @@ __device__ __forceinline__ void dot_bf16_uint4_multi(
 // state s_l -> 4-head causal depth-axis self-attention over [s_0..s_l] -> shared 4-block
 // FiLM-modulated SwiGLU trunk -> optional NVMe block -> folded Q_eff dual-horizon scoring.
 
+__global__ void shadow_ctx_lo_kernel(
+    const uint8_t* control_raw,
+    const int64_t* dir_meta,
+    const __nv_bfloat16* __restrict__ ctx_in,      // [T, H]
+    const int32_t* __restrict__ num_valid_ptr,
+    const __nv_bfloat16* __restrict__ ctx_norm_w,  // [H]
+    const __nv_bfloat16* __restrict__ fc1_w,       // [R_ctx, H]
+    const __nv_bfloat16* __restrict__ fc1_b,       // [R_ctx]
+    float* __restrict__ a_out,                     // [T, R_ctx]
+    int T_cap, int H, int R_ctx
+) {
+    if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    const int n_tok = min(8, (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap);
+    if (n_tok <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r = blockIdx.x * 8 + warp;
+    const float inv_H = 1.0f / static_cast<float>(H);
+    const int n4 = H >> 3;
+
+    __shared__ float s_inv_rms[8];
+    __shared__ float s_red[8];
+
+    // Pass 1: per-token RMSNorm inverse RMS across H (no smem cap on H)
+    for (int t = 0; t < n_tok; ++t) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(ctx_in + static_cast<size_t>(t) * H);
+        float sq = 0.0f;
+        for (int i = tid; i < n4; i += 256) {
+            uint4 vx = x4[i];
+            const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fx = __bfloat1622float2(px[k]);
+                sq += fx.x * fx.x + fx.y * fx.y;
+            }
+        }
+        sq = warp_sum(sq);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_inv_rms[t] = rsqrtf(tot * inv_H + 1e-5f);
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: fused RMSNorm + fc1 GEMV + SiLU (4-token tiling amortizes norm_w and fc1_w)
+    if (r < R_ctx) {
+        const uint4* nw4 = reinterpret_cast<const uint4*>(ctx_norm_w);
+        const uint4* w4 = reinterpret_cast<const uint4*>(fc1_w + static_cast<size_t>(r) * H);
+        const float br = __bfloat162float(fc1_b[r]);
+        for (int t0 = 0; t0 < n_tok; t0 += 4) {
+            const int tc = min(4, n_tok - t0);
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = lane; i < n4; i += 32) {
+                uint4 vnw = nw4[i];
+                uint4 vw = w4[i];
+                const __nv_bfloat162* pnw = reinterpret_cast<const __nv_bfloat162*>(&vnw);
+                const __nv_bfloat162* pw = reinterpret_cast<const __nv_bfloat162*>(&vw);
+                float2 nw0 = __bfloat1622float2(pnw[0]);
+                float2 nw1 = __bfloat1622float2(pnw[1]);
+                float2 nw2 = __bfloat1622float2(pnw[2]);
+                float2 nw3 = __bfloat1622float2(pnw[3]);
+                float2 w0 = __bfloat1622float2(pw[0]);
+                float2 w1 = __bfloat1622float2(pw[1]);
+                float2 w2 = __bfloat1622float2(pw[2]);
+                float2 w3 = __bfloat1622float2(pw[3]);
+                float2 eff0 = make_float2(nw0.x * w0.x, nw0.y * w0.y);
+                float2 eff1 = make_float2(nw1.x * w1.x, nw1.y * w1.y);
+                float2 eff2 = make_float2(nw2.x * w2.x, nw2.y * w2.y);
+                float2 eff3 = make_float2(nw3.x * w3.x, nw3.y * w3.y);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    if (k < tc) {
+                        uint4 vx = reinterpret_cast<const uint4*>(ctx_in + static_cast<size_t>(t0 + k) * H)[i];
+                        const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
+                        float2 x0 = __bfloat1622float2(px[0]);
+                        float2 x1 = __bfloat1622float2(px[1]);
+                        float2 x2 = __bfloat1622float2(px[2]);
+                        float2 x3 = __bfloat1622float2(px[3]);
+                        acc[k] += x0.x * eff0.x + x0.y * eff0.y
+                                + x1.x * eff1.x + x1.y * eff1.y
+                                + x2.x * eff2.x + x2.y * eff2.y
+                                + x3.x * eff3.x + x3.y * eff3.y;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k < tc) {
+                    float s = warp_sum(acc[k]) * s_inv_rms[t0 + k];
+                    if (lane == 0) {
+                        a_out[static_cast<size_t>(t0 + k) * R_ctx + r] = silu_f(s + br);
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void shadow_ctx_hi_kernel(
+    const uint8_t* control_raw,
+    const int64_t* dir_meta,
+    const float* __restrict__ a_in,               // [T, R_ctx]
+    const int32_t* __restrict__ num_valid_ptr,
+    const __nv_bfloat16* __restrict__ fc2_w,      // [D, R_ctx]
+    const __nv_bfloat16* __restrict__ fc2_b,      // [D]
+    const __nv_bfloat16* __restrict__ h0_gate,    // [D] or nullptr
+    float* __restrict__ s_ctx_out,                // [T, D]
+    float* __restrict__ s_state_out,              // [T, D] or nullptr
+    int ctx_mode, int T_cap, int R_ctx, int D
+) {
+    if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    const int n_tok = min(8, (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap);
+    if (n_tok <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d = blockIdx.x * 8 + warp;
+
+    __shared__ float s_a[2 * 1024];
+
+    const __nv_bfloat16* w2 = (d < D) ? (fc2_w + static_cast<size_t>(d) * R_ctx) : nullptr;
+    const float bd = (d < D) ? __bfloat162float(fc2_b[d]) : 0.0f;
+    const float gd = (d < D && ctx_mode == 2 && h0_gate != nullptr) ? __bfloat162float(h0_gate[d]) : 1.0f;
+
+    for (int t0 = 0; t0 < n_tok; t0 += 2) {
+        const int tc = min(2, n_tok - t0);
+        for (int k = 0; k < tc; ++k) {
+            for (int j = tid; j < R_ctx; j += 256) {
+                s_a[k * R_ctx + j] = a_in[static_cast<size_t>(t0 + k) * R_ctx + j];
+            }
+        }
+        __syncthreads();
+        if (d < D) {
+            float acc[2];
+            dot_f32_bf16_uint4_multi<2>(s_a, w2, R_ctx, R_ctx, tc, lane, acc);
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                if (k < tc) {
+                    float val = warp_sum(acc[k]) + bd;
+                    if (lane == 0) {
+                        const size_t idx = static_cast<size_t>(t0 + k) * D + d;
+                        s_ctx_out[idx] = val;
+                        if (s_state_out != nullptr) {
+                            s_state_out[idx] = (ctx_mode == 2) ? (gd * val) : val;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void shadow_init_h0_null_kernel(
+    const uint8_t* control_raw,
+    const int64_t* dir_meta,
+    const int32_t* __restrict__ num_valid_ptr,
+    const __nv_bfloat16* __restrict__ h0_null,    // [D]
+    float* __restrict__ s_state_out,              // [T, D]
+    int T_cap, int D
+) {
+    if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    const int n_tok = min(8, (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap);
+    if (n_tok <= 0) return;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < D) {
+        const float v = __bfloat162float(h0_null[d]);
+        for (int t = 0; t < n_tok; ++t) {
+            s_state_out[static_cast<size_t>(t) * D + d] = v;
+        }
+    }
+}
+
 __global__ void shadow_encode_lo_kernel(
     const uint8_t* control_raw,
     const int64_t* dir_meta,
@@ -1385,7 +1565,7 @@ __global__ void shadow_encode_hi_kernel(
     const __nv_bfloat16* __restrict__ e_up,         // [D, E_dim]
     const __nv_bfloat16* __restrict__ p_in_b,       // [D]
     float* __restrict__ u_out,                      // [T, D] (or shadow_state directly if layer == 0!)
-    int T_cap, int H, int D, int R_in, int E_dim, float inv_h_scale
+    int T_cap, int H, int D, int R_in, int E_dim, float inv_h_scale, int add_to_out = 0
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
@@ -1422,7 +1602,11 @@ __global__ void shadow_encode_hi_kernel(
                     float sp = warp_sum(dp[k]);
                     float sb = warp_sum(db[k]);
                     float se = warp_sum(de[k]);
-                    if (lane == 0) u_out[(t0 + k) * D + d] = inv_h_scale * sp + sb + se + bd;
+                    if (lane == 0) {
+                        const float val = inv_h_scale * sp + sb + se + bd;
+                        const size_t idx = static_cast<size_t>(t0 + k) * D + d;
+                        u_out[idx] = add_to_out ? (u_out[idx] + val) : val;
+                    }
                 }
             }
         }
@@ -1588,13 +1772,14 @@ __global__ void shadow_depth_attn_qkv_kernel(
     const float* __restrict__ s_state,         // [T, D]
     const int32_t* __restrict__ num_valid_ptr,
     const __nv_bfloat16* __restrict__ da_nw,   // [D]
-    const __nv_bfloat16* __restrict__ da_qw,   // [D_attn, D]
+    const __nv_bfloat16* __restrict__ da_qw,   // [D_attn, D] or nullptr when q_out == nullptr
     const __nv_bfloat16* __restrict__ da_kvw,  // [2*D_attn, D]
-    float* __restrict__ q_out,                 // [T, D_attn]
-    float* __restrict__ kv_cache,              // [L, 2, 8, D_attn]
-    int layer, int T_cap, int D, int D_attn
+    float* __restrict__ q_out,                 // [T, D_attn] or nullptr (skips Q GEMV for Slot 0)
+    float* __restrict__ kv_cache,              // [L+1, 2, 8, D_attn]
+    int kv_slot, int T_cap, int D, int D_attn
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    if (kv_slot < 0 || kv_slot >= MAX_DEPTH_SLOTS) return;
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
 
@@ -1607,8 +1792,8 @@ __global__ void shadow_depth_attn_qkv_kernel(
     __shared__ float s_x[1024];
     __shared__ float s_red[8];
 
-    const size_t k_layer_base = (static_cast<size_t>(layer) * 2) * 8 * D_attn;
-    const size_t v_layer_base = (static_cast<size_t>(layer) * 2 + 1) * 8 * D_attn;
+    const size_t k_layer_base = (static_cast<size_t>(kv_slot) * 2) * 8 * D_attn;
+    const size_t v_layer_base = (static_cast<size_t>(kv_slot) * 2 + 1) * 8 * D_attn;
 
     for (int t = 0; t < n_tok; ++t) {
         float sq = 0.0f;
@@ -1631,11 +1816,13 @@ __global__ void shadow_depth_attn_qkv_kernel(
         __syncthreads();
 
         if (c < D_attn) {
-            float dq = warp_sum(dot_f32_bf16_uint4(s_x, da_qw + static_cast<size_t>(c) * D, D, lane, 32));
+            float dq = (q_out != nullptr && da_qw != nullptr)
+                ? warp_sum(dot_f32_bf16_uint4(s_x, da_qw + static_cast<size_t>(c) * D, D, lane, 32))
+                : 0.0f;
             float dk = warp_sum(dot_f32_bf16_uint4(s_x, da_kvw + static_cast<size_t>(c) * D, D, lane, 32));
             float dv = warp_sum(dot_f32_bf16_uint4(s_x, da_kvw + static_cast<size_t>(D_attn + c) * D, D, lane, 32));
             if (lane == 0) {
-                q_out[t * D_attn + c] = dq;
+                if (q_out != nullptr) q_out[t * D_attn + c] = dq;
                 kv_cache[k_layer_base + static_cast<size_t>(t) * D_attn + c] = dk;
                 kv_cache[v_layer_base + static_cast<size_t>(t) * D_attn + c] = dv;
             }
@@ -1644,17 +1831,18 @@ __global__ void shadow_depth_attn_qkv_kernel(
     }
 }
 
-// 4 CTAs (1 per head), 64 threads (hd = 64): causal scaled dot-product attention over j = 0 .. layer!
+// 4 CTAs (1 per head), 64 threads (hd = 64): causal scaled dot-product attention over j = start_slot .. kv_slot!
 __global__ void shadow_depth_attn_sdpa_kernel(
     const uint8_t* control_raw,
     const int64_t* dir_meta,
     const float* __restrict__ q_in,            // [T, D_attn]
-    const float* __restrict__ kv_cache,        // [L, 2, 8, D_attn]
+    const float* __restrict__ kv_cache,        // [L+1, 2, 8, D_attn]
     const int32_t* __restrict__ num_valid_ptr,
     float* __restrict__ attn_out,              // [T, D_attn]
-    int layer, int T_cap, int D_attn
+    int kv_slot, int start_slot, int T_cap, int D_attn
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    if (kv_slot < 0 || kv_slot >= MAX_DEPTH_SLOTS || start_slot < 0 || start_slot > kv_slot) return;
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
 
@@ -1663,15 +1851,14 @@ __global__ void shadow_depth_attn_sdpa_kernel(
     const int warp = i >> 5;
     const int lane = i & 31;
     const int c = head * 64 + i;
-    const int depth = layer + 1;
 
     __shared__ float s_w[2];
-    __shared__ float s_scores[128];
+    __shared__ float s_scores[MAX_DEPTH_SLOTS];
     const float scale = 0.125f;  // 1 / sqrt(64)
 
     for (int t = 0; t < n_tok; ++t) {
         const float qv = q_in[t * D_attn + c];
-        for (int j = 0; j < depth; ++j) {
+        for (int j = start_slot; j <= kv_slot; ++j) {
             const size_t k_off = (static_cast<size_t>(j) * 2) * 8 * D_attn + static_cast<size_t>(t) * D_attn + c;
             float prod = qv * kv_cache[k_off];
             prod = warp_sum(prod);
@@ -1680,22 +1867,22 @@ __global__ void shadow_depth_attn_sdpa_kernel(
             if (i == 0) s_scores[j] = (s_w[0] + s_w[1]) * scale;
             __syncthreads();
         }
-        // Softmax across 0 .. depth - 1 on thread 0 (depth <= 48, < 0.2 us)
+        // Softmax across start_slot .. kv_slot on thread 0 (depth <= MAX_DEPTH_SLOTS, < 0.2 us)
         if (i == 0) {
             float mx = -1e30f;
-            for (int j = 0; j < depth; ++j) mx = fmaxf(mx, s_scores[j]);
+            for (int j = start_slot; j <= kv_slot; ++j) mx = fmaxf(mx, s_scores[j]);
             float sum = 0.0f;
-            for (int j = 0; j < depth; ++j) {
+            for (int j = start_slot; j <= kv_slot; ++j) {
                 float e = expf(s_scores[j] - mx);
                 s_scores[j] = e;
                 sum += e;
             }
             float inv = 1.0f / fmaxf(sum, 1e-12f);
-            for (int j = 0; j < depth; ++j) s_scores[j] *= inv;
+            for (int j = start_slot; j <= kv_slot; ++j) s_scores[j] *= inv;
         }
         __syncthreads();
         float acc = 0.0f;
-        for (int j = 0; j < depth; ++j) {
+        for (int j = start_slot; j <= kv_slot; ++j) {
             const size_t v_off = (static_cast<size_t>(j) * 2 + 1) * 8 * D_attn + static_cast<size_t>(t) * D_attn + c;
             acc += s_scores[j] * kv_cache[v_off];
         }
@@ -1898,7 +2085,9 @@ __global__ void score_horizons_dual_kernel(
     float* __restrict__ logits_dma_out,              // [T, E]
     float* __restrict__ logits_nvme_out,             // [T, E] or nullptr
     int T_cap, int H, int E, int D_b, int is_sigmoid, int tl_nvme,
-    float gamma_dma, float gamma_nvme
+    float gamma_dma, float gamma_nvme,
+    const __nv_bfloat16* __restrict__ ctx_in = nullptr,
+    float gamma_ctx = 0.0f
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
 
@@ -1928,9 +2117,10 @@ __global__ void score_horizons_dual_kernel(
     const float gamma = is_nvme ? gamma_nvme : gamma_dma;
     float* out_base = is_nvme ? logits_nvme_out : logits_dma_out;
 
+    const bool use_ctx = (!is_nvme && ctx_in != nullptr && gamma_ctx != 0.0f);
     for (int t0 = 0; t0 < n_tok; t0 += 4) {
         const int tc = min(4, n_tok - t0);
-        float acc_h[4], acc_q[4];
+        float acc_h[4], acc_q[4], acc_c[4];
         dot_bf16_uint4_multi<4>(h_in + static_cast<size_t>(t0) * H, w_base, H, tc, lane, acc_h);
         if (q_e != nullptr && feat_cur != nullptr) {
             dot_bf16_uint4_multi<4>(feat_cur + static_cast<size_t>(t0) * D_b, q_e, D_b, tc, lane, acc_q);
@@ -1938,13 +2128,20 @@ __global__ void score_horizons_dual_kernel(
             #pragma unroll
             for (int k = 0; k < 4; ++k) acc_q[k] = 0.0f;
         }
+        if (use_ctx) {
+            dot_bf16_uint4_multi<4>(ctx_in + static_cast<size_t>(t0) * H, w_base, H, tc, lane, acc_c);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc_c[k] = 0.0f;
+        }
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             if (k < tc) {
                 float sh = warp_sum(acc_h[k]);
                 float sq = warp_sum(acc_q[k]);
+                float sc = use_ctx ? warp_sum(acc_c[k]) : 0.0f;
                 if (lane == 0) {
-                    float lg = gamma * sh + sq + qb;
+                    float lg = gamma * sh + gamma_ctx * sc + sq + qb;
                     out_base[(t0 + k) * E + e] = router_score_activate(lg, rb, is_sigmoid);
                 }
             }
@@ -2540,12 +2737,14 @@ __global__ void tiered_moe_gather_kernel(
 __global__ void embed_reshaper_feat_kernel(
     const uint8_t* control_raw,
     const int64_t* dir_meta,
-    const __nv_bfloat16* __restrict__ emb_in,   // [T, H]
+    const __nv_bfloat16* __restrict__ emb_in,     // [T, H]
     const int32_t* __restrict__ num_valid_ptr,
-    const __nv_bfloat16* __restrict__ fc1_w,    // [R, H]
-    const __nv_bfloat16* __restrict__ fc1_b,    // [R]
-    __nv_bfloat16* __restrict__ feat_out,       // [T, R]
-    int T_cap, int H, int R
+    const __nv_bfloat16* __restrict__ fc1_w,      // [R, H]
+    const __nv_bfloat16* __restrict__ fc1_b,      // [R]
+    __nv_bfloat16* __restrict__ feat_out,         // [T, R]
+    int T_cap, int H, int R,
+    const __nv_bfloat16* __restrict__ ctx_in = nullptr,     // [T, H] or nullptr
+    const __nv_bfloat16* __restrict__ fc1_ctx_w = nullptr   // [R, H] or nullptr
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
 
@@ -2556,9 +2755,16 @@ __global__ void embed_reshaper_feat_kernel(
     if (r >= R) return;
 
     const __nv_bfloat16* wr = fc1_w + static_cast<size_t>(r) * H;
+    const __nv_bfloat16* wcr = (ctx_in != nullptr && fc1_ctx_w != nullptr)
+        ? (fc1_ctx_w + static_cast<size_t>(r) * H)
+        : nullptr;
     const float br = __bfloat162float(fc1_b[r]);
     for (int t = 0; t < n_tok; ++t) {
-        float acc = warp_sum(dot_bf16_uint4(emb_in + static_cast<size_t>(t) * H, wr, H, lane, 32));
+        float acc = dot_bf16_uint4(emb_in + static_cast<size_t>(t) * H, wr, H, lane, 32);
+        if (wcr != nullptr) {
+            acc += dot_bf16_uint4(ctx_in + static_cast<size_t>(t) * H, wcr, H, lane, 32);
+        }
+        acc = warp_sum(acc);
         if (lane == 0) {
             feat_out[t * R + r] = __float2bfloat16(silu_f(acc + br));
         }
@@ -2736,6 +2942,94 @@ void tiered_moe_direct_prefetch(
     }
 }
 
+void tiered_moe_shadow_init_ctx(
+    torch::Tensor control, torch::Tensor dir_meta,
+    c10::optional<torch::Tensor> ctx_in,
+    c10::optional<torch::Tensor> num_valid_tokens,
+    torch::Tensor logits_scratch,
+    torch::Tensor shadow_state,
+    torch::Tensor shadow_kv_cache,
+    torch::Tensor ctx_norm_w,
+    torch::Tensor ctx_fc1_w,
+    torch::Tensor ctx_fc1_b,
+    torch::Tensor ctx_fc2_w,
+    torch::Tensor ctx_fc2_b,
+    c10::optional<torch::Tensor> ctx_h0_gate,
+    c10::optional<torch::Tensor> ctx_h0_null,
+    torch::Tensor da_nw,
+    torch::Tensor da_kvw,
+    int ctx_mode,
+    int T_cap
+) {
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    TORCH_CHECK(ctx_mode >= 0 && ctx_mode <= 2, "shadow_init_ctx ctx_mode must be in [0, 2], got ", ctx_mode);
+    int H = static_cast<int>(ctx_fc1_w.size(1));
+    int R_ctx = static_cast<int>(ctx_fc1_w.size(0));
+    int D = static_cast<int>(ctx_fc2_w.size(0));
+    int D_attn = static_cast<int>(da_kvw.size(0)) / 2;
+    TORCH_CHECK(H > 0 && (H % 8) == 0, "shadow_init_ctx H must be a positive multiple of 8, got ", H);
+    TORCH_CHECK(R_ctx > 0 && R_ctx <= 1024 && (R_ctx % 8) == 0,
+                "shadow_init_ctx R_ctx must be a multiple of 8 in (0, 1024], got ", R_ctx);
+    TORCH_CHECK(D > 0 && D <= 1024 && (D % 8) == 0,
+                "shadow_init_ctx D must be a multiple of 8 in (0, 1024], got ", D);
+    TORCH_CHECK(D_attn == 256 && da_kvw.size(0) == 2 * D_attn && da_kvw.size(1) == D,
+                "shadow_init_ctx expects da_kvw shape (512, D)");
+    TORCH_CHECK(ctx_norm_w.numel() == H, "shadow_init_ctx ctx_norm_w size mismatch");
+    TORCH_CHECK(ctx_fc1_b.numel() == R_ctx, "shadow_init_ctx ctx_fc1_b size mismatch");
+    TORCH_CHECK(ctx_fc2_w.size(1) == R_ctx && ctx_fc2_b.numel() == D, "shadow_init_ctx ctx_fc2 shape mismatch");
+    TORCH_CHECK(da_nw.numel() == D, "shadow_init_ctx da_nw size mismatch");
+    TORCH_CHECK(shadow_state.numel() >= static_cast<int64_t>(8 * D), "shadow_state too small");
+    TORCH_CHECK(shadow_kv_cache.numel() >= static_cast<int64_t>(2 * 8 * D_attn), "shadow_kv_cache too small");
+    TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(8 * R_ctx + 8 * D), "logits_scratch too small");
+    if (ctx_h0_gate.has_value()) {
+        TORCH_CHECK(ctx_h0_gate->numel() == D, "shadow_init_ctx ctx_h0_gate size mismatch");
+    }
+    if (ctx_h0_null.has_value()) {
+        TORCH_CHECK(ctx_h0_null->numel() == D, "shadow_init_ctx ctx_h0_null size mismatch");
+    }
+
+    const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    auto bf16 = [](const torch::Tensor& t) -> const __nv_bfloat16* {
+        return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>());
+    };
+
+    if (ctx_in.has_value()) {
+        TORCH_CHECK(ctx_in->dim() == 2 && ctx_in->size(1) == H && ctx_in->is_contiguous()
+                        && ctx_in->scalar_type() == at::kBFloat16,
+                    "shadow_init_ctx ctx_in must be contiguous BF16 [T, H]");
+        int tok_grid = std::min(static_cast<int>(ctx_in->size(0)), 8);
+        if (tok_grid <= 0) return;
+        float* a_buf = logits_scratch.data_ptr<float>();
+        float* s_ctx_buf = a_buf + static_cast<size_t>(8) * R_ctx;
+        float* s_ptr = shadow_state.data_ptr<float>();
+        float* kv_ptr = shadow_kv_cache.data_ptr<float>();
+
+        shadow_ctx_lo_kernel<<<(R_ctx + 7) / 8, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            bf16(*ctx_in), nv_ptr, bf16(ctx_norm_w), bf16(ctx_fc1_w), bf16(ctx_fc1_b),
+            a_buf, tok_grid, H, R_ctx);
+
+        shadow_ctx_hi_kernel<<<(D + 7) / 8, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            a_buf, nv_ptr, bf16(ctx_fc2_w), bf16(ctx_fc2_b),
+            ctx_h0_gate.has_value() ? bf16(*ctx_h0_gate) : nullptr,
+            s_ctx_buf, (ctx_mode > 0) ? s_ptr : nullptr,
+            ctx_mode, tok_grid, R_ctx, D);
+
+        // Populate Slot 0 K/V from un-gated s_ctx (q_out == nullptr skips Q GEMV)
+        shadow_depth_attn_qkv_kernel<<<(D_attn + 7) / 8, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            s_ctx_buf, nv_ptr, bf16(da_nw), nullptr, bf16(da_kvw),
+            nullptr, kv_ptr, 0, tok_grid, D, D_attn);
+    } else if (ctx_mode == 1 && ctx_h0_null.has_value()) {
+        int tok_grid = std::min(T_cap, 8);
+        if (tok_grid <= 0) return;
+        shadow_init_h0_null_kernel<<<(D + 255) / 256, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            nv_ptr, bf16(*ctx_h0_null), shadow_state.data_ptr<float>(), tok_grid, D);
+    }
+}
+
 void tiered_moe_predict_shadow_recur_and_issue(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -2764,7 +3058,9 @@ void tiered_moe_predict_shadow_recur_and_issue(
     double inv_h_scale, double gamma_dma, double gamma_nvme,
     double cal_alpha_dma, double cal_beta_dma,
     double cal_alpha_nvme, double cal_beta_nvme,
-    int use_calibrated, int top_k_margin
+    int use_calibrated, int top_k_margin,
+    int kv_slot_offset = 0, int start_slot = 0,
+    int run_l0_gru = 0, int l0_add_ctx = 0
 ) {
     auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(shared_w.size() == 44, "shadow_recur expects 44 shared tensors, got ", shared_w.size());
@@ -2782,10 +3078,17 @@ void tiered_moe_predict_shadow_recur_and_issue(
     TORCH_CHECK(R_in > 0 && R_in <= 512 && (R_in % 8) == 0 && E_dim > 0 && E_dim <= 512 && (E_dim % 8) == 0, "R_in/E_dim must be multiples of 8 in (0, 512]");
     TORCH_CHECK(D_attn == 256, "shadow_recur expects D_attn == 256 (4 heads x 64)");
     TORCH_CHECK(layer >= 0 && layer < 128, "shadow_recur layer must be in [0, 128), got ", layer);
+    TORCH_CHECK(kv_slot_offset >= 0, "shadow_recur kv_slot_offset must be non-negative, got ", kv_slot_offset);
+    TORCH_CHECK(!(run_l0_gru != 0 && l0_add_ctx != 0), "shadow_recur run_l0_gru and l0_add_ctx are mutually exclusive");
+    const int kv_slot = layer + kv_slot_offset;
+    TORCH_CHECK(kv_slot >= 0 && kv_slot < MAX_DEPTH_SLOTS,
+                "shadow_recur kv_slot must be in [0, ", MAX_DEPTH_SLOTS, "), got ", kv_slot);
+    TORCH_CHECK(start_slot >= 0 && start_slot <= kv_slot,
+                "shadow_recur start_slot must be in [0, kv_slot], got start_slot=", start_slot, " kv_slot=", kv_slot);
     TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(2 * 8 * E + 4 * 8 * D + 2 * 8 * 512), "logits_scratch too small");
     TORCH_CHECK(feat_scratch.numel() >= static_cast<int64_t>(2 * 8 * D), "feat_scratch too small");
     TORCH_CHECK(shadow_state.numel() >= static_cast<int64_t>(8 * D), "shadow_state too small");
-    TORCH_CHECK(shadow_kv_cache.numel() >= static_cast<int64_t>((layer + 1) * 2 * 8 * D_attn), "shadow_kv_cache too small");
+    TORCH_CHECK(shadow_kv_cache.numel() >= static_cast<int64_t>((kv_slot + 1) * 2 * 8 * D_attn), "shadow_kv_cache too small");
 
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
     int tok_grid = std::min(T_cap, 8);
@@ -2827,15 +3130,19 @@ void tiered_moe_predict_shadow_recur_and_issue(
         bf16(lora_a), bf16(e_emb), a_buf, e_buf,
         tok_grid, H, E, top_k, R_in, E_dim);
 
+    const bool do_gru = (layer > 0) || (run_l0_gru != 0);
+    const bool do_l0_add = (layer == 0) && !do_gru && (l0_add_ctx != 0);
+
     shadow_encode_hi_kernel<<<d_blocks, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
         bf16(h_in), a_buf, e_buf, nv_ptr,
         bf16(shared_w[0]), bf16(lora_b), bf16(shared_w[1]), bf16(p_in_b),
-        (layer == 0) ? s_ptr : u_buf,
-        tok_grid, H, D, R_in, E_dim, static_cast<float>(inv_h_scale));
+        do_gru ? u_buf : s_ptr,
+        tok_grid, H, D, R_in, E_dim, static_cast<float>(inv_h_scale),
+        do_l0_add ? 1 : 0);
 
-    // 2. Continuous cross-layer GRU update (layer 0 already initialized shadow_state = u)
-    if (layer > 0) {
+    // 2. Continuous cross-layer GRU update (optional at layer 0 when initialized by shadow_init_ctx)
+    if (do_gru) {
         shadow_gru_norm_gate_kernel<<<d_blocks, 256, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
             s_ptr, u_buf, nv_ptr,
@@ -2850,15 +3157,15 @@ void tiered_moe_predict_shadow_recur_and_issue(
             bf16(shared_w[8]), bf16(shared_w[9]), tok_grid, D);
     }
 
-    // 3. Depth-axis 4-head causal self-attention over [s_0 .. s_layer]
+    // 3. Depth-axis 4-head causal self-attention over [start_slot .. kv_slot]
     shadow_depth_attn_qkv_kernel<<<(D_attn + 7) / 8, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
         s_ptr, nv_ptr, bf16(shared_w[10]), bf16(shared_w[11]), bf16(shared_w[12]),
-        q_buf, kv_ptr, layer, tok_grid, D, D_attn);
+        q_buf, kv_ptr, kv_slot, tok_grid, D, D_attn);
 
     shadow_depth_attn_sdpa_kernel<<<4, 64, 0, stream>>>(
         control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-        q_buf, kv_ptr, nv_ptr, attn_out, layer, tok_grid, D_attn);
+        q_buf, kv_ptr, nv_ptr, attn_out, kv_slot, start_slot, tok_grid, D_attn);
 
     shadow_depth_attn_out_kernel<<<d_blocks, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
@@ -2974,7 +3281,10 @@ void tiered_moe_embed_prefetch(
     torch::Tensor fc1_w, torch::Tensor fc1_b, torch::Tensor fc2_w, torch::Tensor fc2_b,
     torch::Tensor w_router_tgt, c10::optional<torch::Tensor> bias_tgt,
     int target_layer, int m_dma, int m_nvme, int spec_width, int is_sigmoid, int max_bg_inflight,
-    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin
+    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin,
+    c10::optional<torch::Tensor> ctx_in = c10::nullopt,
+    c10::optional<torch::Tensor> fc1_ctx_w = c10::nullopt,
+    double gamma_ctx = 0.0
 ) {
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = std::min(static_cast<int>(emb_in.size(0)), 8);
@@ -2987,6 +3297,20 @@ void tiered_moe_embed_prefetch(
     TORCH_CHECK(feat_scratch.numel() >= static_cast<int64_t>(8 * R), "feat_scratch too small");
     TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(8 * E), "logits_scratch too small");
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    const __nv_bfloat16* ctx_ptr = nullptr;
+    if (ctx_in.has_value()) {
+        TORCH_CHECK(ctx_in->dim() == 2 && ctx_in->size(0) >= T_cap && ctx_in->size(1) == H
+                        && ctx_in->is_contiguous() && ctx_in->scalar_type() == at::kBFloat16,
+                    "embed_prefetch ctx_in must be contiguous BF16 [>=T, H]");
+        ctx_ptr = reinterpret_cast<const __nv_bfloat16*>(ctx_in->data_ptr<at::BFloat16>());
+    }
+    const __nv_bfloat16* fc1_ctx_ptr = nullptr;
+    if (fc1_ctx_w.has_value()) {
+        TORCH_CHECK(fc1_ctx_w->dim() == 2 && fc1_ctx_w->size(0) == R && fc1_ctx_w->size(1) == H
+                        && fc1_ctx_w->is_contiguous() && fc1_ctx_w->scalar_type() == at::kBFloat16,
+                    "embed_prefetch fc1_ctx_w must be contiguous BF16 [R, H]");
+        fc1_ctx_ptr = reinterpret_cast<const __nv_bfloat16*>(fc1_ctx_w->data_ptr<at::BFloat16>());
+    }
 
     int r_blocks = (R + 7) / 8;
     embed_reshaper_feat_kernel<<<r_blocks, 256, 0, stream>>>(
@@ -2996,7 +3320,8 @@ void tiered_moe_embed_prefetch(
         reinterpret_cast<const __nv_bfloat16*>(fc1_w.data_ptr<at::BFloat16>()),
         reinterpret_cast<const __nv_bfloat16*>(fc1_b.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(feat_scratch.data_ptr<at::BFloat16>()),
-        T_cap, H, R);
+        T_cap, H, R,
+        ctx_ptr, fc1_ctx_ptr);
 
     int score_blocks = (E + 7) / 8;
     score_horizons_dual_kernel<<<dim3(score_blocks, 1, 1), 256, 0, stream>>>(
@@ -3012,7 +3337,8 @@ void tiered_moe_embed_prefetch(
         nullptr, nullptr, nullptr, nullptr,
         logits_scratch.data_ptr<float>(), nullptr,
         T_cap, H, E, R, is_sigmoid, 0,
-        static_cast<float>(gamma_e), 1.0f);
+        static_cast<float>(gamma_e), 1.0f,
+        ctx_ptr, static_cast<float>(gamma_ctx));
 
     if (m_dma > 0) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -3110,7 +3436,66 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("tiered_moe_init", &tiered_moe_init);
     m.def("tiered_moe_demand_and_remap", &tiered_moe_demand_and_remap);
     m.def("tiered_moe_direct_prefetch", &tiered_moe_direct_prefetch);
-    m.def("tiered_moe_predict_shadow_recur_and_issue", &tiered_moe_predict_shadow_recur_and_issue);
-    m.def("tiered_moe_embed_prefetch", &tiered_moe_embed_prefetch);
+    m.def("tiered_moe_shadow_init_ctx", &tiered_moe_shadow_init_ctx,
+          py::arg("control"), py::arg("dir_meta"),
+          py::arg("ctx_in"), py::arg("num_valid_tokens"),
+          py::arg("logits_scratch"), py::arg("shadow_state"), py::arg("shadow_kv_cache"),
+          py::arg("ctx_norm_w"), py::arg("ctx_fc1_w"), py::arg("ctx_fc1_b"),
+          py::arg("ctx_fc2_w"), py::arg("ctx_fc2_b"),
+          py::arg("ctx_h0_gate"), py::arg("ctx_h0_null"),
+          py::arg("da_nw"), py::arg("da_kvw"),
+          py::arg("ctx_mode"), py::arg("T_cap"));
+    m.def("tiered_moe_predict_shadow_recur_and_issue", &tiered_moe_predict_shadow_recur_and_issue,
+          py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+          py::arg("vram_slot"), py::arg("ram_slot"),
+          py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
+          py::arg("inflight_comp"), py::arg("inflight_cookie"),
+          py::arg("ram_inflight_slot"), py::arg("ram_inflight_comp"), py::arg("ram_inflight_cookie"),
+          py::arg("vram_owner"), py::arg("vram_last_use"), py::arg("vram_pin_step"),
+          py::arg("vram_slot_comp"), py::arg("vram_slot_cookie"),
+          py::arg("ram_owner"), py::arg("ram_last_use"),
+          py::arg("ram_slot_comp"), py::arg("ram_slot_cookie"),
+          py::arg("h_in"), py::arg("route_ids"), py::arg("route_weights"),
+          py::arg("num_valid_tokens"),
+          py::arg("feat_scratch"), py::arg("logits_scratch"),
+          py::arg("shadow_state"), py::arg("shadow_kv_cache"),
+          py::arg("shared_w"),
+          py::arg("lora_a"), py::arg("lora_b"), py::arg("p_in_b"), py::arg("e_emb"),
+          py::arg("film_g"), py::arg("film_b"),
+          py::arg("w_router_dma"), py::arg("bias_dma"),
+          py::arg("q_dma_w"), py::arg("q_dma_b"),
+          py::arg("layer"), py::arg("tl_dma"), py::arg("m_dma"),
+          py::arg("nv_film_g"), py::arg("nv_film_b"),
+          py::arg("w_router_nvme"), py::arg("bias_nvme"),
+          py::arg("q_nvme_w"), py::arg("q_nvme_b"),
+          py::arg("tl_nvme"), py::arg("m_nvme"),
+          py::arg("spec_width"), py::arg("is_sigmoid"), py::arg("max_bg_inflight"),
+          py::arg("inv_h_scale"), py::arg("gamma_dma"), py::arg("gamma_nvme"),
+          py::arg("cal_alpha_dma"), py::arg("cal_beta_dma"),
+          py::arg("cal_alpha_nvme"), py::arg("cal_beta_nvme"),
+          py::arg("use_calibrated"), py::arg("top_k_margin"),
+          py::arg("kv_slot_offset") = 0, py::arg("start_slot") = 0,
+          py::arg("run_l0_gru") = 0, py::arg("l0_add_ctx") = 0);
+    m.def("tiered_moe_embed_prefetch", &tiered_moe_embed_prefetch,
+          py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+          py::arg("vram_slot"), py::arg("ram_slot"),
+          py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
+          py::arg("inflight_comp"), py::arg("inflight_cookie"),
+          py::arg("ram_inflight_slot"), py::arg("ram_inflight_comp"), py::arg("ram_inflight_cookie"),
+          py::arg("vram_owner"), py::arg("vram_last_use"), py::arg("vram_pin_step"),
+          py::arg("vram_slot_comp"), py::arg("vram_slot_cookie"),
+          py::arg("ram_owner"), py::arg("ram_last_use"),
+          py::arg("ram_slot_comp"), py::arg("ram_slot_cookie"),
+          py::arg("emb_in"), py::arg("num_valid_tokens"),
+          py::arg("feat_scratch"), py::arg("logits_scratch"),
+          py::arg("fc1_w"), py::arg("fc1_b"), py::arg("fc2_w"), py::arg("fc2_b"),
+          py::arg("w_router_tgt"), py::arg("bias_tgt"),
+          py::arg("target_layer"), py::arg("m_dma"), py::arg("m_nvme"),
+          py::arg("spec_width"), py::arg("is_sigmoid"), py::arg("max_bg_inflight"),
+          py::arg("gamma_e"), py::arg("cal_alpha"), py::arg("cal_beta"),
+          py::arg("use_calibrated"), py::arg("top_k_margin"),
+          py::arg("ctx_in") = c10::nullopt,
+          py::arg("fc1_ctx_w") = c10::nullopt,
+          py::arg("gamma_ctx") = 0.0);
     m.def("tiered_moe_wait_and_gather", &tiered_moe_wait_and_gather);
 }
