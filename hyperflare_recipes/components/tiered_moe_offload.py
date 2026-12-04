@@ -1595,6 +1595,15 @@ class TieredMoeRuntime:
             return True
         return any(len(m) >= 6 and m[5] != 0.0 for m in self.embed_pred_meta.values())
 
+    @property
+    def supports_early_embed_prefetch(self) -> bool:
+        """True when loaded v2 predictor weights support propose()-stage early ``embed_prefetch``."""
+        return bool(
+            self.uses_draft_ctx
+            and self.embed_pred_weights
+            and any(el < self.k_dma or el < self.k_nvme for el in self.embed_pred_weights)
+        )
+
     def step_shadow_params(self, has_draft_ctx: bool) -> tuple[int, int, int, int]:
         """Return ``(kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx)`` for this step."""
         if not self.has_ctx_predictor:
@@ -1620,6 +1629,7 @@ class TieredMoeRuntime:
         *,
         draft_ctx: torch.Tensor | None = None,
         spec_width: int | None = None,
+        skip_embed_prefetch: bool = False,
     ) -> None:
         """Initialize optional Slot-0 draft context / initial GRU state and run ``embed_prefetch``."""
         if self.config.predictor_mode != "learned":
@@ -1639,12 +1649,46 @@ class TieredMoeRuntime:
                 int(embedding.shape[0]),
                 self.cache_dir,
             )
+        if not skip_embed_prefetch:
+            self.embed_prefetch(
+                embedding,
+                num_valid_tokens,
+                draft_ctx=draft_ctx,
+                spec_width=spec_width,
+            )
+
+    def prefetch_early_from_tokens(
+        self,
+        token_ids: torch.Tensor,
+        embedding_weight: torch.Tensor,
+        *,
+        draft_ctx: torch.Tensor,
+        spec_width: int,
+    ) -> bool:
+        """Look up candidate token embeddings and launch early-layer ``embed_prefetch``."""
+        if not self.supports_early_embed_prefetch:
+            return False
+        flat_ids = token_ids.reshape(-1)
+        if flat_ids.shape[0] > 8:
+            return False
+        if (
+            draft_ctx.ndim != 2
+            or draft_ctx.shape[0] < flat_ids.shape[0]
+            or draft_ctx.shape[1] != embedding_weight.shape[1]
+        ):
+            return False
+        safe_ids = flat_ids.long().clamp(0, embedding_weight.shape[0] - 1)
+        emb = torch.nn.functional.embedding(safe_ids, embedding_weight)
+        if not emb.is_contiguous():
+            emb = emb.contiguous()
+        ctx = draft_ctx if draft_ctx.is_contiguous() else draft_ctx.contiguous()
         self.embed_prefetch(
-            embedding,
-            num_valid_tokens,
-            draft_ctx=draft_ctx,
+            emb,
+            None,
+            draft_ctx=ctx,
             spec_width=spec_width,
         )
+        return True
 
     def embed_prefetch(
         self,

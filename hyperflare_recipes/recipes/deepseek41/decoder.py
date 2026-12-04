@@ -3136,7 +3136,42 @@ class PreparedDecoder:
         rt = getattr(self, "_offload_runtime", None)
         return bool(rt is not None and getattr(rt, "uses_draft_ctx", False))
 
-    def __call__(self, metadata, *, draft_ctx: torch.Tensor | None = None):
+    @property
+    def supports_early_embed_prefetch(self) -> bool:
+        rt = getattr(self, "_offload_runtime", None)
+        emb_weight = getattr(getattr(self, "weights", None), "embedding", None)
+        return bool(
+            rt is not None
+            and self.mode in ("decode", "verify")
+            and getattr(rt, "supports_early_embed_prefetch", False)
+            and emb_weight is not None
+        )
+
+    def prefetch_early_from_draft(
+        self,
+        token_ids: torch.Tensor,
+        draft_ctx: torch.Tensor,
+        *,
+        spec_width: int,
+    ) -> bool:
+        if not self.supports_early_embed_prefetch:
+            return False
+        return bool(
+            self._offload_runtime.prefetch_early_from_tokens(
+                token_ids,
+                self.weights.embedding,
+                draft_ctx=draft_ctx,
+                spec_width=spec_width,
+            )
+        )
+
+    def __call__(
+        self,
+        metadata,
+        *,
+        draft_ctx: torch.Tensor | None = None,
+        skip_embed_prefetch: bool = False,
+    ):
         source_metadata = metadata
         raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
@@ -3146,7 +3181,12 @@ class PreparedDecoder:
             self.vision.inject(metadata, embedding)
         offload_runtime = getattr(self, "_offload_runtime", None)
         if offload_runtime is not None and self.mode in ("decode", "verify"):
-            offload_runtime.prepare_step_context(embedding, metadata.live_counts[:1], draft_ctx=draft_ctx)
+            offload_runtime.prepare_step_context(
+                embedding,
+                metadata.live_counts[:1],
+                draft_ctx=draft_ctx,
+                skip_embed_prefetch=skip_embed_prefetch,
+            )
         has_draft_ctx = draft_ctx is not None
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
