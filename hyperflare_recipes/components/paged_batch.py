@@ -276,6 +276,11 @@ class Metadata:
                     out_live_counts,
                     query_capacity,
                     rotary_positions=out_rotary_positions,
+                    steering_scale=(
+                        None
+                        if steering_scales is None
+                        else gather_token_steering_scale(steering_scales, out_requests, out_positions >= 0)
+                    ),
                 )
         offsets = torch.arange(token_capacity, device=tokens.device)
         ends = lengths.cumsum(0)
