@@ -271,8 +271,11 @@ def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
     assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True
     assert supports_triton_combine_norm(1023, device, fuse_mlp=False) is False
     assert supports_triton_combine_norm(1024, device, fuse_mlp=False) is True
-    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=False) is False
-    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=True) is False
+    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=True) is True
+    assert supports_triton_combine_norm(4096, device, hidden=3072, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(4096, device, hidden=2304, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(4096, device, hidden=2304, fuse_mlp=True) is False
     assert supports_triton_combine_norm(4096, torch.device("cpu"), fuse_mlp=True) is False
 
 
@@ -605,6 +608,12 @@ def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
     assert supports_tiled_combine_down(8192, 8192, 160, down_336, device, has_next_injection=True) is False
     assert supports_tiled_combine_down(8192, 8192, 320, down_320, device, has_next_injection=True) is False
     assert supports_tiled_combine_down(8192, 8192, 320, down_320, device, has_next_injection=False) is True
+    down_272 = torch.empty((272, 8192), dtype=torch.bfloat16)
+    down_256 = torch.empty((256, 8192), dtype=torch.bfloat16)
+    assert supports_tiled_combine_down(8192, 8192, 256, down_272, device, has_next_injection=True) is True
+    assert supports_tiled_combine_down(8192, 8192, 256, down_256, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 256, down_256, device, has_next_injection=False) is True
+    assert supports_tiled_combine_down(8192, 8192, 256, down_272, device, has_next_injection=True, hidden=2560) is False
     assert supports_tiled_combine_down(8192, 8192, 320, down_336, torch.device("cpu"), has_next_injection=True) is False
 
 

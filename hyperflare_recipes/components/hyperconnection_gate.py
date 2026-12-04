@@ -103,6 +103,27 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def supports_triton_gate(
+    rows: int,
+    rank: int,
+    hidden: int,
+    streams: int,
+    device: torch.device,
+    *,
+    allow_triton_gate: bool = True,
+) -> bool:
+    return (
+        allow_triton_gate
+        and _is_sm120(device)
+        and streams == 4
+        and rank > 0
+        and rank % 32 == 0
+        and rows >= 64
+        and hidden > 0
+        and hidden % 32 == 0
+    )
+
+
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False):
@@ -119,12 +140,9 @@ class PreparedHyperconnectionGate:
         self._options = None
 
         triton_eligible = (
-            allow_triton_gate
-            and _is_sm120(source.device)
-            and streams == 4
-            and rank == 320
-            and rows >= 64
-            and hidden % 32 == 0
+            supports_triton_gate(
+                rows, rank, hidden, streams, source.device, allow_triton_gate=allow_triton_gate,
+            )
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
