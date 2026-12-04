@@ -874,3 +874,162 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     assert torch.equal(out_g[0].view(torch.uint16), x_g[0].view(torch.uint16))
     assert not torch.equal(out_g[1].view(torch.uint16), x_g[1].view(torch.uint16))
     assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))
+
+
+def test_metadata_pack_seams_fast_path_forwards_steering_scale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM103 fused seams metadata pack must populate steering_scale for live rows and zero padded rows."""
+    import hyperflare_recipes.components.sm103_inkling2_seams_kernel as seams_mod
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    calls: list[int] = []
+
+    def _fake_launch(
+        starts, lengths, state_rows, pages, tokens, live_rows, rotary_offset,
+        out_token_ids, out_sample_indices, out_query_start_loc, out_state_rows,
+        out_starts, out_lengths, out_requests, out_positions, out_page_table,
+        out_token_page_table, out_live_counts, out_rotary_positions,
+    ) -> None:
+        calls.append(1)
+        out_token_ids.copy_(torch.tensor([10, 11, 20, 0, 0], dtype=torch.int64))
+        out_sample_indices.copy_(torch.tensor([1, 2], dtype=torch.int64))
+        out_query_start_loc.copy_(torch.tensor([0, 2, 3], dtype=torch.int32))
+        out_state_rows.copy_(state_rows)
+        out_starts.copy_(starts)
+        out_lengths.copy_(lengths.to(torch.int32))
+        out_requests.copy_(torch.tensor([0, 0, 1, 1, 1], dtype=torch.int64))
+        out_positions.copy_(torch.tensor([5, 6, 9, -1, -1], dtype=torch.int64))
+        out_page_table.copy_(pages)
+        if out_token_page_table is not None:
+            out_token_page_table.copy_(pages[out_requests])
+        out_live_counts.copy_(torch.tensor([3, 2], dtype=torch.int32))
+
+    monkeypatch.setattr(
+        seams_mod,
+        "loaded_if_ready",
+        lambda _device: SimpleNamespace(launch_fused_metadata_pack_pdl=_fake_launch),
+    )
+
+    starts = torch.tensor([5, 9], dtype=torch.int64)
+    lengths = torch.tensor([2, 1], dtype=torch.int32)
+    state_rows = torch.tensor([1, 2], dtype=torch.int64)
+    pages = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    tokens = torch.tensor([[10, 11], [20, 0]], dtype=torch.int64).as_subclass(_FakeCudaTensor)
+    live_rows = torch.tensor(2, dtype=torch.int32)
+    scales = torch.tensor([0.25, 0.8], dtype=torch.float32)
+
+    packed = Metadata.pack(
+        starts, lengths, state_rows, pages, tokens, live_rows,
+        token_capacity=5, steering_scales=scales,
+    )
+    assert len(calls) == 1
+    assert packed.steering_scale is not None
+    assert torch.equal(
+        packed.steering_scale,
+        torch.tensor([[0.25], [0.25], [0.8], [0.0], [0.0]], dtype=torch.float32),
+    )
+
+    unsteered = Metadata.pack(
+        starts, lengths, state_rows, pages, tokens, live_rows,
+        token_capacity=5, steering_scales=None,
+    )
+    assert len(calls) == 2
+    assert unsteered.steering_scale is None
+
+
+def test_tiered_moe_offload_and_steering_sidecar_coexist_on_preparation_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Combined --tiered-moe-offload and --steering-sidecar configs preserve properties and disjoint identity keys."""
+    from dataclasses import replace
+    import json
+
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+    from hyperflare_recipes.recipes.qwen38 import bootstrap as qw_bootstrap
+
+    qw_sidecar = _write_qwen_sidecar(tmp_path / "qw_steer.safetensors", num_layers=4)
+    ds_sidecar = _write_deepseek_sidecar(tmp_path / "ds_steer.safetensors", layers=range(4, 6))
+
+    # 1. Qwen3.8 combined config + _identity payload verification
+    qw_offload = TieredMoeOffloadParameters(
+        enabled=True,
+        offloaded_expert_bytes=67_947_724_800,
+        default_predictor_model="qwen38",
+    )
+    qw_params = replace(
+        Qwen38Parameters(),
+        tiered_moe_offload=qw_offload,
+        steering_sidecar=str(qw_sidecar),
+    )
+    qw_params.validate(ParameterContext(world_size=1))
+    qw_cfg = qw_bootstrap.PreparationConfig(parameters=qw_params)
+    assert qw_cfg.tiered_moe_offload.enabled is True
+    assert qw_cfg.steering_sidecar == str(qw_sidecar)
+
+    captured_payloads: list[dict] = []
+    real_dumps = json.dumps
+
+    def _capture_dumps(obj, *args, **kwargs):
+        if isinstance(obj, dict) and "checkpoint" in obj:
+            captured_payloads.append(dict(obj))
+        return real_dumps(obj, *args, **kwargs)
+
+    manifest = SimpleNamespace(
+        headers_sha256="hdr-sha",
+        metadata_sha256={"config.json": "cfg-sha"},
+    )
+    qw_hex = "ab" * 32
+    with monkeypatch.context() as mp:
+        mp.setattr(qw_bootstrap.json, "dumps", _capture_dumps)
+        id_both = qw_bootstrap._identity(manifest, 1, config=qw_cfg, steering_sha256=qw_hex)
+        id_no_steer = qw_bootstrap._identity(manifest, 1, config=qw_cfg, steering_sha256=None)
+        qw_cfg_no_offload = qw_bootstrap.PreparationConfig(
+            parameters=replace(qw_params, tiered_moe_offload=replace(qw_offload, enabled=False))
+        )
+        id_no_offload = qw_bootstrap._identity(manifest, 1, config=qw_cfg_no_offload, steering_sha256=qw_hex)
+
+    assert id_both != id_no_steer
+    assert id_both != id_no_offload
+    both_payload = captured_payloads[0]
+    assert both_payload["steering_sidecar_sha256"] == qw_hex
+    assert both_payload["tiered_moe_offload"] == "learned"
+    assert "qwen38/model.safetensors" in both_payload["tiered_moe_weights"]
+
+    # 2. DeepSeek-V4.1 combined config (TP2 + --tiered-moe-offload + --steering-sidecar)
+    ds_offload = TieredMoeOffloadParameters(
+        enabled=True,
+        offloaded_expert_bytes=288_777_830_400,
+        default_predictor_model="deepseek41",
+    )
+    ds_params = replace(
+        DeepSeek41Parameters(),
+        tiered_moe_offload=ds_offload,
+        steering_sidecar=str(ds_sidecar),
+        row_shard_prefill=False,
+    )
+    ds_params.validate(ParameterContext(world_size=2))
+    ds_cfg = ds_bootstrap.PreparationConfig(devices=(0, 1), parameters=ds_params)
+    assert ds_cfg.tiered_moe_offload.enabled is True
+    assert ds_cfg.steering_sidecar == str(ds_sidecar)
+
+    ds_tiered_fields = TieredMoeAttachment.identity_fields_for(ds_cfg.tiered_moe_offload)
+    assert set(ds_tiered_fields) == {"tiered_moe_offload", "tiered_moe_weights"}
+    assert "steering_sidecar_sha256" not in ds_tiered_fields
+    assert ds_tiered_fields["tiered_moe_offload"] == "learned"
+    assert "deepseek41/model.safetensors" in ds_tiered_fields["tiered_moe_weights"]
+    ds_identity_payload = {
+        "contract": "deepseek41.graph-inputs.v1",
+        **ds_tiered_fields,
+        "steering_sidecar_sha256": "cd" * 32,
+    }
+    assert set(ds_identity_payload) == {
+        "contract",
+        "tiered_moe_offload",
+        "tiered_moe_weights",
+        "steering_sidecar_sha256",
+    }
