@@ -286,6 +286,38 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def _supports_triton_gate_geometry(
+    rank: int,
+    hidden: int,
+    streams: int,
+    device: torch.device,
+) -> bool:
+    return (
+        _is_sm120(device)
+        and streams == 4
+        and rank > 0
+        and rank % 32 == 0
+        and hidden > 0
+        and hidden % 32 == 0
+    )
+
+
+def supports_triton_gate(
+    rows: int,
+    rank: int,
+    hidden: int,
+    streams: int,
+    device: torch.device,
+    *,
+    allow_triton_gate: bool = True,
+) -> bool:
+    return (
+        allow_triton_gate
+        and rows >= 64
+        and _supports_triton_gate_geometry(rank, hidden, streams, device)
+    )
+
+
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False, emit_mxfp8: bool = False,
@@ -309,10 +341,7 @@ class PreparedHyperconnectionGate:
         self._options = None
 
         triton_base = (
-            _is_sm120(source.device)
-            and streams == 4
-            and hidden > 0
-            and hidden % 32 == 0
+            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
@@ -331,7 +360,7 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and rows >= 1 and rank > 0 and rank % 32 == 0):
+            if not (triton_base and rows >= 1):
                 raise ValueError(
                     "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
@@ -341,7 +370,7 @@ class PreparedHyperconnectionGate:
             self._warmup_mxfp8_packed(source, normalized, output, emit_bf16=self._emit_bf16_with_mxfp8)
             return
 
-        triton_eligible = allow_triton_gate and triton_base and rank == 320 and rows >= 64
+        triton_eligible = allow_triton_gate and rows >= 64 and triton_base
         if triton_eligible:
             self.implementation = "triton_bptr_4acc"
             bm = 128 if rows >= 512 else 64

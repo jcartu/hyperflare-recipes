@@ -243,7 +243,6 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_mlp = None
         if (
             allow_combine_mix
-            and self.hidden_size == 2560
             and supports_tiled_combine_down(
                 self.tokens,
                 following.tokens,
@@ -251,6 +250,7 @@ class PreparedHyperconnection:
                 following.down.weight,
                 device,
                 has_next_injection=following.injection is not None,
+                hidden=self.hidden_size,
             )
         ):
             spec = warmup_tiled_combine_down(

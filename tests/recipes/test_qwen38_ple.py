@@ -691,15 +691,20 @@ def test_fused_ple_sm120_and_prefill_gating(monkeypatch):
     device = torch.device("cuda:0")
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True) is False
+        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True) is True
-    assert _supports_fused_ple_triton("prefill", device, 512, allow_fused_triton=True) is True
-    assert _supports_fused_ple_triton("prefill", device, 513, allow_fused_triton=True) is False
-    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=False) is False
-    assert _supports_fused_ple_triton("decode", device, 1, allow_fused_triton=True) is False
-    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2048) is False
-    assert _supports_fused_ple_triton("prefill", torch.device("cpu"), 1, allow_fused_triton=True) is False
+    with pytest.raises(TypeError):
+        _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True)
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is True
+    assert _supports_fused_ple_triton("prefill", device, 512, allow_fused_triton=True, hidden_size=2560) is True
+    assert _supports_fused_ple_triton("prefill", device, 513, allow_fused_triton=True, hidden_size=2560) is False
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=False, hidden_size=2560) is False
+    assert _supports_fused_ple_triton("decode", device, 1, allow_fused_triton=True, hidden_size=2560) is False
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2048) is True
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=3072) is True
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2304) is False
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=0) is False
+    assert _supports_fused_ple_triton("prefill", torch.device("cpu"), 1, allow_fused_triton=True, hidden_size=2560) is False
 
 
 @CUDA
@@ -711,8 +716,8 @@ def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
     from hyperflare_recipes.recipes.qwen38.ple import (
         _PLE_KERNEL_CONFIG,
-        _ple_combine_output_5x512,
-        _ple_gate_norm_5x512,
+        _ple_combine_output_512,
+        _ple_gate_norm_512,
     )
     from ignition.preparation.triton import warmup_triton
 
@@ -750,6 +755,7 @@ def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
         "MAX_SEQS": sequences,
         "SEQ_BLOCK": triton.next_power_of_2(sequences),
         "EVICT_IO": tokens >= 2048,
+        "H": 2560,
         "enable_fp_fusion": False,
     }
     sig_tmp = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
@@ -757,7 +763,7 @@ def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
     out_tmp = torch.empty_like(source)
     next_tmp = torch.empty_like(source)
     warmup_triton(
-        _ple_gate_norm_5x512.fn,
+        _ple_gate_norm_512.fn,
         (key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig_tmp, norm_tmp),
         grid,
         num_warps=_PLE_KERNEL_CONFIG.num_warps,
@@ -766,7 +772,7 @@ def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
     )
     for add_res, emit_norm in ((False, False), (True, False), (True, True)):
         warmup_triton(
-            _ple_combine_output_5x512.fn,
+            _ple_combine_output_512.fn,
             (source, convolved, value, sig_tmp, w_next, out_tmp, next_tmp),
             grid,
             num_warps=_PLE_KERNEL_CONFIG.num_warps,
@@ -775,28 +781,29 @@ def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
             EMIT_NORM=emit_norm,
             NORM_EPS=1e-6 if emit_norm else 0.0,
             EVICT_IO=tokens >= 2048,
+            H=2560,
             enable_fp_fusion=False,
         )
 
     def run_fused(k_in, v_in, s_in, c_in, st, sl, ns, nt):
         sig = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
         norm = torch.empty_like(s_in)
-        torch.library.wrap_triton(_ple_gate_norm_5x512)[grid](
+        torch.library.wrap_triton(_ple_gate_norm_512)[grid](
             k_in, v_in, s_in, w_key, w_query, w_conv, st, sl, ns, nt, sig, norm, **gate_opts,
         )
         ple_only = torch.empty_like(s_in)
         dummy = torch.empty((1,), dtype=torch.bfloat16, device=device)
-        torch.library.wrap_triton(_ple_combine_output_5x512)[grid](
+        torch.library.wrap_triton(_ple_combine_output_512)[grid](
             s_in, c_in, v_in, sig, w_conv, ple_only, dummy,
             ADD_RESIDUAL=False, EMIT_NORM=False, NORM_EPS=0.0,
-            EVICT_IO=tokens >= 2048, enable_fp_fusion=False,
+            EVICT_IO=tokens >= 2048, H=2560, enable_fp_fusion=False,
         )
         res_out = torch.empty_like(s_in)
         next_norm = torch.empty_like(s_in)
-        torch.library.wrap_triton(_ple_combine_output_5x512)[grid](
+        torch.library.wrap_triton(_ple_combine_output_512)[grid](
             s_in, c_in, v_in, sig, w_next, res_out, next_norm,
             ADD_RESIDUAL=True, EMIT_NORM=True, NORM_EPS=1e-6,
-            EVICT_IO=tokens >= 2048, enable_fp_fusion=False,
+            EVICT_IO=tokens >= 2048, H=2560, enable_fp_fusion=False,
         )
         return norm, ple_only, res_out, next_norm
 
@@ -852,8 +859,8 @@ def test_fused_ple_live_nan_and_shared_gains():
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
     from hyperflare_recipes.recipes.qwen38.ple import (
         _PLE_KERNEL_CONFIG,
-        _ple_combine_output_5x512,
-        _ple_gate_norm_5x512,
+        _ple_combine_output_512,
+        _ple_gate_norm_512,
         _ple_norm_gains,
     )
     from ignition.preparation.triton import warmup_triton
@@ -895,6 +902,7 @@ def test_fused_ple_live_nan_and_shared_gains():
         "MAX_SEQS": sequences,
         "SEQ_BLOCK": triton.next_power_of_2(sequences),
         "EVICT_IO": False,
+        "H": 2560,
         "enable_fp_fusion": False,
     }
     sig = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
@@ -904,7 +912,7 @@ def test_fused_ple_live_nan_and_shared_gains():
     next_norm = torch.empty_like(source)
     dummy = torch.empty((1,), dtype=torch.bfloat16, device=device)
     warmup_triton(
-        _ple_gate_norm_5x512.fn,
+        _ple_gate_norm_512.fn,
         (key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig, norm),
         grid,
         num_warps=_PLE_KERNEL_CONFIG.num_warps,
@@ -913,7 +921,7 @@ def test_fused_ple_live_nan_and_shared_gains():
     )
     for add_res, emit_norm in ((False, False), (True, True)):
         warmup_triton(
-            _ple_combine_output_5x512.fn,
+            _ple_combine_output_512.fn,
             (source, convolved, value, sig, w_conv, res_out, next_norm),
             grid,
             num_warps=_PLE_KERNEL_CONFIG.num_warps,
@@ -922,19 +930,20 @@ def test_fused_ple_live_nan_and_shared_gains():
             EMIT_NORM=emit_norm,
             NORM_EPS=1e-6 if emit_norm else 0.0,
             EVICT_IO=False,
+            H=2560,
             enable_fp_fusion=False,
         )
 
-    _ple_gate_norm_5x512[grid](
+    _ple_gate_norm_512[grid](
         key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig, norm, **gate_opts,
     )
-    _ple_combine_output_5x512[grid](
+    _ple_combine_output_512[grid](
         source, convolved, value, sig, w_conv, ple_out, dummy,
-        ADD_RESIDUAL=False, EMIT_NORM=False, NORM_EPS=0.0, EVICT_IO=False, enable_fp_fusion=False,
+        ADD_RESIDUAL=False, EMIT_NORM=False, NORM_EPS=0.0, EVICT_IO=False, H=2560, enable_fp_fusion=False,
     )
-    _ple_combine_output_5x512[grid](
+    _ple_combine_output_512[grid](
         source, convolved, value, sig, w_conv, res_out, next_norm,
-        ADD_RESIDUAL=True, EMIT_NORM=True, NORM_EPS=1e-6, EVICT_IO=False, enable_fp_fusion=False,
+        ADD_RESIDUAL=True, EMIT_NORM=True, NORM_EPS=1e-6, EVICT_IO=False, H=2560, enable_fp_fusion=False,
     )
 
     assert torch.isnan(sig[0, 0])

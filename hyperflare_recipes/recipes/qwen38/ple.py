@@ -43,11 +43,12 @@ def _supports_fused_ple_triton(
     sequences: int,
     *,
     allow_fused_triton: bool,
-    hidden_size: int = 2560,
+    hidden_size: int,
 ) -> bool:
     return (
         allow_fused_triton
-        and hidden_size == 2560
+        and hidden_size > 0
+        and hidden_size % 512 == 0
         and mode == "prefill"
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) == (12, 0)
@@ -70,7 +71,7 @@ def _ple_norm_gains(module: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor
 
 @triton.autotune(configs=[_PLE_KERNEL_CONFIG], key=[])
 @triton.jit
-def _ple_gate_norm_5x512(
+def _ple_gate_norm_512(
     KEY,
     VALUE,
     SOURCE,
@@ -89,11 +90,12 @@ def _ple_gate_norm_5x512(
     MAX_SEQS: tl.constexpr,
     SEQ_BLOCK: tl.constexpr,
     EVICT_IO: tl.constexpr,
+    H: tl.constexpr,
 ):
     """Fused PLE group-RMSNorm (key/query), BF16 dot-gate, value gating, conv-norm, and live mask.
 
     Writes compact ``SIG_GATE`` ``[tokens, 4]`` (using ``-1.0`` as the inactive-row sentinel)
-    and ``NORMALIZED`` ``[tokens, 10240]``, avoiding materializing the intermediate ``gated``
+    and ``NORMALIZED`` ``[tokens, 4 * H]``, avoiding materializing the intermediate ``gated``
     buffer before ``short_conv``. ``NORMALIZED`` stores use normal LRU placement so
     immediately following ``short_conv`` reads hit L2 when capacity allows.
     """
@@ -101,8 +103,9 @@ def _ple_gate_norm_5x512(
     tok = pid // 4
     stream = pid % 4
     k = tl.arange(0, 512)
-    s_base = (tok * 4 + stream) * 2560
-    g_base = stream * 2560
+    s_base = (tok * 4 + stream) * H
+    g_base = stream * H
+    val_base = tok * H
 
     num_seqs = tl.load(NUM_SEQS)
     num_tokens = tl.load(NUM_TOKENS)
@@ -139,95 +142,201 @@ def _ple_gate_norm_5x512(
     if not is_live:
         tl.store(SIG_GATE + tok * 4 + stream, tl.full((), -1.0, dtype=tl.bfloat16))
         z = tl.zeros((512,), dtype=tl.bfloat16)
-        tl.store(NORMALIZED + s_base + k, z)
-        tl.store(NORMALIZED + s_base + 512 + k, z)
-        tl.store(NORMALIZED + s_base + 1024 + k, z)
-        tl.store(NORMALIZED + s_base + 1536 + k, z)
-        tl.store(NORMALIZED + s_base + 2048 + k, z)
+        for off in tl.static_range(0, H, 512):
+            tl.store(NORMALIZED + s_base + off + k, z)
         return
 
-    if EVICT_IO:
-        k0 = tl.load(KEY + s_base + k, eviction_policy="evict_first").to(tl.float32)
-        k1 = tl.load(KEY + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
-        k2 = tl.load(KEY + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
-        k3 = tl.load(KEY + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
-        k4 = tl.load(KEY + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
+    sqrt_h: tl.constexpr = H ** 0.5
+    if H == 2560:
+        if EVICT_IO:
+            k0 = tl.load(KEY + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            k1 = tl.load(KEY + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            k2 = tl.load(KEY + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            k3 = tl.load(KEY + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+            k4 = tl.load(KEY + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            k0 = tl.load(KEY + s_base + k).to(tl.float32)
+            k1 = tl.load(KEY + s_base + 512 + k).to(tl.float32)
+            k2 = tl.load(KEY + s_base + 1024 + k).to(tl.float32)
+            k3 = tl.load(KEY + s_base + 1536 + k).to(tl.float32)
+            k4 = tl.load(KEY + s_base + 2048 + k).to(tl.float32)
+        sq_k = tl.sum(tl.fma(k4, k4, tl.fma(k3, k3, tl.fma(k2, k2, tl.fma(k1, k1, k0 * k0)))), axis=0)
+        inv_k = tl.rsqrt(tl.fma(sq_k, 1.0 / H, EPS_K))
+        kn0 = (k0 * inv_k * tl.load(W_KEY + g_base + k)).to(tl.bfloat16).to(tl.float32)
+        kn1 = (k1 * inv_k * tl.load(W_KEY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
+        kn2 = (k2 * inv_k * tl.load(W_KEY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
+        kn3 = (k3 * inv_k * tl.load(W_KEY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
+        kn4 = (k4 * inv_k * tl.load(W_KEY + g_base + 2048 + k)).to(tl.bfloat16).to(tl.float32)
+
+        if EVICT_IO:
+            q0 = tl.load(SOURCE + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            q1 = tl.load(SOURCE + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            q2 = tl.load(SOURCE + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            q3 = tl.load(SOURCE + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+            q4 = tl.load(SOURCE + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            q0 = tl.load(SOURCE + s_base + k).to(tl.float32)
+            q1 = tl.load(SOURCE + s_base + 512 + k).to(tl.float32)
+            q2 = tl.load(SOURCE + s_base + 1024 + k).to(tl.float32)
+            q3 = tl.load(SOURCE + s_base + 1536 + k).to(tl.float32)
+            q4 = tl.load(SOURCE + s_base + 2048 + k).to(tl.float32)
+        sq_q = tl.sum(tl.fma(q4, q4, tl.fma(q3, q3, tl.fma(q2, q2, tl.fma(q1, q1, q0 * q0)))), axis=0)
+        inv_q = tl.rsqrt(tl.fma(sq_q, 1.0 / H, EPS_Q))
+        qn0 = (q0 * inv_q * tl.load(W_QUERY + g_base + k)).to(tl.bfloat16).to(tl.float32)
+        qn1 = (q1 * inv_q * tl.load(W_QUERY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
+        qn2 = (q2 * inv_q * tl.load(W_QUERY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
+        qn3 = (q3 * inv_q * tl.load(W_QUERY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
+        qn4 = (q4 * inv_q * tl.load(W_QUERY + g_base + 2048 + k)).to(tl.bfloat16).to(tl.float32)
+
+        dot = tl.sum(
+            (kn0 * qn0).to(tl.bfloat16).to(tl.float32)
+            + (kn1 * qn1).to(tl.bfloat16).to(tl.float32)
+            + (kn2 * qn2).to(tl.bfloat16).to(tl.float32)
+            + (kn3 * qn3).to(tl.bfloat16).to(tl.float32)
+            + (kn4 * qn4).to(tl.bfloat16).to(tl.float32),
+            axis=0,
+        ).to(tl.bfloat16).to(tl.float32)
+        gate = (dot / sqrt_h).to(tl.bfloat16).to(tl.float32)
+        is_nan = gate != gate
+        sign = tl.where(is_nan, gate, tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)))
+        clamped = tl.where(is_nan, gate, tl.maximum(tl.abs(gate), 1e-6)).to(tl.bfloat16).to(tl.float32)
+        gate_s = (tl.sqrt(clamped).to(tl.bfloat16).to(tl.float32) * sign).to(tl.bfloat16).to(tl.float32)
+        sig_bf16 = tl.sigmoid(gate_s).to(tl.bfloat16)
+        tl.store(SIG_GATE + tok * 4 + stream, sig_bf16)
+        sig = sig_bf16.to(tl.float32)
+
+        g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g4 = (sig * tl.load(VALUE + val_base + 2048 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+        sq_c = tl.sum(tl.fma(g4, g4, tl.fma(g3, g3, tl.fma(g2, g2, tl.fma(g1, g1, g0 * g0)))), axis=0)
+        inv_c = tl.rsqrt(tl.fma(sq_c, 1.0 / H, EPS_C))
+        n0 = (g0 * inv_c * tl.load(W_CONV + g_base + k)).to(tl.bfloat16)
+        n1 = (g1 * inv_c * tl.load(W_CONV + g_base + 512 + k)).to(tl.bfloat16)
+        n2 = (g2 * inv_c * tl.load(W_CONV + g_base + 1024 + k)).to(tl.bfloat16)
+        n3 = (g3 * inv_c * tl.load(W_CONV + g_base + 1536 + k)).to(tl.bfloat16)
+        n4 = (g4 * inv_c * tl.load(W_CONV + g_base + 2048 + k)).to(tl.bfloat16)
+
+        tl.store(NORMALIZED + s_base + k, n0)
+        tl.store(NORMALIZED + s_base + 512 + k, n1)
+        tl.store(NORMALIZED + s_base + 1024 + k, n2)
+        tl.store(NORMALIZED + s_base + 1536 + k, n3)
+        tl.store(NORMALIZED + s_base + 2048 + k, n4)
+    elif H == 2048:
+        if EVICT_IO:
+            k0 = tl.load(KEY + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            k1 = tl.load(KEY + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            k2 = tl.load(KEY + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            k3 = tl.load(KEY + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            k0 = tl.load(KEY + s_base + k).to(tl.float32)
+            k1 = tl.load(KEY + s_base + 512 + k).to(tl.float32)
+            k2 = tl.load(KEY + s_base + 1024 + k).to(tl.float32)
+            k3 = tl.load(KEY + s_base + 1536 + k).to(tl.float32)
+        sq_k = tl.sum(tl.fma(k3, k3, tl.fma(k2, k2, tl.fma(k1, k1, k0 * k0))), axis=0)
+        inv_k = tl.rsqrt(tl.fma(sq_k, 1.0 / H, EPS_K))
+        kn0 = (k0 * inv_k * tl.load(W_KEY + g_base + k)).to(tl.bfloat16).to(tl.float32)
+        kn1 = (k1 * inv_k * tl.load(W_KEY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
+        kn2 = (k2 * inv_k * tl.load(W_KEY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
+        kn3 = (k3 * inv_k * tl.load(W_KEY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
+
+        if EVICT_IO:
+            q0 = tl.load(SOURCE + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            q1 = tl.load(SOURCE + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            q2 = tl.load(SOURCE + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            q3 = tl.load(SOURCE + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            q0 = tl.load(SOURCE + s_base + k).to(tl.float32)
+            q1 = tl.load(SOURCE + s_base + 512 + k).to(tl.float32)
+            q2 = tl.load(SOURCE + s_base + 1024 + k).to(tl.float32)
+            q3 = tl.load(SOURCE + s_base + 1536 + k).to(tl.float32)
+        sq_q = tl.sum(tl.fma(q3, q3, tl.fma(q2, q2, tl.fma(q1, q1, q0 * q0))), axis=0)
+        inv_q = tl.rsqrt(tl.fma(sq_q, 1.0 / H, EPS_Q))
+        qn0 = (q0 * inv_q * tl.load(W_QUERY + g_base + k)).to(tl.bfloat16).to(tl.float32)
+        qn1 = (q1 * inv_q * tl.load(W_QUERY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
+        qn2 = (q2 * inv_q * tl.load(W_QUERY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
+        qn3 = (q3 * inv_q * tl.load(W_QUERY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
+
+        dot = tl.sum(
+            (kn0 * qn0).to(tl.bfloat16).to(tl.float32)
+            + (kn1 * qn1).to(tl.bfloat16).to(tl.float32)
+            + (kn2 * qn2).to(tl.bfloat16).to(tl.float32)
+            + (kn3 * qn3).to(tl.bfloat16).to(tl.float32),
+            axis=0,
+        ).to(tl.bfloat16).to(tl.float32)
+        gate = (dot / sqrt_h).to(tl.bfloat16).to(tl.float32)
+        is_nan = gate != gate
+        sign = tl.where(is_nan, gate, tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)))
+        clamped = tl.where(is_nan, gate, tl.maximum(tl.abs(gate), 1e-6)).to(tl.bfloat16).to(tl.float32)
+        gate_s = (tl.sqrt(clamped).to(tl.bfloat16).to(tl.float32) * sign).to(tl.bfloat16).to(tl.float32)
+        sig_bf16 = tl.sigmoid(gate_s).to(tl.bfloat16)
+        tl.store(SIG_GATE + tok * 4 + stream, sig_bf16)
+        sig = sig_bf16.to(tl.float32)
+
+        g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+        sq_c = tl.sum(tl.fma(g3, g3, tl.fma(g2, g2, tl.fma(g1, g1, g0 * g0))), axis=0)
+        inv_c = tl.rsqrt(tl.fma(sq_c, 1.0 / H, EPS_C))
+        n0 = (g0 * inv_c * tl.load(W_CONV + g_base + k)).to(tl.bfloat16)
+        n1 = (g1 * inv_c * tl.load(W_CONV + g_base + 512 + k)).to(tl.bfloat16)
+        n2 = (g2 * inv_c * tl.load(W_CONV + g_base + 1024 + k)).to(tl.bfloat16)
+        n3 = (g3 * inv_c * tl.load(W_CONV + g_base + 1536 + k)).to(tl.bfloat16)
+
+        tl.store(NORMALIZED + s_base + k, n0)
+        tl.store(NORMALIZED + s_base + 512 + k, n1)
+        tl.store(NORMALIZED + s_base + 1024 + k, n2)
+        tl.store(NORMALIZED + s_base + 1536 + k, n3)
     else:
-        k0 = tl.load(KEY + s_base + k).to(tl.float32)
-        k1 = tl.load(KEY + s_base + 512 + k).to(tl.float32)
-        k2 = tl.load(KEY + s_base + 1024 + k).to(tl.float32)
-        k3 = tl.load(KEY + s_base + 1536 + k).to(tl.float32)
-        k4 = tl.load(KEY + s_base + 2048 + k).to(tl.float32)
-    sq_k = tl.sum(tl.fma(k4, k4, tl.fma(k3, k3, tl.fma(k2, k2, tl.fma(k1, k1, k0 * k0)))), axis=0)
-    inv_k = tl.rsqrt(tl.fma(sq_k, 1.0 / 2560.0, EPS_K))
-    kn0 = (k0 * inv_k * tl.load(W_KEY + g_base + k)).to(tl.bfloat16).to(tl.float32)
-    kn1 = (k1 * inv_k * tl.load(W_KEY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
-    kn2 = (k2 * inv_k * tl.load(W_KEY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
-    kn3 = (k3 * inv_k * tl.load(W_KEY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
-    kn4 = (k4 * inv_k * tl.load(W_KEY + g_base + 2048 + k)).to(tl.bfloat16).to(tl.float32)
+        sq_k_vec = tl.zeros((512,), dtype=tl.float32)
+        sq_q_vec = tl.zeros((512,), dtype=tl.float32)
+        for off in tl.static_range(0, H, 512):
+            kv = tl.load(KEY + s_base + off + k).to(tl.float32)
+            qv = tl.load(SOURCE + s_base + off + k).to(tl.float32)
+            sq_k_vec = tl.fma(kv, kv, sq_k_vec)
+            sq_q_vec = tl.fma(qv, qv, sq_q_vec)
+        inv_k = tl.rsqrt(tl.fma(tl.sum(sq_k_vec, axis=0), 1.0 / H, EPS_K))
+        inv_q = tl.rsqrt(tl.fma(tl.sum(sq_q_vec, axis=0), 1.0 / H, EPS_Q))
 
-    if EVICT_IO:
-        q0 = tl.load(SOURCE + s_base + k, eviction_policy="evict_first").to(tl.float32)
-        q1 = tl.load(SOURCE + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
-        q2 = tl.load(SOURCE + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
-        q3 = tl.load(SOURCE + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
-        q4 = tl.load(SOURCE + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
-    else:
-        q0 = tl.load(SOURCE + s_base + k).to(tl.float32)
-        q1 = tl.load(SOURCE + s_base + 512 + k).to(tl.float32)
-        q2 = tl.load(SOURCE + s_base + 1024 + k).to(tl.float32)
-        q3 = tl.load(SOURCE + s_base + 1536 + k).to(tl.float32)
-        q4 = tl.load(SOURCE + s_base + 2048 + k).to(tl.float32)
-    sq_q = tl.sum(tl.fma(q4, q4, tl.fma(q3, q3, tl.fma(q2, q2, tl.fma(q1, q1, q0 * q0)))), axis=0)
-    inv_q = tl.rsqrt(tl.fma(sq_q, 1.0 / 2560.0, EPS_Q))
-    qn0 = (q0 * inv_q * tl.load(W_QUERY + g_base + k)).to(tl.bfloat16).to(tl.float32)
-    qn1 = (q1 * inv_q * tl.load(W_QUERY + g_base + 512 + k)).to(tl.bfloat16).to(tl.float32)
-    qn2 = (q2 * inv_q * tl.load(W_QUERY + g_base + 1024 + k)).to(tl.bfloat16).to(tl.float32)
-    qn3 = (q3 * inv_q * tl.load(W_QUERY + g_base + 1536 + k)).to(tl.bfloat16).to(tl.float32)
-    qn4 = (q4 * inv_q * tl.load(W_QUERY + g_base + 2048 + k)).to(tl.bfloat16).to(tl.float32)
+        dot_vec = tl.zeros((512,), dtype=tl.float32)
+        for off in tl.static_range(0, H, 512):
+            if EVICT_IO:
+                kv = tl.load(KEY + s_base + off + k, eviction_policy="evict_first").to(tl.float32)
+                qv = tl.load(SOURCE + s_base + off + k, eviction_policy="evict_first").to(tl.float32)
+            else:
+                kv = tl.load(KEY + s_base + off + k).to(tl.float32)
+                qv = tl.load(SOURCE + s_base + off + k).to(tl.float32)
+            kn = (kv * inv_k * tl.load(W_KEY + g_base + off + k)).to(tl.bfloat16).to(tl.float32)
+            qn = (qv * inv_q * tl.load(W_QUERY + g_base + off + k)).to(tl.bfloat16).to(tl.float32)
+            dot_vec += (kn * qn).to(tl.bfloat16).to(tl.float32)
+        dot = tl.sum(dot_vec, axis=0).to(tl.bfloat16).to(tl.float32)
+        gate = (dot / sqrt_h).to(tl.bfloat16).to(tl.float32)
+        is_nan = gate != gate
+        sign = tl.where(is_nan, gate, tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)))
+        clamped = tl.where(is_nan, gate, tl.maximum(tl.abs(gate), 1e-6)).to(tl.bfloat16).to(tl.float32)
+        gate_s = (tl.sqrt(clamped).to(tl.bfloat16).to(tl.float32) * sign).to(tl.bfloat16).to(tl.float32)
+        sig_bf16 = tl.sigmoid(gate_s).to(tl.bfloat16)
+        tl.store(SIG_GATE + tok * 4 + stream, sig_bf16)
+        sig = sig_bf16.to(tl.float32)
 
-    dot = tl.sum(
-        (kn0 * qn0).to(tl.bfloat16).to(tl.float32)
-        + (kn1 * qn1).to(tl.bfloat16).to(tl.float32)
-        + (kn2 * qn2).to(tl.bfloat16).to(tl.float32)
-        + (kn3 * qn3).to(tl.bfloat16).to(tl.float32)
-        + (kn4 * qn4).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    ).to(tl.bfloat16).to(tl.float32)
-    gate = (dot / 50.59644256269407).to(tl.bfloat16).to(tl.float32)
-    is_nan = gate != gate
-    sign = tl.where(is_nan, gate, tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0)))
-    clamped = tl.where(is_nan, gate, tl.maximum(tl.abs(gate), 1e-6)).to(tl.bfloat16).to(tl.float32)
-    gate_s = (tl.sqrt(clamped).to(tl.bfloat16).to(tl.float32) * sign).to(tl.bfloat16).to(tl.float32)
-    sig_bf16 = tl.sigmoid(gate_s).to(tl.bfloat16)
-    tl.store(SIG_GATE + tok * 4 + stream, sig_bf16)
-    sig = sig_bf16.to(tl.float32)
-
-    val_base = tok * 2560
-    g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g4 = (sig * tl.load(VALUE + val_base + 2048 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-
-    sq_c = tl.sum(tl.fma(g4, g4, tl.fma(g3, g3, tl.fma(g2, g2, tl.fma(g1, g1, g0 * g0)))), axis=0)
-    inv_c = tl.rsqrt(tl.fma(sq_c, 1.0 / 2560.0, EPS_C))
-    n0 = (g0 * inv_c * tl.load(W_CONV + g_base + k)).to(tl.bfloat16)
-    n1 = (g1 * inv_c * tl.load(W_CONV + g_base + 512 + k)).to(tl.bfloat16)
-    n2 = (g2 * inv_c * tl.load(W_CONV + g_base + 1024 + k)).to(tl.bfloat16)
-    n3 = (g3 * inv_c * tl.load(W_CONV + g_base + 1536 + k)).to(tl.bfloat16)
-    n4 = (g4 * inv_c * tl.load(W_CONV + g_base + 2048 + k)).to(tl.bfloat16)
-
-    tl.store(NORMALIZED + s_base + k, n0)
-    tl.store(NORMALIZED + s_base + 512 + k, n1)
-    tl.store(NORMALIZED + s_base + 1024 + k, n2)
-    tl.store(NORMALIZED + s_base + 1536 + k, n3)
-    tl.store(NORMALIZED + s_base + 2048 + k, n4)
+        sq_c_vec = tl.zeros((512,), dtype=tl.float32)
+        for off in tl.static_range(0, H, 512):
+            gv = (sig * tl.load(VALUE + val_base + off + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            sq_c_vec = tl.fma(gv, gv, sq_c_vec)
+        inv_c = tl.rsqrt(tl.fma(tl.sum(sq_c_vec, axis=0), 1.0 / H, EPS_C))
+        for off in tl.static_range(0, H, 512):
+            gv = (sig * tl.load(VALUE + val_base + off + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            nv = (gv * inv_c * tl.load(W_CONV + g_base + off + k)).to(tl.bfloat16)
+            tl.store(NORMALIZED + s_base + off + k, nv)
 
 
 @triton.autotune(configs=[_PLE_KERNEL_CONFIG], key=[])
 @triton.jit
-def _ple_combine_output_5x512(
+def _ple_combine_output_512(
     RESIDUAL,
     CONVOLVED,
     VALUE,
@@ -239,91 +348,191 @@ def _ple_combine_output_5x512(
     EMIT_NORM: tl.constexpr,
     NORM_EPS: tl.constexpr,
     EVICT_IO: tl.constexpr,
+    H: tl.constexpr,
 ):
     """Combine rank-1 gated PLE values with short-conv output, optional residual add, and next norm."""
     pid = tl.program_id(0).to(tl.int64)
     tok = pid // 4
     stream = pid % 4
     k = tl.arange(0, 512)
-    s_base = (tok * 4 + stream) * 2560
-    val_base = tok * 2560
-    g_base = stream * 2560
+    s_base = (tok * 4 + stream) * H
+    val_base = tok * H
+    g_base = stream * H
 
     sig = tl.load(SIG_GATE + tok * 4 + stream).to(tl.float32)
-    if sig != -1.0:
-        g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-        g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-        g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-        g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-        g4 = (sig * tl.load(VALUE + val_base + 2048 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    else:
-        g0 = tl.zeros((512,), dtype=tl.float32)
-        g1 = tl.zeros((512,), dtype=tl.float32)
-        g2 = tl.zeros((512,), dtype=tl.float32)
-        g3 = tl.zeros((512,), dtype=tl.float32)
-        g4 = tl.zeros((512,), dtype=tl.float32)
-
-    if EVICT_IO:
-        c0 = tl.load(CONVOLVED + s_base + k, eviction_policy="evict_first").to(tl.float32)
-        c1 = tl.load(CONVOLVED + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
-        c2 = tl.load(CONVOLVED + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
-        c3 = tl.load(CONVOLVED + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
-        c4 = tl.load(CONVOLVED + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
-    else:
-        c0 = tl.load(CONVOLVED + s_base + k).to(tl.float32)
-        c1 = tl.load(CONVOLVED + s_base + 512 + k).to(tl.float32)
-        c2 = tl.load(CONVOLVED + s_base + 1024 + k).to(tl.float32)
-        c3 = tl.load(CONVOLVED + s_base + 1536 + k).to(tl.float32)
-        c4 = tl.load(CONVOLVED + s_base + 2048 + k).to(tl.float32)
-
-    p0 = (g0 + c0).to(tl.bfloat16)
-    p1 = (g1 + c1).to(tl.bfloat16)
-    p2 = (g2 + c2).to(tl.bfloat16)
-    p3 = (g3 + c3).to(tl.bfloat16)
-    p4 = (g4 + c4).to(tl.bfloat16)
-
-    if ADD_RESIDUAL:
-        if EVICT_IO:
-            r0 = (tl.load(RESIDUAL + s_base + k, eviction_policy="evict_first").to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
-            r1 = (tl.load(RESIDUAL + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
-            r2 = (tl.load(RESIDUAL + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
-            r3 = (tl.load(RESIDUAL + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
-            r4 = (tl.load(RESIDUAL + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32) + p4.to(tl.float32)).to(tl.bfloat16)
+    if H == 2560:
+        if sig != -1.0:
+            g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g4 = (sig * tl.load(VALUE + val_base + 2048 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         else:
-            r0 = (tl.load(RESIDUAL + s_base + k).to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
-            r1 = (tl.load(RESIDUAL + s_base + 512 + k).to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
-            r2 = (tl.load(RESIDUAL + s_base + 1024 + k).to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
-            r3 = (tl.load(RESIDUAL + s_base + 1536 + k).to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
-            r4 = (tl.load(RESIDUAL + s_base + 2048 + k).to(tl.float32) + p4.to(tl.float32)).to(tl.bfloat16)
-    else:
-        r0, r1, r2, r3, r4 = p0, p1, p2, p3, p4
+            g0 = tl.zeros((512,), dtype=tl.float32)
+            g1 = tl.zeros((512,), dtype=tl.float32)
+            g2 = tl.zeros((512,), dtype=tl.float32)
+            g3 = tl.zeros((512,), dtype=tl.float32)
+            g4 = tl.zeros((512,), dtype=tl.float32)
 
-    if EVICT_IO:
-        tl.store(OUT + s_base + k, r0, eviction_policy="evict_first")
-        tl.store(OUT + s_base + 512 + k, r1, eviction_policy="evict_first")
-        tl.store(OUT + s_base + 1024 + k, r2, eviction_policy="evict_first")
-        tl.store(OUT + s_base + 1536 + k, r3, eviction_policy="evict_first")
-        tl.store(OUT + s_base + 2048 + k, r4, eviction_policy="evict_first")
-    else:
-        tl.store(OUT + s_base + k, r0)
-        tl.store(OUT + s_base + 512 + k, r1)
-        tl.store(OUT + s_base + 1024 + k, r2)
-        tl.store(OUT + s_base + 1536 + k, r3)
-        tl.store(OUT + s_base + 2048 + k, r4)
+        if EVICT_IO:
+            c0 = tl.load(CONVOLVED + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            c1 = tl.load(CONVOLVED + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            c2 = tl.load(CONVOLVED + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            c3 = tl.load(CONVOLVED + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+            c4 = tl.load(CONVOLVED + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            c0 = tl.load(CONVOLVED + s_base + k).to(tl.float32)
+            c1 = tl.load(CONVOLVED + s_base + 512 + k).to(tl.float32)
+            c2 = tl.load(CONVOLVED + s_base + 1024 + k).to(tl.float32)
+            c3 = tl.load(CONVOLVED + s_base + 1536 + k).to(tl.float32)
+            c4 = tl.load(CONVOLVED + s_base + 2048 + k).to(tl.float32)
 
-    if EMIT_NORM:
-        f0 = r0.to(tl.float32)
-        f1 = r1.to(tl.float32)
-        f2 = r2.to(tl.float32)
-        f3 = r3.to(tl.float32)
-        f4 = r4.to(tl.float32)
-        sq = tl.sum(tl.fma(f4, f4, tl.fma(f3, f3, tl.fma(f2, f2, tl.fma(f1, f1, f0 * f0)))), axis=0)
-        inv = tl.rsqrt(tl.fma(sq, 1.0 / 2560.0, NORM_EPS))
-        tl.store(NEXT_NORM + s_base + k, (f0 * inv * tl.load(NORM_GAIN + g_base + k)).to(tl.bfloat16))
-        tl.store(NEXT_NORM + s_base + 512 + k, (f1 * inv * tl.load(NORM_GAIN + g_base + 512 + k)).to(tl.bfloat16))
-        tl.store(NEXT_NORM + s_base + 1024 + k, (f2 * inv * tl.load(NORM_GAIN + g_base + 1024 + k)).to(tl.bfloat16))
-        tl.store(NEXT_NORM + s_base + 1536 + k, (f3 * inv * tl.load(NORM_GAIN + g_base + 1536 + k)).to(tl.bfloat16))
-        tl.store(NEXT_NORM + s_base + 2048 + k, (f4 * inv * tl.load(NORM_GAIN + g_base + 2048 + k)).to(tl.bfloat16))
+        p0 = (g0 + c0).to(tl.bfloat16)
+        p1 = (g1 + c1).to(tl.bfloat16)
+        p2 = (g2 + c2).to(tl.bfloat16)
+        p3 = (g3 + c3).to(tl.bfloat16)
+        p4 = (g4 + c4).to(tl.bfloat16)
+
+        if ADD_RESIDUAL:
+            if EVICT_IO:
+                r0 = (tl.load(RESIDUAL + s_base + k, eviction_policy="evict_first").to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
+                r1 = (tl.load(RESIDUAL + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
+                r2 = (tl.load(RESIDUAL + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
+                r3 = (tl.load(RESIDUAL + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
+                r4 = (tl.load(RESIDUAL + s_base + 2048 + k, eviction_policy="evict_first").to(tl.float32) + p4.to(tl.float32)).to(tl.bfloat16)
+            else:
+                r0 = (tl.load(RESIDUAL + s_base + k).to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
+                r1 = (tl.load(RESIDUAL + s_base + 512 + k).to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
+                r2 = (tl.load(RESIDUAL + s_base + 1024 + k).to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
+                r3 = (tl.load(RESIDUAL + s_base + 1536 + k).to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
+                r4 = (tl.load(RESIDUAL + s_base + 2048 + k).to(tl.float32) + p4.to(tl.float32)).to(tl.bfloat16)
+        else:
+            r0, r1, r2, r3, r4 = p0, p1, p2, p3, p4
+
+        if EVICT_IO:
+            tl.store(OUT + s_base + k, r0, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 512 + k, r1, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 1024 + k, r2, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 1536 + k, r3, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 2048 + k, r4, eviction_policy="evict_first")
+        else:
+            tl.store(OUT + s_base + k, r0)
+            tl.store(OUT + s_base + 512 + k, r1)
+            tl.store(OUT + s_base + 1024 + k, r2)
+            tl.store(OUT + s_base + 1536 + k, r3)
+            tl.store(OUT + s_base + 2048 + k, r4)
+
+        if EMIT_NORM:
+            f0 = r0.to(tl.float32)
+            f1 = r1.to(tl.float32)
+            f2 = r2.to(tl.float32)
+            f3 = r3.to(tl.float32)
+            f4 = r4.to(tl.float32)
+            sq = tl.sum(tl.fma(f4, f4, tl.fma(f3, f3, tl.fma(f2, f2, tl.fma(f1, f1, f0 * f0)))), axis=0)
+            inv = tl.rsqrt(tl.fma(sq, 1.0 / H, NORM_EPS))
+            tl.store(NEXT_NORM + s_base + k, (f0 * inv * tl.load(NORM_GAIN + g_base + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 512 + k, (f1 * inv * tl.load(NORM_GAIN + g_base + 512 + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 1024 + k, (f2 * inv * tl.load(NORM_GAIN + g_base + 1024 + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 1536 + k, (f3 * inv * tl.load(NORM_GAIN + g_base + 1536 + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 2048 + k, (f4 * inv * tl.load(NORM_GAIN + g_base + 2048 + k)).to(tl.bfloat16))
+    elif H == 2048:
+        if sig != -1.0:
+            g0 = (sig * tl.load(VALUE + val_base + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g1 = (sig * tl.load(VALUE + val_base + 512 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g2 = (sig * tl.load(VALUE + val_base + 1024 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            g3 = (sig * tl.load(VALUE + val_base + 1536 + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        else:
+            g0 = tl.zeros((512,), dtype=tl.float32)
+            g1 = tl.zeros((512,), dtype=tl.float32)
+            g2 = tl.zeros((512,), dtype=tl.float32)
+            g3 = tl.zeros((512,), dtype=tl.float32)
+
+        if EVICT_IO:
+            c0 = tl.load(CONVOLVED + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            c1 = tl.load(CONVOLVED + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            c2 = tl.load(CONVOLVED + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            c3 = tl.load(CONVOLVED + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            c0 = tl.load(CONVOLVED + s_base + k).to(tl.float32)
+            c1 = tl.load(CONVOLVED + s_base + 512 + k).to(tl.float32)
+            c2 = tl.load(CONVOLVED + s_base + 1024 + k).to(tl.float32)
+            c3 = tl.load(CONVOLVED + s_base + 1536 + k).to(tl.float32)
+
+        p0 = (g0 + c0).to(tl.bfloat16)
+        p1 = (g1 + c1).to(tl.bfloat16)
+        p2 = (g2 + c2).to(tl.bfloat16)
+        p3 = (g3 + c3).to(tl.bfloat16)
+
+        if ADD_RESIDUAL:
+            if EVICT_IO:
+                r0 = (tl.load(RESIDUAL + s_base + k, eviction_policy="evict_first").to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
+                r1 = (tl.load(RESIDUAL + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
+                r2 = (tl.load(RESIDUAL + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
+                r3 = (tl.load(RESIDUAL + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
+            else:
+                r0 = (tl.load(RESIDUAL + s_base + k).to(tl.float32) + p0.to(tl.float32)).to(tl.bfloat16)
+                r1 = (tl.load(RESIDUAL + s_base + 512 + k).to(tl.float32) + p1.to(tl.float32)).to(tl.bfloat16)
+                r2 = (tl.load(RESIDUAL + s_base + 1024 + k).to(tl.float32) + p2.to(tl.float32)).to(tl.bfloat16)
+                r3 = (tl.load(RESIDUAL + s_base + 1536 + k).to(tl.float32) + p3.to(tl.float32)).to(tl.bfloat16)
+        else:
+            r0, r1, r2, r3 = p0, p1, p2, p3
+
+        if EVICT_IO:
+            tl.store(OUT + s_base + k, r0, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 512 + k, r1, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 1024 + k, r2, eviction_policy="evict_first")
+            tl.store(OUT + s_base + 1536 + k, r3, eviction_policy="evict_first")
+        else:
+            tl.store(OUT + s_base + k, r0)
+            tl.store(OUT + s_base + 512 + k, r1)
+            tl.store(OUT + s_base + 1024 + k, r2)
+            tl.store(OUT + s_base + 1536 + k, r3)
+
+        if EMIT_NORM:
+            f0 = r0.to(tl.float32)
+            f1 = r1.to(tl.float32)
+            f2 = r2.to(tl.float32)
+            f3 = r3.to(tl.float32)
+            sq = tl.sum(tl.fma(f3, f3, tl.fma(f2, f2, tl.fma(f1, f1, f0 * f0))), axis=0)
+            inv = tl.rsqrt(tl.fma(sq, 1.0 / H, NORM_EPS))
+            tl.store(NEXT_NORM + s_base + k, (f0 * inv * tl.load(NORM_GAIN + g_base + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 512 + k, (f1 * inv * tl.load(NORM_GAIN + g_base + 512 + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 1024 + k, (f2 * inv * tl.load(NORM_GAIN + g_base + 1024 + k)).to(tl.bfloat16))
+            tl.store(NEXT_NORM + s_base + 1536 + k, (f3 * inv * tl.load(NORM_GAIN + g_base + 1536 + k)).to(tl.bfloat16))
+    else:
+        sq_vec = tl.zeros((512,), dtype=tl.float32)
+        for off in tl.static_range(0, H, 512):
+            if sig != -1.0:
+                gv = (sig * tl.load(VALUE + val_base + off + k).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            else:
+                gv = tl.zeros((512,), dtype=tl.float32)
+            if EVICT_IO:
+                cv = tl.load(CONVOLVED + s_base + off + k, eviction_policy="evict_first").to(tl.float32)
+            else:
+                cv = tl.load(CONVOLVED + s_base + off + k).to(tl.float32)
+            pv = (gv + cv).to(tl.bfloat16)
+            if ADD_RESIDUAL:
+                if EVICT_IO:
+                    rv = (tl.load(RESIDUAL + s_base + off + k, eviction_policy="evict_first").to(tl.float32) + pv.to(tl.float32)).to(tl.bfloat16)
+                else:
+                    rv = (tl.load(RESIDUAL + s_base + off + k).to(tl.float32) + pv.to(tl.float32)).to(tl.bfloat16)
+            else:
+                rv = pv
+            if EVICT_IO and not EMIT_NORM:
+                tl.store(OUT + s_base + off + k, rv, eviction_policy="evict_first")
+            else:
+                tl.store(OUT + s_base + off + k, rv)
+            if EMIT_NORM:
+                rf = rv.to(tl.float32)
+                sq_vec = tl.fma(rf, rf, sq_vec)
+        if EMIT_NORM:
+            inv = tl.rsqrt(tl.fma(tl.sum(sq_vec, axis=0), 1.0 / H, NORM_EPS))
+            for off in tl.static_range(0, H, 512):
+                if EVICT_IO:
+                    rf = tl.load(OUT + s_base + off + k, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    rf = tl.load(OUT + s_base + off + k).to(tl.float32)
+                tl.store(NEXT_NORM + s_base + off + k, (rf * inv * tl.load(NORM_GAIN + g_base + off + k)).to(tl.bfloat16))
 
 
 def _supports_advisory_prefetch() -> bool:
@@ -849,15 +1058,16 @@ class PreparedPLE:
                 "MAX_SEQS": sequences,
                 "SEQ_BLOCK": triton.next_power_of_2(sequences),
                 "EVICT_IO": self._evict_io,
+                "H": self.hidden_size,
                 "enable_fp_fusion": False,
             }
             sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=self.device)
             warmup_triton(
-                _ple_gate_norm_5x512.fn,
+                _ple_gate_norm_512.fn,
                 (
                     scratch.key,
                     scratch.value,
-                    source.view(self.tokens, 10240),
+                    source.view(self.tokens, self.residual_width),
                     self._w_key,
                     self._w_query,
                     self._w_conv,
@@ -875,9 +1085,9 @@ class PreparedPLE:
             )
             for add_residual in (False, True):
                 warmup_triton(
-                    _ple_combine_output_5x512.fn,
+                    _ple_combine_output_512.fn,
                     (
-                        source.view(self.tokens, 10240),
+                        source.view(self.tokens, self.residual_width),
                         scratch.convolved,
                         scratch.value,
                         sig_gate,
@@ -892,6 +1102,7 @@ class PreparedPLE:
                     EMIT_NORM=False,
                     NORM_EPS=0.0,
                     EVICT_IO=self._evict_io,
+                    H=self.hidden_size,
                     enable_fp_fusion=False,
                 )
 
@@ -899,13 +1110,22 @@ class PreparedPLE:
         """Warm up fused residual addition + following layer grouped RMSNorm."""
         if not self._fused_triton or self.scratch is None:
             return
+        if (
+            tuple(norm_gain.shape) != (self.residual_width,)
+            or norm_gain.dtype != torch.float32
+            or not norm_gain.is_contiguous()
+        ):
+            raise ValueError(
+                f"PLE residual norm requires contiguous FP32 [{self.residual_width}] norm_gain, "
+                f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
+            )
         self._next_norm_gain = norm_gain
         self._next_norm_eps = float(eps)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=self.device)
         warmup_triton(
-            _ple_combine_output_5x512.fn,
+            _ple_combine_output_512.fn,
             (
-                self.source.view(self.tokens, 10240),
+                self.source.view(self.tokens, self.residual_width),
                 self.scratch.convolved,
                 self.scratch.value,
                 sig_gate,
@@ -920,6 +1140,7 @@ class PreparedPLE:
             EMIT_NORM=True,
             NORM_EPS=self._next_norm_eps,
             EVICT_IO=self._evict_io,
+            H=self.hidden_size,
             enable_fp_fusion=False,
         )
 
@@ -1017,10 +1238,10 @@ class PreparedPLE:
         embedding = self.embedding_lookup(source, metadata)
         key_raw = self.key_projection(embedding)
         value = self.value_projection(embedding)
-        src_flat = source.view(self.tokens, 10240)
+        src_flat = source.view(self.tokens, self.residual_width)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=source.device)
-        normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
-        torch.library.wrap_triton(_ple_gate_norm_5x512)[self._ple_grid](
+        normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=source.device)
+        torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
             key_raw,
             value,
             src_flat,
@@ -1036,16 +1257,16 @@ class PreparedPLE:
             **self._gate_options,
         )
         convolved = self._run_convolve(normalized, metadata, partitions)
-        out = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
+        out = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=source.device)
         if emit_norm:
-            next_norm = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
+            next_norm = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=source.device)
             gain = self._next_norm_gain
             norm_eps = self._next_norm_eps
         else:
             next_norm = torch.empty((1,), dtype=torch.bfloat16, device=source.device)
             gain = self._w_conv
             norm_eps = 0.0
-        torch.library.wrap_triton(_ple_combine_output_5x512)[self._ple_grid](
+        torch.library.wrap_triton(_ple_combine_output_512)[self._ple_grid](
             src_flat,
             convolved,
             value,
@@ -1057,6 +1278,7 @@ class PreparedPLE:
             EMIT_NORM=emit_norm,
             NORM_EPS=norm_eps,
             EVICT_IO=self._evict_io,
+            H=self.hidden_size,
             enable_fp_fusion=False,
         )
         return out, (next_norm if emit_norm else None)
