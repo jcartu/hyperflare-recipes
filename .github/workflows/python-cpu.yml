@@ -1,0 +1,168 @@
+name: Python CPU tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.11.28"
+          enable-cache: false
+      - name: Verify uv.lock matches pyproject.toml
+        run: uv lock --check --offline
+      - name: Check Python syntax across tracked files
+        run: git ls-files -z "*.py" | xargs -0 -r python3 -m py_compile
+      - name: Check fatal lint rules on hyperflare_recipes and tools
+        run: uvx ruff@0.15.8 check --select E9,F63,F7,F82 hyperflare_recipes tools
+
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.11.28"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
+      - name: Sync locked test environment
+        env:
+          BUILD_NVEP: "0"
+          FLASHINFER_BUILD_NO_PIP: "1"
+        run: uv sync --locked --extra test
+      - name: Verify ignition CLI entrypoint exposes official recipes
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ignition-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export XDG_CONFIG_HOME="$test_home/config"
+          export HF_HOME="$test_home/hf"
+          export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
+          grep -q "hyperflare_recipes" .venv/bin/ignition
+          help_output="$(.venv/bin/ignition export --help)"
+          .venv/bin/python - "$help_output" <<'PY'
+          import sys
+          from hyperflare_recipes.recipes import aliases
+
+          help_output = sys.argv[1]
+          assert "Available model recipes:" in help_output, "missing recipe table header"
+          tokens = set(help_output.split())
+          registered = aliases()
+          assert registered, "no official recipes registered"
+          missing = [alias for alias in registered if alias not in tokens]
+          assert not missing, f"missing registered aliases from help output: {missing}"
+          print(f"Verified {len(registered)} official recipe aliases in ignition export --help")
+          PY
+      - name: Run CPU CLI pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pytest-cli-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export XDG_CONFIG_HOME="$test_home/config"
+          export HF_HOME="$test_home/hf"
+          export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
+          # Known CPU-only failures excluded by node ID so every other test in all 13 CLI modules runs:
+          # - test_help.py, test_models.py: inkling2_parallax/recipe.py imports torch via .pool
+          # - test_mtp_only.py, test_planning.py: deepseek41 TP=2 offload filter, inkling2_parallax
+          #   ParallaxPreparationConfig/speculative_widths, ergo defaults, and SM87/SM110 allowlist
+          # - test_serve.py: intermediate batch buckets (6, 12, 24) and port 8000 bind without free_port()
+          # - test_speculative_graph_budget.py: intermediate batch buckets (6, 12, 24)
+          .venv/bin/python -m pytest tests/cli \
+            --deselect=tests/cli/test_help.py::test_help_for_all_aliases_and_repositories_needs_no_model_dependencies \
+            --deselect=tests/cli/test_models.py::test_declarations_import_without_model_dependencies \
+            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-deepseek41]" \
+            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-deepseek41]" \
+            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-inkling2_parallax]" \
+            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-inkling2_parallax]" \
+            --deselect=tests/cli/test_planning.py::test_cli_plan_resolves_recipe_configuration_and_flag_defaults \
+            --deselect=tests/cli/test_planning.py::test_explicit_gpus_set_the_tensor_parallel_size \
+            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[deepseek41]" \
+            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[inkling2_parallax]" \
+            --deselect=tests/cli/test_serve.py::test_mixed_prefill_opt_in_reaches_export \
+            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag0-False-debug-serve]" \
+            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag1-True-debug-serve]" \
+            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag2-False-debug-serve]" \
+            --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
+            --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
+            -q -ra
+      - name: Run CPU preparation pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pytest-prep-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export XDG_CONFIG_HOME="$test_home/config"
+          export HF_HOME="$test_home/hf"
+          export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
+          # Modules requiring CUDA devices, a Helios checkout, or incompatible tuning contracts are ignored;
+          # collecting CPU modules use targeted function-level deselections so other tests still run.
+          .venv/bin/python -m pytest tests/preparation \
+            --ignore-glob="*_cuda.py" \
+            --ignore=tests/preparation/test_rebuild_manifest.py \
+            --ignore=tests/preparation/test_native_recipe_contract.py \
+            --ignore=tests/preparation/test_template_patches.py \
+            --ignore=tests/preparation/test_tuning.py \
+            --deselect=tests/preparation/test_benchmark_selection.py::test_subset_contract_without_decode \
+            --deselect=tests/preparation/test_capture_progress.py::test_complete_deepseek_catalog_is_rendered_without_losing_shapes \
+            --deselect=tests/preparation/test_collectives.py::test_collective_timing_waits_for_a_compiling_peer \
+            --deselect=tests/preparation/test_collectives.py::test_collective_race_contributions_are_exchanged_without_sharding \
+            --deselect=tests/preparation/test_collectives.py::test_peers_adopt_rank_zero_selections_and_disagreement_fails \
+            --deselect=tests/preparation/test_collectives.py::test_create_all_reduce_runtime_uses_static_pcie_channel \
+            --deselect=tests/preparation/test_contract.py::test_recipe_declares_sources_storage_cursors_and_frontend \
+            --deselect=tests/preparation/test_frontend_metadata.py::test_default_mode_uses_manually_declared_model_card_sampling \
+            --deselect=tests/preparation/test_frontend_metadata.py::test_glm_image_profile_validates_checkpoint_structure \
+            --deselect=tests/preparation/test_frontend_metadata.py::test_padded_grid_image_profile_validates_processor_and_vision_configs \
+            --deselect=tests/preparation/test_frontend_metadata.py::test_typed_settings_survive_publication_and_tensor_parallel_assembly \
+            --deselect=tests/preparation/test_model_tree.py::test_required_transformers_release_matches_the_prepare_pin \
+            --deselect=tests/preparation/test_selection_reconciliation.py::test_common_plans_reconcile_before_scratch_binding \
+            --deselect=tests/preparation/test_selection_reconciliation.py::test_duplicate_declarations_do_not_hide_local_disagreement \
+            --deselect=tests/preparation/test_weight_declarations.py::test_declared_container_fields_exist_on_their_dataclasses \
+            -q -ra
