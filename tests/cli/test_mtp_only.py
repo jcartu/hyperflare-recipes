@@ -16,7 +16,7 @@ from ignition.errors import UsageError
 from ignition.parameters import MixedPrefillParameters, SpeculationParameters
 from ignition.preparation import rebuild_manifest, runtime_core_pb2 as proto
 from hyperflare_recipes.recipes import ResolvedModel, recipes, resolve
-from tests.cli.test_planning import derive, gpu
+from tests.cli.test_planning import default_world_sizes, derive, gpu
 
 
 def selected(*flags, command="export"):
@@ -81,7 +81,7 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
 
     name = {"kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38"}.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
-    world = recipe.tensor_parallel[0]
+    world = default_world_sizes(recipe)[0]
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))
     plan = derive(model=recipe, gpus=devices, selected=tuple(range(world)),
                   speculation=replace(recipe.speculation, mtp_only=mtp_only))

@@ -17,6 +17,7 @@ from ignition.errors import CapacityError, UsageError
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SamplingRange
 from ignition.parameters import (
     MixedPrefillParameters,
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
@@ -454,9 +455,18 @@ def test_prefill_chunk_defaults_to_the_recipe_and_accepts_an_override():
         derive(reserve=16, prefill_chunk=65536)
 
 
+def default_world_sizes(recipe, checkpoint=None):
+    target = recipe.checkpoints[0] if checkpoint is None else checkpoint
+    sizes = recipe.checkpoint_tensor_parallel(target)
+    if recipe.parameters is None:
+        return sizes
+    context = ParameterContext(recipe=recipe, checkpoint=target, root=recipe.parameters, defaults=recipe.parameters)
+    return recipe.parameters.filter_world_sizes(sizes, context)
+
+
 @pytest.mark.parametrize("model,world_size,packed", [
     pytest.param(ResolvedModel(recipe, checkpoint),
-                 recipe.checkpoint_tensor_parallel(checkpoint)[-1] if recipe.name == "mimo_v2" else recipe.tensor_parallel[0],
+                 default_world_sizes(recipe, checkpoint)[-1 if recipe.name == "mimo_v2" else 0],
                  recipe.speculation.packed_verification, id=checkpoint.alias)
     for recipe in recipes() if recipe.speculation is not None for checkpoint in recipe.checkpoints
 ])
@@ -477,7 +487,8 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (4, 4096, 6) if model.recipe.name == "gemma4" else
         (4, 4096, 32) if model.recipe.name == "muse_spark" else
         (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
-        (8, 4096, 128) if model.recipe.name == "inkling2" else (32, 4096, 128)
+        (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
+        (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:
         expected = default_tuple
@@ -490,7 +501,9 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         )
     args = parse_args(["export", model.checkpoint.alias, *flags], recipes=recipes())
     devices = tuple(gpu(index, 95) for index in range(world_size))
-    if model.recipe.name != "mimo_v2":
+    if model.checkpoint.alias == "ergo-mxfp8":
+        devices = tuple(replace(device, total_bytes=512 * GIB, free_bytes=511 * GIB) for device in devices)
+    elif model.recipe.name != "mimo_v2":
         devices = tuple(replace(device, total_bytes=256 * GIB, free_bytes=255 * GIB) for device in devices)
     host = preparation.Host(devices, None)
     if expected[0] > model.recipe.max_concurrency:
@@ -790,9 +803,9 @@ def test_explicit_gpus_set_the_tensor_parallel_size():
         derive(gpus=gpus, selected=(0, 1, 2))
     with pytest.raises(UsageError, match="names a GPU this host does not have"):
         derive(gpus=gpus, selected=(4,))
-    with pytest.raises(CapacityError, match="not an SM103, SM120, or SM121 device"):
+    with pytest.raises(CapacityError, match="not an SM87, SM103, SM110, SM120, or SM121 device"):
         derive(gpus=(gpu(0, 95, (9, 0)),), selected=(0,))
-    with pytest.raises(CapacityError, match="pair needs 2 or 4 SM103, SM120, or SM121 GPUs; this host has 1"):
+    with pytest.raises(CapacityError, match="pair needs 2 or 4 SM87, SM103, SM110, SM120, or SM121 GPUs; this host has 1"):
         derive(PAIR, (gpu(0, 95),))
 
 
@@ -1104,12 +1117,11 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 
-    world = min(recipe.tensor_parallel)
+    world = min(default_world_sizes(recipe))
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 * GIB) for i in range(world))
     params = replace(
-        recipe.parameters,
+        recipe.parameters.without_speculation(),
         max_concurrency=4,
-        speculation=None,
         prefill_chunk=8192,
         autotune_effort="audit",
         compile_workers=3,

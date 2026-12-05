@@ -92,14 +92,14 @@ def test_plan_serializes_graph_budget_only_for_applicable_speculation():
 def test_planning_rejects_graph_budget_below_required_endpoints():
     from tests.cli.test_planning import derive, gpu
 
-    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 12"):
-        selected("--speculative-graph-budget", "11")
-    settings = selected("--speculative-graph-budget", "12")
+    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 18"):
+        selected("--speculative-graph-budget", "17")
+    settings = selected("--speculative-graph-budget", "18")
     devices = (gpu(0, 95), gpu(1, 95))
-    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 12"):
-        derive(gpus=devices, concurrency=32, speculation=replace(settings, graph_budget=11))
+    with pytest.raises(UsageError, match="--speculative-graph-budget: .*at least 18"):
+        derive(gpus=devices, concurrency=32, speculation=replace(settings, graph_budget=17))
     assert derive(gpus=devices, concurrency=32,
-                  speculation=settings).speculation.graph_budget == 12
+                  speculation=settings).speculation.graph_budget == 18
 
 
 @pytest.mark.parametrize("budget", [0, -1, True, 1.5])
@@ -124,7 +124,7 @@ def test_cpu_packed_recipe_accepts_fixed_width_and_explicit_graph_budget(alias):
     assert not value.adaptive and value.graph_budget == 32
 
 
-@pytest.mark.parametrize("budget", [12, 32, 48])
+@pytest.mark.parametrize("budget", [18, 32, 48])
 def test_rebuild_metadata_preserves_the_selected_physical_graph_catalog(monkeypatch, budget):
     from types import SimpleNamespace
     from google.protobuf.json_format import ParseDict

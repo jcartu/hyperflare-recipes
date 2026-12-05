@@ -300,6 +300,9 @@ class ParallaxPreparationConfig(BasePreparationConfig):
         return max((b * w for b, w, _ in self.speculative_round_shapes), default=request_capacity(self.max_active))
 
 
+PreparationConfig = ParallaxPreparationConfig
+
+
 def create_parallax_prefill_stager(
     config: ParallaxPreparationConfig,
     *,

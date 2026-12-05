@@ -12,7 +12,8 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.recipes.inkling2.frontend import SAMPLING_DEFAULTS
 
-from .pool import PAGE_TOKENS
+# Shared with .pool; declared here to keep recipe imports free of torch.
+PAGE_TOKENS = 64
 
 try:
     from ignition.parameters import SpeculationParameters, VisionParameters
@@ -44,7 +45,7 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    from .bootstrap import ParallaxPreparationConfig, prepare_single_gpu
+    from .bootstrap import PreparationConfig, prepare_single_gpu
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Inkling-2 SM103 Parallax requires single-GPU (world_size=1) preparation")
@@ -65,7 +66,7 @@ def prepare(
         "markov_head_quantization",
         getattr(draft_quant, "markov_head_quantization", "nvfp4"),
     )
-    config = ParallaxPreparationConfig(
+    config = PreparationConfig(
         **common_preparation_kwargs(
             plan,
             compile_forwards=False,
@@ -84,6 +85,7 @@ def prepare(
         autotune_moe=getattr(plan, "autotune_moe", True),
         draft_head_quantization=(draft_head_quant if drafting else None),
         markov_head_quantization=(markov_head_quant if drafting else None),
+        speculative_widths=((getattr(spec, "widths", None) or (1, 2, 4, 8)) if drafting else (1,)),
         speculative_token_capacity=(getattr(spec, "token_capacity", 256) if drafting else None),
         speculative_graph_budget=getattr(spec, "graph_budget", 32),
         decoder_layers=getattr(plan, "decoder_layers", None),

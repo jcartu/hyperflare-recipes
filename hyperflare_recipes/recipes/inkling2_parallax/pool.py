@@ -18,7 +18,8 @@ import torch
 from hyperflare_recipes.components.paged_state import PagedStateStorage
 from ignition.components.state import StateLayout
 
-PAGE_TOKENS = 64
+from .recipe import PAGE_TOKENS
+
 KV_DTYPE = torch.float8_e4m3fn
 
 
