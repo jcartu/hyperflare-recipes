@@ -103,6 +103,26 @@ def test_mismatched_rank_operations_fail_before_kernel_entry(monkeypatch):
         owner(progress())
 
 
+def _stub_pickled_all_gather(monkeypatch, expected_group, peer_payloads):
+    import pickle
+    import struct
+
+    remaining = list(peer_payloads)
+
+    def gather(received, packet, *, group):
+        assert group is expected_group
+        assert len(received) == 2
+        received[0].copy_(packet)
+        data = pickle.dumps(remaining.pop(0), protocol=pickle.DEFAULT_PROTOCOL)
+        view = memoryview(received[1].numpy())
+        assert len(data) <= len(view) - 8
+        struct.pack_into("<Q", view, 0, len(data))
+        view[8:8 + len(data)] = data
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    return remaining
+
+
 def test_collective_timing_waits_for_a_compiling_peer(monkeypatch):
     owner = coordinator(monkeypatch)
     contribution = SimpleNamespace(ranks=(4, 7), step="samples/1/0/0")
@@ -112,8 +132,10 @@ def test_collective_timing_waits_for_a_compiling_peer(monkeypatch):
     peers = [((), None), ((), contribution)]
     monkeypatch.setattr(dist, "all_gather_object",
         lambda states, local, **kwargs: states.__setitem__(slice(None), [local, peers.pop(0)]))
+    remaining = _stub_pickled_all_gather(monkeypatch, owner.group, [contribution])
     assert owner(state) is None
     assert owner(state) == (contribution, contribution)
+    assert not remaining
 
 
 def test_collective_race_contributions_are_exchanged_without_sharding(monkeypatch):
@@ -129,8 +151,10 @@ def test_collective_race_contributions_are_exchanged_without_sharding(monkeypatc
                           result=lambda: "prepared")
     monkeypatch.setattr(dist, "all_gather_object",
         lambda states, local, **kwargs: states.__setitem__(slice(None), [local, peers.pop(0)]))
+    remaining = _stub_pickled_all_gather(monkeypatch, owner.group, [theirs])
     assert owner.prepare(SimpleNamespace(begin=lambda *args, **kwargs: job), ()) == "prepared"
     assert advances == [{"collective_key": None}, {"collective_tuning": (mine, theirs)}]
+    assert not remaining
 
 
 def test_entry_barrier_rejects_incomplete_group(monkeypatch):
@@ -238,6 +262,7 @@ def test_reports_ranks_on_this_host_and_whether_the_group_spans_hosts(monkeypatc
 def test_peers_adopt_rank_zero_selections_and_disagreement_fails(monkeypatch):
     owner = coordinator(monkeypatch)
     cache = SimpleNamespace(records={"key": "peer"}, _agreed_records=None)
+    cache.set_agreed_records = lambda records: setattr(cache, "_agreed_records", records)
     monkeypatch.setattr(dist, "get_rank", lambda: 7)
     monkeypatch.setattr(dist, "broadcast_object_list",
                         lambda values, *, src, group: values.__setitem__(0, {"key": "zero"}))
@@ -458,7 +483,8 @@ def test_create_all_reduce_runtime_uses_static_pcie_channel(monkeypatch):
     assert create_all_reduce_runtime(group, device, max_tokens=32, hidden_size=2560, ipc=ipc) is result
     assert calls == [dict(exchange_group=group, device=device, single_channel=True,
                          max_size=32 * 2560 * 2, eager_buffer_bytes=32 * 2560 * 2,
-                         ipc=ipc)]
+                         ipc=ipc, algorithm_override=None,
+                         hierarchical_deferred_consumption=None, hierarchical_threads=None)]
 
 
 @pytest.mark.parametrize("configured,widened", [(20_000_000, 600_000_000), (900_000_000, 900_000_000)])

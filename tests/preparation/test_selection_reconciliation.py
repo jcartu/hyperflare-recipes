@@ -6,6 +6,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 import torch
@@ -21,31 +22,49 @@ class Query:
     rows: int
 
 
-def request(name, *, split=3, rows=1, dependencies=(), pinned=False):
-    contract = native_contract(component_id="test.rank_scratch", query_type=Query,
-        tactics=lambda query: (split, 5 - split))
-    plan = Plan(contract=contract, query=Query(rows), shared=not dependencies,
+_DEFAULT_SPLIT = 3
+_CONTRACT = native_contract(component_id="test.rank_scratch", query_type=Query,
+                            tactics=lambda query: (_DEFAULT_SPLIT, 5 - _DEFAULT_SPLIT))
+_INITIAL_SPLITS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def request(name, *, split=_DEFAULT_SPLIT, rows=1, dependencies=(), pinned=False):
+    plan = Plan(contract=_CONTRACT, query=Query(rows), shared=not dependencies,
         override=NativeConfig(split) if pinned else None,
         _compile_jobs=lambda config, device: (),
         _memory_requirements=lambda config, device: MemoryRequirements(scratch=(
             ScratchBufferSpec(name="partial", shape=(config.tactic * 263168,),
                               dtype=torch.uint8, device=torch.device("cpu")),)),
         _materialize=lambda selection, device: SimpleNamespace(split=selection.config.tactic))
+    _INITIAL_SPLITS[plan] = split
     return plan.request(name=name, dependencies=dependencies,
                         prepare_call=lambda state: PreparedCall(run=lambda: state.split))
+
+
+def prepare_initial(session, requests):
+    selected = {
+        item.plan: NativeConfig(_INITIAL_SPLITS[item.plan])
+        for item in requests
+        if item.plan.override is None and _INITIAL_SPLITS[item.plan] != _DEFAULT_SPLIT
+    }
+    session.prepare(requests, autotune=False, selected_configs=selected or None)
 
 
 def exchange(monkeypatch, requests):
     owner = CollectivePreparation.__new__(CollectivePreparation)
     owner.group, owner.ranks = object(), tuple(range(len(requests)))
-    catalogs = []
-    for rank in requests:
-        catalog = {}
-        for _, key, payload, config in _selected_plan_catalog(rank):
-            catalog.setdefault(key, {}).setdefault(payload, config)
-        catalogs.append(catalog)
-    monkeypatch.setattr(dist, "all_gather_object",
-                        lambda target, local, **kwargs: target.__setitem__(slice(None), catalogs))
+    catalogs = [
+        [(decl_key, name_key, payload, config)
+         for _, decl_key, name_key, payload, config in _selected_plan_catalog(rank)]
+        for rank in requests
+    ]
+
+    def gather(target, local, *, group):
+        assert group is owner.group
+        assert local in catalogs
+        target[:] = catalogs
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
     return owner
 
 
@@ -57,9 +76,9 @@ def test_common_plans_reconcile_before_scratch_binding(monkeypatch, repeat_prepa
         sessions = [scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
                     compile_workers=0, prime=False)) for _ in ranks]
         for session, requests in zip(sessions, ranks, strict=True):
-            session.prepare(requests, autotune=False)
+            prepare_initial(session, requests)
             if repeat_preparation:
-                session.prepare(requests, autotune=False)
+                prepare_initial(session, requests)
         original_handles = [requests[0].plan.handle for requests in ranks]
         private_state = ranks[0][1].plan.prepared
         assert [requests[0].plan.scratch_specs()[0].nbytes for requests in ranks] == [789504, 526336]
@@ -82,7 +101,7 @@ def test_matching_selections_need_no_rematerialization(monkeypatch):
         for requests in ranks:
             session = scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
                 compile_workers=0, prime=False))
-            session.prepare(requests, autotune=False)
+            prepare_initial(session, requests)
         owner = exchange(monkeypatch, ranks)
         assert all(owner.reconcile_selections(requests) == ({}, False) for requests in ranks)
 
@@ -94,7 +113,7 @@ def test_duplicate_declarations_do_not_hide_local_disagreement(monkeypatch):
             for item in requests:
                 session = scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
                     compile_workers=0, prime=False))
-                session.prepare((item,), autotune=False)
+                prepare_initial(session, (item,))
         owner = exchange(monkeypatch, ranks)
         configs, changed = owner.reconcile_selections(ranks[0])
         assert changed and configs == {ranks[0][1].plan: NativeConfig(3)}
@@ -102,6 +121,33 @@ def test_duplicate_declarations_do_not_hide_local_disagreement(monkeypatch):
 
 @pytest.mark.parametrize("distinct", ["override", "dependency"])
 def test_distinct_declarations_keep_their_selected_configurations(monkeypatch, distinct):
+    ranks = [(request("input_a", rows=2), request("attention_a", dependencies=("input_a",), pinned=distinct == "override")),
+             (request("input_b", rows=3 if distinct == "dependency" else 2),
+              request("attention_b", split=2, dependencies=("input_b",), pinned=distinct == "override"))]
+    with ExitStack() as scope:
+        for requests in ranks:
+            session = scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
+                compile_workers=0, prime=False))
+            prepare_initial(session, requests)
+        owner = exchange(monkeypatch, ranks)
+        assert all(owner.reconcile_selections(requests) == ({}, False) for requests in ranks)
+
+
+def test_matching_declarations_reconcile_across_different_request_names(monkeypatch):
+    ranks = [(request("input_a", rows=2), request("attention_a", dependencies=("input_a",))),
+             (request("input_b", rows=2), request("attention_b", split=2, dependencies=("input_b",)))]
+    with ExitStack() as scope:
+        for requests in ranks:
+            session = scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
+                compile_workers=0, prime=False))
+            prepare_initial(session, requests)
+        owner = exchange(monkeypatch, ranks)
+        assert owner.reconcile_selections(ranks[0]) == ({}, True)
+        assert owner.reconcile_selections(ranks[1]) == ({ranks[1][1].plan: NativeConfig(3)}, True)
+
+
+@pytest.mark.parametrize("distinct", ["override", "dependency"])
+def test_same_request_name_reconciles_divergent_declarations(monkeypatch, distinct):
     ranks = [(request("input", rows=2), request("attention", dependencies=("input",), pinned=distinct == "override")),
              (request("input", rows=3 if distinct == "dependency" else 2),
               request("attention", split=2, dependencies=("input",), pinned=distinct == "override"))]
@@ -109,6 +155,7 @@ def test_distinct_declarations_keep_their_selected_configurations(monkeypatch, d
         for requests in ranks:
             session = scope.enter_context(PreparationSession(device=DetectedDevice(None, None),
                 compile_workers=0, prime=False))
-            session.prepare(requests, autotune=False)
+            prepare_initial(session, requests)
         owner = exchange(monkeypatch, ranks)
-        assert all(owner.reconcile_selections(requests) == ({}, False) for requests in ranks)
+        assert owner.reconcile_selections(ranks[0]) == ({}, True)
+        assert owner.reconcile_selections(ranks[1]) == ({ranks[1][1].plan: NativeConfig(3)}, True)

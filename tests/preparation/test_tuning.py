@@ -76,6 +76,7 @@ def backend(monkeypatch):
         self._stop = Event()
         self.compile_workers = 0
         self.race_budget = kwargs.get("race_budget")
+        self._scratch_limit = kwargs.get("scratch_limit")
         self._published_owners = {}
 
     def prepare(self, requests, *, autotune, **kwargs):
@@ -172,6 +173,7 @@ def declaration(name, *, component="sequence.gdn_prefill", size=128, selected_si
         query=size, invocation=FrozenMapping(), override=None, _device=None,
         contract=SimpleNamespace(component_id=component, query_schema_version=1,
             config_schema_version=1, semantic_version=1, candidate_contract_version=1,
+            source_fingerprint="",
             encode_query=lambda query: {"size": query},
             config_payload=lambda config: FrozenMapping(config)))
     return Request(name=name, plan=plan, prepare_call=prepare, collective=None,
@@ -568,8 +570,9 @@ def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, ident
     assert session.autotune
     assert report["compile_workers"] == (8 if workers is None else workers // coordinator.local_ranks)
     # Sharded races exchange results through the coordinator even in jobs without collectives.
-    expected = ([(1, (0, 1))], [], [("op",)]) if identical and matching_catalog else (
-        [], ["rank cache"] if spans_hosts else [], [])
+    expected_shared = ["rank cache"] if spans_hosts else []
+    expected = ([(1, (0, 1))], expected_shared, [("op",)]) if identical and matching_catalog else (
+        [], expected_shared, [])
     assert (shards, shared, coordinated) == expected
 
 

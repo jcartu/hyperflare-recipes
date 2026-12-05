@@ -3,6 +3,7 @@
 
 import importlib.metadata
 from pathlib import Path
+import re
 import tomllib
 from types import SimpleNamespace
 
@@ -47,6 +48,14 @@ def test_model_tree_requires_the_pinned_transformers_release(tmp_path, monkeypat
 
 def test_required_transformers_release_matches_the_prepare_pin():
     pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text())
-    pins = [d.split("==")[1] for d in pyproject["project"]["optional-dependencies"]["prepare"]
-            if d.startswith("transformers")]
+    assert "ignition[prepare]" in pyproject["project"]["dependencies"]
+    pattern = re.compile(
+        r'''transformers(?:\[[^\]]+\])?\s*==\s*([^;,\s]+)\s*;\s*extra\s*==\s*["']prepare["']''',
+        re.IGNORECASE,
+    )
+    pins = [
+        match.group(1)
+        for raw in (importlib.metadata.requires("ignition") or ())
+        if (match := pattern.fullmatch(raw.strip()))
+    ]
     assert pins == [TRANSFORMERS_VERSION]

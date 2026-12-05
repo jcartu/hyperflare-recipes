@@ -30,12 +30,18 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
-    qwen = recipe.name in ("qwen38", "qwen38_dense")
-    expected = dict(seed=0, temperature=1., top_p=1. if recipe.name in ("deepseek41", "kimi3", "inkling2", "inkling2_mini") else .95,
+    qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
+    top_p = (
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax") else
+        .99 if recipe.name == "ergo" else .95
+    )
+    expected = dict(seed=0, temperature=1., top_p=top_p,
         top_k=20 if qwen else 64 if recipe.name == "gemma4" else -1, min_p=0., repetition_penalty=1., presence_penalty=0., frequency_penalty=0.)
     if qwen:
         expected["ranges"] = {"temperature": {"min": .7, "max": 1.}, "top_p": {"min": .8, "max": .95},
                               "presence_penalty": {"min": 0., "max": 2.}}
+    elif recipe.name == "deepseek41":
+        expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
     elif recipe.name == "glm53":
         expected["ranges"] = {"temperature": {"min": .95, "max": 1.}, "top_p": {"min": .95, "max": 1.}}
     elif recipe.name == "kimi3":

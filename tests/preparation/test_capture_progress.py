@@ -117,7 +117,7 @@ def deepseek_catalog(monkeypatch):
             signatures.extend(GraphSignature(kind, batch, 1, speculation_enabled=enabled)
                               for batch in config.batch_capacities)
     signatures.extend(GraphSignature("vision", 1, capacity) for capacity in PATCH_CAPACITIES)
-    assert len(signatures) == 149
+    assert len(signatures) == 179
     return signatures
 
 
@@ -128,7 +128,7 @@ def test_complete_deepseek_catalog_is_rendered_without_losing_shapes(deepseek_ca
     messages = []
     graph_catalog(messages.append, deepseek_catalog)
     output = "\n".join(messages)
-    assert "Graph catalog: 149 graphs (before compilation/capture)" in output
+    assert "Graph catalog: 179 graphs (before compilation/capture)" in output
     kinds = {signature.kind for signature in deepseek_catalog}
     header = next(line for line in messages if line.strip().startswith("Kind"))
     columns = [match.start() for match in re.finditer(r"\S+", header)]
@@ -141,14 +141,26 @@ def test_complete_deepseek_catalog_is_rendered_without_losing_shapes(deepseek_ca
             for index, value in enumerate(cells):
                 rows[-1][index] += value
     packed = [row for row in rows if row[0] == "speculative" and row[3] == "6"]
-    assert {int(row[2]) for row in packed} == {1, 2, 4, 8, 16, 32}
+    assert {int(value) for row in packed for value in row[2].split(",")} == {1, 2, 4, 6, 8, 12, 16, 24, 32}
+    rendered_packed = []
     for row in packed:
         _, mode, batch, width, tokens, drafts, prompt, count = row
-        expected = sorted(s.packed_token_capacity for s in deepseek_catalog
-            if s.kind == "speculative" and s.token_capacity == 6 and s.batch_capacity == int(batch))
-        assert (mode, width, drafts, prompt) == ("on", "6", "5", "-")
-        assert [int(value) for value in tokens.split(",")] == expected
-        assert int(count) == len(expected)
-    assert sum(int(row[-1]) for row in packed) == 64
-    assert sum(int(row[-1]) for row in rows) == 149
+        assert (mode, width, prompt) == ("on", "6", "-")
+        batches = [int(value) for value in batch.split(",")]
+        capacities = [int(value) for value in tokens.split(",")]
+        assert capacities == sorted(capacities)
+        draft_depth = int(drafts)
+        assert int(count) == len(batches) * len(capacities)
+        for batch_value in batches:
+            for capacity in capacities:
+                rendered_packed.append((batch_value, capacity, draft_depth))
+    expected_packed = {
+        (s.batch_capacity, s.packed_token_capacity, s.draft_tokens)
+        for s in deepseek_catalog
+        if s.kind == "speculative" and s.token_capacity == 6
+    }
+    assert len(rendered_packed) == len(set(rendered_packed)) == len(expected_packed) == 64
+    assert set(rendered_packed) == expected_packed
+    assert sum(int(row[-1]) for row in packed) == len(expected_packed)
+    assert sum(int(row[-1]) for row in rows) == 179
     assert {row[0] for row in rows} == kinds
