@@ -1195,3 +1195,10 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Wire per-position 3D speculative grammar masks (`grammar_masks` and
+    `grammar_mask_count`) into target recipes, host/device contract
+    negotiation, and `--direct` count population, then complete Layer-3
+    exported-core `ignition export` + `flare run` qualification with grammar
+    enabled (component-level 3D target scoring, `PreparedDraftDistribution`,
+    and `PreparedStochasticVerification` hardening are implemented).
