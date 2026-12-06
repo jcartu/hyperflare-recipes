@@ -14,13 +14,17 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.prefill_capacity import (
+    aligned_prefill_capacities,
+    row_shard_prefill_alignment,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     prefill_variants, terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
-    speculative_token_capacity, batch_capacities, prefill_capacities,
+    speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -202,7 +206,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
-        return prefill_capacities(self.prefill_chunk_size)
+        alignment = row_shard_prefill_alignment(
+            row_shard_prefill=self.row_shard_prefill,
+            world_size=len(self.devices),
+            stream_overlap=self.stream_overlap and self.hosts is None,
+            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+        )
+        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property
     def batch_capacities(self):
