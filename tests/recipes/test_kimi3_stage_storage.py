@@ -89,7 +89,8 @@ def test_hidden_declaration_destinations_share_storage_without_operand_aliasing(
                 "output": torch.empty(hidden, 128), "convolution": torch.empty(384, 4)}, source,
                 SimpleNamespace(recurrent=torch.empty(1, 1, 128, 128), convolution=torch.empty(1, 384, 4)),
                 metadata, mode="decode", eps=1e-5, session=None, name="kda", workspace=None, buffers=examples)
-        attention.PreparedMLAProjection({"key": torch.empty(1, 128, 512), "query_norm": torch.empty(1536),
+        attention.PreparedMLAProjection({"key": torch.empty(1, 128, 512, dtype=torch.bfloat16),
+            "value": torch.empty(1, 512, 128, dtype=torch.bfloat16), "query_norm": torch.empty(1536),
             "latent_gate": torch.empty(1536 + 576 + 128, hidden), "q_b": torch.empty(192, 1536),
             "output": torch.empty(hidden, 128)}, source, None, None,
             eps=1e-5, mode="decode", session=None, name="mla", workspace=None, buffers=examples)

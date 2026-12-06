@@ -549,6 +549,8 @@ def test_functional_non_sampling_decoders_skip_head_during_forward():
 
     # GLM 5.3 non-sampling prefill without feedback skips final norm and lm_head completely.
     glm = Glm53Decoder.__new__(Glm53Decoder)
+    glm._tiered_moe = None
+    glm.mode = "prefill"
     glm.sample = False
     glm.need_final_norm = False
     glm.full_feedback = False

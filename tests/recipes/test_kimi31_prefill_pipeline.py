@@ -184,7 +184,7 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
         up_in = (normed[:, :self.latent_width // 2].float() * self.latent_norm.float()).to(latent_sum.dtype)
         return (up_in @ self.w_up.T) + shared
 
-    def __call__(self, source, *, fuse_add=False):
+    def __call__(self, source, *, fuse_add=False, num_valid_tokens=None):
         logits = self.router_projection(source)
         down = self.down(source)
         shared = self.shared(source)

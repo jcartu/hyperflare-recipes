@@ -63,6 +63,7 @@ def test_projection_and_shared_forks_preserve_outputs_and_balance_joins(
     source = torch.empty(rows, 4)
     logits = torch.empty(rows, 4)
     prepared = decoder.PreparedLatentMoE.__new__(decoder.PreparedLatentMoE)
+    prepared.pipelined = False
     prepared.row_norm = None
     prepared.world, prepared.latent_width = 1, 4
     prepared.prefill_route_gather = None
@@ -125,7 +126,7 @@ def test_projection_and_shared_forks_preserve_outputs_and_balance_joins(
             return value
 
         prepared.router_gather = gather
-        def router(value):
+        def router(value, *, num_valid_tokens=None):
             from types import SimpleNamespace
             events.append('route')
             return SimpleNamespace(ids=torch.zeros(rows, 1, dtype=torch.int32), weights=torch.ones(rows, 1))

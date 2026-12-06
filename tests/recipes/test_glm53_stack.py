@@ -145,6 +145,7 @@ def test_prepared_mtp_selects_fused_all_reduce_rmsnorm_when_runtime_fits(monkeyp
     import hyperflare_recipes.recipes.glm53.mtp as mtp_module
 
     calls = []
+    moe_calls = []
 
     class FakeFused:
         @staticmethod
@@ -159,8 +160,10 @@ def test_prepared_mtp_selects_fused_all_reduce_rmsnorm_when_runtime_fits(monkeyp
         def functional(self, *, session):
             return self
 
-        def __call__(self, source, residual):
-            calls.append(("fused_call", self.name))
+        def __call__(self, source, residual, *, input_addend=None):
+            calls.append(("fused_call", self.name, input_addend is not None))
+            if input_addend is not None:
+                residual.add_(input_addend)
             residual.add_(source)
             return residual.clone()
 
@@ -212,8 +215,11 @@ def test_prepared_mtp_selects_fused_all_reduce_rmsnorm_when_runtime_fits(monkeyp
         def __init__(self, module, normalized, weights, scratch, **kwargs):
             self.output = scratch.output if hasattr(scratch, "output") else torch.zeros_like(normalized)
 
-        def __call__(self, x):
-            return x * 3
+        def __call__(self, x, *, num_valid_tokens=None, combine_output=True):
+            moe_calls.append((num_valid_tokens, combine_output))
+            if combine_output:
+                return x * 3
+            return x * 2, x
 
     class FakeHead:
         def __init__(self, *args, **kwargs):
@@ -274,9 +280,11 @@ def test_prepared_mtp_selects_fused_all_reduce_rmsnorm_when_runtime_fits(monkeyp
     # Initial residual = 1, attention = 2 -> residual = 3, moe = 9 -> residual = 12.
     assert hidden.shape == (2, 4096) and logits.shape == (2, 8)
     assert torch.all(hidden == 12)
+    assert moe_calls == [(meta.num_tokens, not fits)]
     if fits:
         assert [c[0] for c in calls] == ["fused_init", "fused_init", "fused_call", "fused_call"]
         assert calls[0][2] == "post_norm" and calls[1][2] == "head_norm"
+        assert calls[2][2] is False and calls[3][2] is True
     else:
         assert [c[0] for c in calls] == ["plain_init", "plain_init", "plain_call", "rms_add", "plain_call", "rms_add"]
         assert calls[3][1] == "post_norm" and calls[5][1] == "head_norm"

@@ -57,7 +57,7 @@ def test_selected_kimi_round_preserves_serving_configuration():
     assert selected.vision and selected.online_mxfp8 and selected.compile_decoder
     assert (8, 1, 8) in ordinary.speculative_round_shapes
     assert (8, 8, 64) in ordinary.speculative_round_shapes
-    assert len(ordinary.speculative_round_shapes) == 68
+    assert len(ordinary.speculative_round_shapes) == 69
 
 
 def test_packed_prefix_matrix_preserves_k7_owner_and_backing():

@@ -4,6 +4,8 @@
 
 from dataclasses import replace
 from pathlib import Path
+import pickle
+import struct
 from types import SimpleNamespace
 
 import torch.distributed as dist
@@ -176,6 +178,8 @@ def test_collective_tuning_authorizes_only_local_dcp_group(monkeypatch):
     coordinator = object.__new__(CollectivePreparation)
     coordinator.group = None
     coordinator.ranks = tuple(range(16))
+    coordinator._progress_packet = torch.zeros(2048, dtype=torch.uint8, device="cpu")
+    coordinator._progress_received = list(torch.empty((16, 2048), dtype=torch.uint8, device="cpu").unbind())
     monkeypatch.setattr(dist, "get_rank", lambda: 8)
 
     class Job:
@@ -194,16 +198,21 @@ def test_collective_tuning_authorizes_only_local_dcp_group(monkeypatch):
     job = Job()
     session = SimpleNamespace(begin=lambda *args, **kwargs: job)
 
-    def gather(states, local, *, group):
-        if len(job.calls) == 1:
-            for rank in range(16):
+    def gather(received, packet, *, group):
+        assert group is None
+        assert len(received) == 16
+        for rank in range(16):
+            if len(job.calls) == 1:
                 group_ranks = tuple(range(rank // 8 * 8, rank // 8 * 8 + 8))
-                states[rank] = (False, (), None, None, (), SimpleNamespace(ranks=group_ranks))
-        else:
-            for rank in range(16):
-                states[rank] = (True, (), None, None, (), None)
+                state = (False, (), None, None, (), SimpleNamespace(ranks=group_ranks))
+            else:
+                state = (True, (), None, None, (), None)
+            encoded = pickle.dumps(state, protocol=pickle.DEFAULT_PROTOCOL)
+            buf = memoryview(received[rank].numpy())
+            struct.pack_into("<Q", buf, 0, len(encoded))
+            buf[8:8 + len(encoded)] = encoded
 
-    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(dist, "all_gather", gather)
     assert coordinator.prepare(session, ()) == "complete"
     contributions = job.calls[1]["collective_tuning"]
     assert len(contributions) == 8

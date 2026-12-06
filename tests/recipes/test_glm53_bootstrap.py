@@ -73,7 +73,7 @@ def test_mtp_catalog_defaults_to_five_drafts_and_reserves_draft_pages():
     fixed = _cfg(mtp=True, speculative_fixed_width=6)
     assert fixed.speculative_shapes == config.speculative_shapes
     large = _cfg(mtp=True, max_active=64)
-    assert len(large.speculative_shapes) == 31
+    assert len(large.speculative_shapes) == 44
     assert large.speculative_shapes[-1] == (64, 1)
 
 

@@ -75,7 +75,11 @@ def routing(monkeypatch):
     for target, replacement in (("_cuda_beginAllocateCurrentThreadToPool", hooks.begin),
             ("_cuda_endAllocateToPool", hooks.end), ("_cuda_releasePool", hooks.release)):
         monkeypatch.setattr(torch.cuda.memory, target, replacement)
-    manifest = SimpleNamespace(metadata_sha256={"config.json": "config"}, headers_sha256="headers")
+    manifest = SimpleNamespace(
+        metadata_sha256={"config.json": "config"},
+        headers_sha256="headers",
+        geometry=bootstrap.QWEN38_GEOMETRY,
+    )
     monkeypatch.setattr(bootstrap, "inspect_qwen38_checkpoint", lambda snapshot: manifest)
     monkeypatch.setattr(bootstrap, "phase", lambda *args, **kwargs: contextlib.nullcontext())
     return hooks

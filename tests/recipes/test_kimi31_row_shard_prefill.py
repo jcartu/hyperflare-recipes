@@ -393,13 +393,14 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                     mlp.latent_begin = torch.tensor([rank * c_local], dtype=torch.int32)
                     mlp.row_norm = None
                     mlp.dual_down_router = None
+                    mlp.pipelined = False
                     mlp.concurrent_down = None
                     mlp.route_gather = None
                     mlp.prefill_route_gather = FakeRG()
                     mlp.router_projection = lambda x, _w=w: (x.float() @ _w["router_w"].float())
                     mlp.down = lambda x, _w=w: (x.float() @ _w["down_w"].float()).to(torch.bfloat16)
                     mlp.shared = _FakeShared(w["shared_w"])
-                    mlp.router = lambda log: SimpleNamespace(ids=torch.zeros((log.shape[0], 2), dtype=torch.int32), weights=torch.ones((log.shape[0], 2)))
+                    mlp.router = lambda log, *, num_valid_tokens=None: SimpleNamespace(ids=torch.zeros((log.shape[0], 2), dtype=torch.int32), weights=torch.ones((log.shape[0], 2)))
                     expert_rows = []
                     mlp.expert_rows = expert_rows
 

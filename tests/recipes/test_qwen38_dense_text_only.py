@@ -36,7 +36,7 @@ RECORDED_REGIONS = {
            ("draft0.key", (64, 1, 8)), ("draft0.value", (64, 1, 8)),
            ("last_hidden", (64,)), ("consumed_tokens", (1,))],
 }
-RECORDED_CONTRACT_SHA256 = "85d8539d1ea4d304c053211c4142f5b4d5f0187580720dd7937971a7259a7d9f"
+RECORDED_CONTRACT_SHA256 = "ff64aba6d64680e0db810a2d6e8fb132a97f8caa4ec2b998382b19880684f8e8"
 RECORDED_SIGNATURE_INPUTS = {
     "decode": ("request_state_rows", "row_slot_ids", "row_generations", "live_rows",
                "query_lengths", "page_tables", "sample_enabled"),

@@ -257,7 +257,7 @@ def test_moe_benchmark_uses_shared_b12x_routes_without_mutating_serving_operands
         allocate_router=RouterScratch.allocate, router_plan=plan)
     expected = make_tuning_routes(tokens, 10, 512, device="cpu")
     expected_weights = torch.softmax(torch.arange(10, dtype=torch.float32) / 8, -1).bfloat16().float() * scaling_factor
-    assert len(fixture.producers) == len(expected) == 6
+    assert len(fixture.producers) == len(expected) == 8
     for produce, routes in zip(fixture.producers, expected, strict=True):
         produce()
         ids = fixture.router.ids

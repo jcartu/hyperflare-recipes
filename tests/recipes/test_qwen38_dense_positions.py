@@ -478,6 +478,8 @@ def test_rotary_offset_uses_reserved_region_when_state_rows_grow(monkeypatch):
             self.layout = base.layout
             self._reserved = torch.zeros((reserved_rows, base.layout.row_bytes), dtype=torch.uint8)
             self.backing = self._reserved[:base.backing.shape[0]]
+            self.memory_capacity = torch.tensor(
+                [reserved_rows, int(base.memory_capacity[1].item())], dtype=torch.int64)
 
         def region(self, name):
             region = self.layout.region(name)

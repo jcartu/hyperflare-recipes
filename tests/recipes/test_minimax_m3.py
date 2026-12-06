@@ -243,6 +243,7 @@ def test_recipe_routes_multihost_preparation_through_shared_rank_group(monkeypat
         tuning_replica=None,
         world_size=4,
         context=1048576,
+        declared_context=1048576,
         concurrency=4,
         prefill_chunk=4096,
         snapshots=4,

@@ -72,7 +72,6 @@ def test_attention_selects_architecture_compatible_mxfp8_preparation(monkeypatch
 
 
 def test_sm103_mxfp8_projection_reaches_existing_native_plan(monkeypatch):
-    from b12x.gemm.blockscaled import _a16
     from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
     from hyperflare_recipes.components import linear
 
@@ -81,7 +80,7 @@ def test_sm103_mxfp8_projection_reaches_existing_native_plan(monkeypatch):
     values = torch.zeros((8192, 1280), dtype=torch.float8_e4m3fn)
     scales = torch.zeros((8192, 1280 // 32), dtype=torch.uint8)
     weight = MXFP8LinearWeight(
-        weight=SimpleNamespace(scale_rows=scales, values_tiled=values),
+        weight=SimpleNamespace(scale_rows=scales, values_tiled=values, values=values, scale_mma=scales),
         in_features=1280, padded_in_features=1280, out_features=8192)
     prepared = SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs))
     selected = []
@@ -90,7 +89,6 @@ def test_sm103_mxfp8_projection_reaches_existing_native_plan(monkeypatch):
                         lambda *args, **kwargs: selected.append("query") or SimpleNamespace(mode="quantized"))
     monkeypatch.setattr(linear.sm103_projection, "plan",
                         lambda *args, **kwargs: selected.append("plan") or prepared)
-    monkeypatch.setattr(_a16, "_weight_parts", lambda value: (values, scales, None, False))
     monkeypatch.setattr(linear.blockscaled, "query_from_call",
                         lambda *args, **kwargs: pytest.fail("SM103 must keep its native projection query"))
     monkeypatch.setattr(linear, "record_numeric_tensor", lambda tensor: None)
