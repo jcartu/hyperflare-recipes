@@ -100,7 +100,7 @@ def test_resume_projection_matches_gather_byte_geometry(monkeypatch, dtype, quan
     monkeypatch.setattr(paged_resume, "prepare_sampling_broadcast", lambda *args, **kwargs: None)
     monkeypatch.setattr(vocabulary, "UnquantizedProjection", Projection)
     monkeypatch.setattr(vocabulary, "QuantizedProjection", Projection)
-    monkeypatch.setattr(collectives, "_all_gather", lambda source, output, handle: output.copy_(source.repeat(1, 4)))
+    monkeypatch.setattr(collectives, "_all_gather", lambda source, output, dependencies, handle: output.copy_(source.repeat(1, 4)))
     monkeypatch.setattr(collectives, "_roce", lambda runtime: False)
     monkeypatch.setattr(collectives, "declare", lambda *args, **kwargs: None)
     monkeypatch.setattr(pcie, "query_from_runtime", query)

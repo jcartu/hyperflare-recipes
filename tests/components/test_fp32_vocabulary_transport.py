@@ -140,7 +140,7 @@ def test_roce_gather_uses_the_same_byte_views_during_preparation_and_replay(monk
         out.copy_(torch.cat((value, value), dim=-1))
 
     runtime = SimpleNamespace(world_size=2, max_gather_bytes=source.nbytes,
-        _group=object(), _run_prepared_all_gather=gather, all_gather=gather)
+        group=object(), run_prepared_all_gather=gather, all_gather=gather)
     plan = SimpleNamespace(request=lambda **kwargs: declarations.append(kwargs) or object())
     monkeypatch.setattr(collectives, "_roce", lambda runtime: True)
     monkeypatch.setattr(collectives, "_roce_plan", lambda *args: plan)

@@ -233,8 +233,8 @@ def test_ggml_projection_and_expert_declarations(algo, group, payload):
             linear_format({"proj": entry | {field: wrong}}, "proj")
 
 
-@pytest.mark.parametrize("invalid", [None, "gate_scale", "placeholder", "zero", "dtype"])
-def test_nvfp4_reciprocal_globals_and_token_outer_scales_preserve_packed_tp_slices(monkeypatch, invalid):
+@pytest.mark.parametrize("case", ["shared", "distinct_gate_scale", "placeholder", "zero", "dtype"])
+def test_nvfp4_reciprocal_globals_and_token_outer_scales_preserve_packed_tp_slices(monkeypatch, case):
     import torch
     from b12x.moe import fused_moe as moe
     from b12x._lib.intrinsics import reference
@@ -252,20 +252,20 @@ def test_nvfp4_reciprocal_globals_and_token_outer_scales_preserve_packed_tp_slic
         loader._sources[prefix + ".weight_scale"] = torch.full((shape[0], shape[1] // 16), index + 1.).to(torch.float8_e4m3fn)
         loader._sources[prefix + ".weight_global_scale"] = torch.tensor(8. if index == 2 else 4.)
         loader._sources[prefix + ".input_global_scale"] = torch.tensor(1.)
-    if invalid == "gate_scale":
+    if case == "distinct_gate_scale":
         loader._sources["expert.w3.weight_global_scale"].fill_(2.)
-    elif invalid == "placeholder":
+    elif case == "placeholder":
         loader._sources["expert.w2.input_global_scale"].fill_(2.)
-    elif invalid == "zero":
+    elif case == "zero":
         loader._sources["expert.w1.weight_global_scale"].zero_()
-    elif invalid == "dtype":
+    elif case == "dtype":
         loader._sources["expert.w1.weight_global_scale"] = torch.tensor(4., dtype=torch.bfloat16)
     options = dict(hidden_size=128, intermediate_size=64, intermediate_range=(32, 64),
         format="nvfp4", activation_mode="a4", projection_names=("w1", "w3", "w2"),
         weight_name="weight_packed", w13_layout="w31", global_scale_name="weight_global_scale",
         global_scale_kind="reciprocal", input_scale_name="input_global_scale", activation_outer_scale="token",
         swiglu_limit=7., swiglu_alpha=1.702, swiglu_beta=1.)
-    if invalid is not None:
+    if case in ("placeholder", "zero", "dtype"):
         with pytest.raises(ValueError):
             loader.load_fp4_experts(["expert"], **options)
         return
@@ -273,7 +273,8 @@ def test_nvfp4_reciprocal_globals_and_token_outer_scales_preserve_packed_tp_slic
     assert torch.equal(result.weights.w13[0], torch.cat([
         loader._sources[f"expert.{projection}.weight_packed"][32:64] for projection in ("w1", "w3")]))
     assert torch.equal(result.weights.w2[0], loader._sources["expert.w2.weight_packed"][:, 16:32])
-    assert result.weights.w13_global_scales.tolist() == [.25]
+    expected_w13_scales = [[.25, .5]] if case == "distinct_gate_scale" else [.25]
+    assert result.weights.w13_global_scales.tolist() == expected_w13_scales
     assert result.weights.w2_global_scales.tolist() == [.125]
     assert result.weights.input_scale is None and result.weights.intermediate_scale is None
     assert result.plan.activation.outer_scale == "token"

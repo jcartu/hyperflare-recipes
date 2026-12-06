@@ -172,9 +172,11 @@ def test_compressed_expert_records_are_numeric_but_program_storage_is_opaque(mon
     planes = {name: bytes() for name in
               ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale", "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
     alternate = bytes()
-    implementation = SimpleNamespace(**planes, nvfp4_csf=decoder,
-        representation=SimpleNamespace(value=SimpleNamespace(micro_w13_scale=alternate, workspace=opaque)))
-    experts = SimpleNamespace(_impl=implementation, has_csf_blocks=True)
+    representation = SimpleNamespace(value=SimpleNamespace(micro_w13_scale=alternate, workspace=opaque))
+    implementation = SimpleNamespace(**planes, nvfp4_csf=decoder, representation=representation)
+    experts = SimpleNamespace(**planes, nvfp4_csf=decoder, representation=representation,
+        num_experts=2, plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="tensor")),
+        _impl=implementation, has_csf_blocks=True)
     source = torch.zeros((1, 16), dtype=torch.bfloat16)
     with NumericStorage() as numeric:
         moe.PreparedRoutedExperts(source, experts, torch.zeros((1, 1), dtype=torch.int32),

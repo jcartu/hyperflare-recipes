@@ -67,8 +67,7 @@ def test_target_prefill_and_draft_factories_keep_the_selected_arithmetic(monkeyp
     calls = []
     monkeypatch.setattr(bootstrap, "PreparedDecoder", lambda **kwargs: calls.append(("target", kwargs)))
     monkeypatch.setattr(bootstrap, "PreparedDraft", lambda **kwargs: calls.append(("draft", kwargs)))
-    target, draft = bootstrap._forward_factories("bf16", window_staging=object(),
-        suffix_scratch=object(), vision=object())
+    target, draft = bootstrap._forward_factories("bf16", vision=object())
     for mode in ("prefill", "decode", "verify"):
         target(mode=mode)
     draft()

@@ -16,6 +16,8 @@ def _owner():
     owner = object.__new__(PreparedKDA)
     owner.recording, owner.heads, owner.width, owner.handle = True, 1, 128, 0
     owner.eps = 1e-6
+    owner.chunk_rows = None
+    owner.direct_forget = False
     owner.fused = object()
     owner.recurrent_state = torch.zeros((3, 1, 128, 128))
     owner.state = SimpleNamespace(convolution=torch.zeros((3, 384, 6), dtype=torch.bfloat16))

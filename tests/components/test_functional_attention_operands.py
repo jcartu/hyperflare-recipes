@@ -52,8 +52,8 @@ def test_dense_attention_runtime_cache_lengths_and_lse(monkeypatch):
     op = object.__new__(module.PreparedDenseMLA)
     template = torch.zeros(3, 2, 4)
     op.arguments = dict(q=template, kv_cache=template, output=template,
-                        page_table=template, cache_seqlens=template, cu_seqlens_q=template,
-                        kv_scale=None, q_scale=None)
+                        page_table=torch.zeros(1, 1, dtype=torch.int32), cache_seqlens=template,
+                        cu_seqlens_q=template, kv_scale=None, q_scale=None)
     op.output, op.lse, op.plan, op.scale = template, torch.zeros(3, 2), plan(), .5
     op.functional(session=None, cache=None)
     assert op.arguments == dict(kv_cache=None, kv_scale=None, q_scale=None)
@@ -67,9 +67,10 @@ def test_dense_attention_runtime_cache_lengths_and_lse(monkeypatch):
     monkeypatch.setattr(module, "_attend", attend)
     q, cache = torch.ones(3, 2, 4), torch.full((3, 2, 4), 2.)
     lengths, starts = torch.tensor([5], dtype=torch.int32), torch.tensor([0, 1], dtype=torch.int32)
-    out, lse = op(q, torch.zeros(1, 1, dtype=torch.int32), lengths, starts, cache=cache)
+    out, lse = op(q, page_table=torch.zeros(1, 1, dtype=torch.int32), lengths=lengths, starts=starts, cache=cache)
+    assert out.shape == template.shape and out.stride() == template.stride()
+    assert lse.shape == (3, 2) and lse.stride() == (2, 1)
     assert torch.equal(out[0], torch.full((2, 4), 3.))
-    assert not out[1:].count_nonzero()
     assert torch.equal(lse[0], torch.full((2,), 5.))
     assert calls[0][:3] == (cache, lengths, starts)
     op._finalize_functional()

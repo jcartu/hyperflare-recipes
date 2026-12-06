@@ -112,6 +112,9 @@ def test_prequantized_mxfp8_experts_declare_mxfp8_capacity_and_bind_scales(monke
         num_experts=384,
         has_csf_blocks=False,
         plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        **planes,
+        representation=None,
+        nvfp4_csf=None,
         _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None),
     )
     arena = ScratchArena("cpu")

@@ -614,6 +614,7 @@ def test_encoded_dense_rope_skips_standalone_rotary_and_matches_zero_ulp(monkeyp
 def test_prepared_attention_finalize_standalone_rope_gates_qb_and_index_q(monkeypatch):
     """PreparedAttention._finalize_standalone_rope gates q_b (<=1024) and index_q (<=128) independently."""
     from b12x.gemm.blockscaled import _epilogues as b12x_epilogues
+    from hyperflare_recipes.components.linear import QuantizedProjection
 
     monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
     monkeypatch.setattr(
@@ -625,6 +626,7 @@ def test_prepared_attention_finalize_standalone_rope_gates_qb_and_index_q(monkey
     def build_attn(q_rows: int, iq_rows: int, *, handle_base: int):
         attn = object.__new__(PreparedAttention)
         attn.row_shard_attention = False
+        attn.shard_rows = None
         attn.concurrent_query = None
         attn.angles = SimpleNamespace(split=True)
         attn.index_angles = SimpleNamespace(split=True)
@@ -659,9 +661,11 @@ def test_prepared_attention_finalize_standalone_rope_gates_qb_and_index_q(monkey
                 )
             ),
         )
-        attn.projections = {
-            "q_b": SimpleNamespace(plan=q_plan, encoded=object(), encoded_layout=())
-        }
+        q_b = object.__new__(QuantizedProjection)
+        q_b.plan = q_plan
+        q_b.encoded = object()
+        q_b.encoded_layout = ()
+        attn.projections = {"q_b": q_b}
         attn.index_query = SimpleNamespace(
             plan=iq_plan, encoded=None, encoded_layout=None
         )
@@ -1059,7 +1063,7 @@ def test_decoder_and_glm_moe_wire_shared_residual_without_colliding_with_fused_a
     glm.concurrent_shared = None
     glm.router_projection = lambda s: s
     glm.routing = lambda logits: SimpleNamespace(ids=None, weights=None)
-    glm.experts = lambda s, ids, w: routed_val
+    glm.experts = lambda s, ids, w, *, num_valid_tokens=None: routed_val
     glm.shared = _FakeShared(True)
     out_glm = glm(x)
     assert seen_residuals[-1] is routed_val

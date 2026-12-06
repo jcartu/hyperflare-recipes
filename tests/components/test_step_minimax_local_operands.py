@@ -89,8 +89,10 @@ def test_compact_attention_uses_runtime_selected_blocks_and_schedules(monkeypatc
     seen = []
 
     def attend(q, key, value, pages, lengths, compact_cu, sink, output, scratch,
-               k_descale, v_descale, blocks, handle, decode, window, storage, slot, gate, seeds, live, lookup):
+               k_descale, v_descale, blocks, handle, decode, window, storage, slot, gate, seeds, live, lookup,
+               relative_bias, relative_bias_factors, relative_bias_projection, tail_k, tail_v):
         assert seeds == live == [] and lookup is None
+        assert (relative_bias, relative_bias_factors, relative_bias_projection, tail_k, tail_v) == (None,) * 5
         seen.append((q.clone(), blocks.clone(), storage, compact_cu))
         output.copy_(q)
 
