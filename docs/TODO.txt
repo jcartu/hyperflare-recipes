@@ -1,3 +1,10 @@
+[ ] Qualify packed persistent weight routing and retired loading-pool lifetimes
+    on GPU against the locked Ignition revision for Step-5 (uncompressed strict
+    and compressed scale_scratch decoder layers), Muse Spark (BF16 residual
+    gates and strict exit), MiniMax M3 (uncompressed strict and compressed
+    target loading), and MiMo V2 (packed FP8 QKV and grouped projections across
+    pool retirement), including an affected core export and native replay.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently

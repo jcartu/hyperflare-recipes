@@ -371,7 +371,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         world_size=shard.world_size,
     )
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
-    with core_storage.transient():
+    with core_storage.transient(allow_pinned=True):
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
                                     draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,
@@ -400,7 +400,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     elif tiered.shares_resident_slabs:
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -759,7 +759,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()),
                             enabled=enabled)
         transient.close()
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
         # Release preparation examples and scratch arena before composition tuning so
