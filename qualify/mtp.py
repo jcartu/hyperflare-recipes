@@ -78,15 +78,35 @@ class StageTrace:
             before=lambda args, kwargs: self.record('embedding', op.scratch.embedding),
             after=lambda args, kwargs, result: self.record('feedback', op.scratch.residual))
         for prefix, hc in (('attn', op.attn_hc), ('mlp', op.mlp_hc), ('final', op.final_mixer)):
-            def mix(args, kwargs, result, prefix=prefix, hc=hc):
-                for field, value in hc.trace_intermediates().items():
-                    self.record(f'{prefix}_{field}', value)
-                self.record(f'{prefix}_mix', result)
-            self.wrap(hc, 'mix', after=mix)
-            if hc.injection is not None:
-                for method in ('combine', 'combine_norm'):
-                    self.wrap(hc, method, after=lambda args, kwargs, result, prefix=prefix:
-                              self.record(f'{prefix}_residual', result))
+            if getattr(hc, 'down', None) is not None:
+                def down(args, kwargs, result, prefix=prefix, hc=hc):
+                    self.record(f'{prefix}_normalized', args[0])
+                    lowrank = getattr(hc, 'lowrank', result.shape[-1])
+                    self.record(f'{prefix}_projected_down', result[:, :lowrank])
+                self.wrap(hc, 'down', after=down)
+            if getattr(hc, 'gate', None) is not None:
+                self.wrap(
+                    hc,
+                    'gate',
+                    before=lambda args, kwargs, prefix=prefix: self.record(f'{prefix}_bottleneck', args[0]),
+                )
+            def mix(args, kwargs, result, prefix=prefix):
+                mixed, injection = result
+                self.record(f'{prefix}_mix', mixed)
+                if injection is not None:
+                    self.record(f'{prefix}_injection_logits', injection)
+            self.wrap(hc, 'mix_runtime', after=mix)
+            has_injection = getattr(hc, 'has_injection', getattr(hc, 'injection', None) is not None)
+            if has_injection:
+                for method in ('combine_runtime', 'combine_norm_runtime'):
+                    self.wrap(
+                        hc,
+                        method,
+                        after=lambda args, kwargs, result, prefix=prefix: self.record(
+                            f'{prefix}_residual',
+                            result[0] if isinstance(result, tuple) else result,
+                        ),
+                    )
         def attention(args, kwargs, result):
             self.record('attn_output', result)
             for name, value in (('qsa_query', op.scratch.qsa.query), ('qsa_key', op.scratch.qsa.key),

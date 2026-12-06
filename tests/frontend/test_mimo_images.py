@@ -74,7 +74,10 @@ def test_native_mimo_chat_matches_transformers(tmp_path, alias):
 
 @pytest.fixture(scope='module')
 def image_tool():
-    subprocess.run(['cargo', 'build', '--quiet', '--manifest-path', str(ROOT / 'helios/Cargo.toml'),
+    manifest = ROOT / 'helios/Cargo.toml'
+    if not manifest.is_file():
+        pytest.skip('requires a Helios workspace checkout')
+    subprocess.run(['cargo', 'build', '--quiet', '--manifest-path', str(manifest),
                     '--features', 'server,test-tools', '--bin', 'test_mimo_images'], check=True)
     return ROOT / 'helios/target/debug/test_mimo_images'
 

@@ -17,9 +17,18 @@ from qualify.server import (
 @pytest.fixture(scope="module")
 def tokenizer():
     from transformers import AutoTokenizer
-    fixture = json.loads((Path(__file__).resolve().parents[1] / "frontend/qwen38.json").read_text())
-    snapshot = Path(os.environ["FLARE_TEST_SNAPSHOT"]) if "FLARE_TEST_SNAPSHOT" in os.environ else (Path.home() / ".cache/huggingface/hub" /
-        ("models--" + fixture["model_id"].replace("/", "--")) / "snapshots" / fixture["revision"])
+    if "FLARE_TEST_SNAPSHOT" in os.environ:
+        snapshot = Path(os.environ["FLARE_TEST_SNAPSHOT"])
+    else:
+        fixture_path = Path(__file__).resolve().parents[1] / "frontend/qwen38.json"
+        if not fixture_path.is_file():
+            pytest.skip("requires tests/frontend/qwen38.json or FLARE_TEST_SNAPSHOT")
+        fixture = json.loads(fixture_path.read_text())
+        snapshot = (
+            Path.home() / ".cache/huggingface/hub"
+            / ("models--" + fixture["model_id"].replace("/", "--"))
+            / "snapshots" / fixture["revision"]
+        )
     if not snapshot.is_dir():
         pytest.skip("requires the pinned checkpoint tokenizer assets")
     return AutoTokenizer.from_pretrained(snapshot, local_files_only=True)

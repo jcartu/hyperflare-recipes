@@ -87,7 +87,7 @@ def test_every_context_runs_once_and_tool_turns_and_prefix_branches_are_ordered(
 def test_paired_arms_preserve_request_bytes_and_alternate_order(workload):
     before = sw.json_bytes(workload)
     plan = sw.execution_plan(workload)
-    assert len(plan["arms"]) == 11
+    assert len(plan["arms"]) == 10
     for concurrency in (1, 2, 4):
         first, second = [t for t in plan["trials"] if t["concurrency_ceiling"] == concurrency]
         assert first["arm_order"] == list(reversed(second["arm_order"]))
@@ -95,6 +95,7 @@ def test_paired_arms_preserve_request_bytes_and_alternate_order(workload):
     assert before == sw.json_bytes(workload)
     assert plan["arms"][0] == {"id": "no-mtp", "mtp": False}
     assert [a["speculative_fixed_width"] for a in plan["arms"][1:9]] == list(range(1, 9))
+    assert plan["arms"][9] == {"id": "mtp-adaptive", "mtp": True, "speculative_fixed_width": None}
 
 
 def test_identical_tail_has_identical_seed_payload_and_tokens_while_branches_diverge(workload):

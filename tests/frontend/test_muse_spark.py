@@ -21,10 +21,12 @@ def test_native_muse_chat_matches_checkpoint(tmp_path):
     from transformers import PreTrainedTokenizerFast
     from transformers.utils.chat_template_utils import _compile_jinja_template
     from hyperflare_recipes.recipes.muse_spark.frontend import FRONTEND, prepare_frontend, runtime_assets
-    from tests.frontend import literal_reference
 
     if not (SNAPSHOT / 'tokenizer.json').is_file():
         pytest.skip('requires pinned Muse Spark checkpoint frontend assets')
+    if not (ROOT / 'helios/Cargo.toml').is_file():
+        pytest.skip('requires a Helios workspace checkout')
+    from tests.frontend import literal_reference
     assets = runtime_assets(SNAPSHOT)
     special = prepare_frontend(SNAPSHOT, eos_token_ids=[200001, 200008])['tokenizer']
     configured_eos = json.loads((SNAPSHOT / 'config.json').read_text())['text_config']['eos_token_id']

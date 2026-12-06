@@ -20,12 +20,14 @@ def test_native_nemotron_chat_matches_checkpoint(tmp_path):
     from transformers import AutoTokenizer
 
     from hyperflare_recipes.recipes.nemotron_h.contract import FRONTEND
-    from tests.frontend import literal_reference
 
     snapshot = Path(os.environ.get("FLARE_NEMOTRON_CHECKPOINT",
         "/data/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB"))
     if not (snapshot / "tokenizer_config.json").is_file():
         pytest.skip("requires the Nemotron Bolt checkpoint frontend")
+    if not (ROOT / "helios/Cargo.toml").is_file():
+        pytest.skip("requires a Helios workspace checkout")
+    from tests.frontend import literal_reference
     subprocess.run(["cargo", "build", "--quiet", "--manifest-path", str(ROOT / "helios/Cargo.toml"),
                     "--features", "frontend,test-tools", "--bin", "test_frontend"], check=True)
     tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
