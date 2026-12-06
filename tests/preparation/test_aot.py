@@ -560,9 +560,15 @@ def test_explicit_worker_budget_compiles_and_replays_a_catalog(tmp_path, monkeyp
     from ignition.preparation import compile_pool
     from ignition.preparation.execution import GraphSignature
 
-    workers, submitted = [], []
+    workers, submitted, sampled = [], [], []
     initialize = compile_pool.CompilePool.__init__
+    sample_resources = compile_pool.compiler_resources
     submit = compile_pool.CompilePool.submit
+
+    def record_resources(*args, **kwargs):
+        resources = sample_resources(*args, **kwargs)
+        sampled.append((kwargs.get('compile_workers'), resources))
+        return resources
 
     def record(self, *args, **kwargs):
         initialize(self, *args, **kwargs)
@@ -573,6 +579,7 @@ def test_explicit_worker_budget_compiles_and_replays_a_catalog(tmp_path, monkeyp
         submitted.append(path)
         return submit(self, forward, path)
 
+    monkeypatch.setattr(compile_pool, 'compiler_resources', record_resources)
     monkeypatch.setattr(compile_pool.CompilePool, '__init__', record)
     monkeypatch.setattr(compile_pool.CompilePool, 'submit', dispatch)
     functions = {}
@@ -586,7 +593,13 @@ def test_explicit_worker_budget_compiles_and_replays_a_catalog(tmp_path, monkeyp
     cache = ForwardCache(namespace={'model': 'worker-catalog'}, device='cuda:0',
                          root=tmp_path, compile_workers=9)
     compiled = cache.prepare_many(functions, signatures, materialize=lambda: None)
-    assert workers == [(9, 1)]
+    assert len(sampled) == 1
+    requested_workers, resources = sampled[0]
+    assert requested_workers == 9
+    assert resources.limit == min(9, compile_pool.cpu_workers())
+    expected = compile_pool.allocate_workers([resources], [len(functions)], ['local'])[0]
+    assert 1 <= expected <= 9
+    assert workers == [(expected, 1)]
     assert len(submitted) == len(functions)
     assert all(path.is_file() for path in submitted)
     graph = torch.cuda.CUDAGraph()
