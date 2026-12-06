@@ -7,20 +7,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import hashlib
 import math
 from pathlib import Path
 import re
-from types import MappingProxyType
 
-from safetensors.torch import load
 import torch
 
-from hyperflare_recipes.components.steering import project_subspace_steering
+from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-DEFAULT_HIDDEN_SIZE = 5120
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
 
 
@@ -42,33 +38,10 @@ class SteeringSidecar:
         path: str | Path,
         device: torch.device,
         *,
-        hidden_size: int = DEFAULT_HIDDEN_SIZE,
+        hidden_size: int,
+        layer_count: int | None = None,
     ) -> SteeringSidecar:
-        path = Path(path).expanduser().resolve()
-        if not path.is_file():
-            raise ValueError(f"steering sidecar is not a file: {path}")
-        raw_bytes = path.read_bytes()
-        digest = hashlib.sha256(raw_bytes).digest()
-        tensors = load(raw_bytes)
-        layer_indices: set[int] = set()
-        for key in tensors:
-            m = _KEY_RE.match(key)
-            if m is None:
-                raise ValueError(f"unexpected DeepSeek V4.1 steering sidecar tensor key: {key!r}")
-            layer_indices.add(int(m.group(1)))
-        if not layer_indices:
-            raise ValueError("DeepSeek V4.1 steering sidecar contains no layer entries")
-        expected = {
-            f"layers.{layer}.{name}"
-            for layer in layer_indices
-            for name in ("alpha", "attn_row_gain", "direction")
-        }
-        if set(tensors) != expected:
-            missing = sorted(expected - set(tensors))
-            raise ValueError(f"DeepSeek V4.1 steering sidecar is missing required tensors: {missing}")
-
-        layers: dict[int, LayerSteering] = {}
-        for layer in sorted(layer_indices):
+        def _validate_layer(layer: int, tensors: dict[str, torch.Tensor]) -> LayerSteering:
             prefix = f"layers.{layer}"
             alpha_tensor = tensors[f"{prefix}.alpha"]
             direction = tensors[f"{prefix}.direction"]
@@ -97,12 +70,21 @@ class SteeringSidecar:
             gain_dev = persistent_copy((gain_fp32 - 1.0).to(device=device, non_blocking=False).contiguous())
             record_numeric_tensor(dir_dev)
             record_numeric_tensor(gain_dev)
-            layers[layer] = LayerSteering(
+            return LayerSteering(
                 alpha=alpha,
                 direction=dir_dev,
                 attention_gain_delta=gain_dev,
             )
-        return cls(MappingProxyType(layers), digest)
+
+        layers, digest = load_sidecar_layers(
+            path,
+            _KEY_RE,
+            ("alpha", "attn_row_gain", "direction"),
+            _validate_layer,
+            label="DeepSeek V4.1",
+            layer_count=layer_count,
+        )
+        return cls(layers, digest)
 
 
 def steer_attention(

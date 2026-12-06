@@ -125,7 +125,7 @@ class Metadata:
     live_counts: torch.Tensor
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
-    steering_scale: torch.Tensor | None = None
+    steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
     def allocate(cls, tokens, rows, blocks, device, *, samples=None, buffers=None, max_query_tokens=None,
@@ -151,7 +151,6 @@ class Metadata:
             per_token,
             zeros(2),
             query_capacity,
-            rotary_positions=None,
             steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
         )
 
@@ -338,6 +337,7 @@ class PreparedBatch:
         self.rows, self.tokens, self.mode = metadata.starts.numel(), metadata.token_ids.numel(), mode
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
+        self._has_steering = getattr(metadata, "steering_scale", None) is not None
         if mode not in ("prefill", "decode") or mode == "prefill" and self.rows != 1:
             raise ValueError("Paged prefill requires one packed sequence")
         self.pool = pool
@@ -445,7 +445,7 @@ class PreparedBatch:
         steering_scales = getattr(b, "steering_scales", None)
         steering_scale = (
             None
-            if steering_scales is None
+            if not self._has_steering or steering_scales is None
             else gather_token_steering_scale(steering_scales, request, token_positions >= 0)
         )
         return Metadata(
@@ -461,7 +461,6 @@ class PreparedBatch:
             pages.expand(self.tokens, -1) if self.rows == 1 else pages[request],
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
-            rotary_positions=None,
             steering_scale=steering_scale,
         )
 

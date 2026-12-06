@@ -281,6 +281,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+            if self.steering_sidecar is not None:
+                raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -1611,11 +1613,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (
-            (*row_inputs, "steering_scales", "sampling_grammar_mask")
-            if has_steering
-            else (*row_inputs, "sampling_grammar_mask")
-        )
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)

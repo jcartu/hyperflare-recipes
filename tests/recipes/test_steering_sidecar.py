@@ -28,7 +28,6 @@ from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer as DeepS
 from hyperflare_recipes.recipes.deepseek41.decoder_prefill import PreparedDecoderSuffix
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
 from hyperflare_recipes.recipes.deepseek41.steering import (
-    DEFAULT_HIDDEN_SIZE as DS_HIDDEN,
     SteeringSidecar as DeepSeekSteeringSidecar,
     steer_attention as ds_steer_attention,
     steer_shared_expert as ds_steer_shared,
@@ -37,11 +36,13 @@ from hyperflare_recipes.recipes.qwen38 import contract as qw_contract
 from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs as QwenDecoderInputs
 from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
 from hyperflare_recipes.recipes.qwen38.steering import (
-    DEFAULT_HIDDEN_SIZE as QW_HIDDEN,
     SUBSPACE_RANK as QW_RANK,
     SteeringSidecar as QwenSteeringSidecar,
     steer_attention as qw_steer_attention,
 )
+
+DS_HIDDEN = 5120
+QW_HIDDEN = 2560
 
 EXPECTED_TEXT_FORWARD_KINDS = (
     "prefill",
@@ -171,17 +172,17 @@ def test_paged_batch_and_decoder_suffix_padding_and_live_scales() -> None:
 
 def test_deepseek41_sidecar_validation_layer_scale_guard_and_partial_sum_linearity(tmp_path: Path) -> None:
     syn = _write_deepseek_sidecar(tmp_path / "ds_ok.safetensors", layers=range(4, 12))
-    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"))
+    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=DS_HIDDEN)
     assert set(sc.layers) == set(range(4, 12))
 
     bad_key_path = tmp_path / "bad_key.safetensors"
     save_file({"unexpected.tensor": torch.zeros(4)}, str(bad_key_path))
     with pytest.raises(ValueError, match="unexpected DeepSeek V4.1 steering sidecar tensor key"):
-        DeepSeekSteeringSidecar.load(bad_key_path, torch.device("cpu"))
+        DeepSeekSteeringSidecar.load(bad_key_path, torch.device("cpu"), hidden_size=DS_HIDDEN)
     with pytest.raises(ValueError, match="non-unit-norm"):
-        DeepSeekSteeringSidecar.load(_write_deepseek_sidecar(tmp_path / "bad_n.safetensors", bad_norm=True), torch.device("cpu"))
+        DeepSeekSteeringSidecar.load(_write_deepseek_sidecar(tmp_path / "bad_n.safetensors", bad_norm=True), torch.device("cpu"), hidden_size=DS_HIDDEN)
     with pytest.raises(ValueError, match="non-positive-alpha"):
-        DeepSeekSteeringSidecar.load(_write_deepseek_sidecar(tmp_path / "bad_a.safetensors", nonpos_alpha=True), torch.device("cpu"))
+        DeepSeekSteeringSidecar.load(_write_deepseek_sidecar(tmp_path / "bad_a.safetensors", nonpos_alpha=True), torch.device("cpu"), hidden_size=DS_HIDDEN)
     layer = sc.layers[6]
     # Execute PreparedLayer.__call__ up to the steering scale check when metadata omits steering_scale.
     stub_layer = SimpleNamespace(
@@ -232,7 +233,7 @@ def test_deepseek41_sidecar_validation_layer_scale_guard_and_partial_sum_lineari
 
 def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path) -> None:
     syn = _write_deepseek_sidecar(tmp_path / "ds_rs.safetensors", layers=range(4, 8))
-    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"))
+    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=DS_HIDDEN)
     layer = sc.layers[6]
     g = torch.Generator().manual_seed(777)
 
@@ -445,20 +446,21 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
 
 def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: Path) -> None:
     syn = _write_qwen_sidecar(tmp_path / "qw_ok.safetensors")
-    sc = QwenSteeringSidecar.load(syn, torch.device("cpu"))
+    sc = QwenSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=QW_HIDDEN)
     assert len(sc.layers) == 48
     assert sc.layers[0].strength == 0.0
 
     with pytest.raises(ValueError, match="orthogonal"):
-        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "bad_o.safetensors", bad_ortho=True), torch.device("cpu"))
+        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "bad_o.safetensors", bad_ortho=True), torch.device("cpu"), hidden_size=QW_HIDDEN)
     with pytest.raises(ValueError, match="negative-strength"):
-        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "bad_s.safetensors", neg_strength=True), torch.device("cpu"))
+        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "bad_s.safetensors", neg_strength=True), torch.device("cpu"), hidden_size=QW_HIDDEN)
     with pytest.raises(ValueError, match="at least one positive-strength"):
-        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "zero.safetensors", all_zero=True), torch.device("cpu"))
+        QwenSteeringSidecar.load(_write_qwen_sidecar(tmp_path / "zero.safetensors", all_zero=True), torch.device("cpu"), hidden_size=QW_HIDDEN)
     with pytest.raises(ValueError, match="all-zero basis"):
         QwenSteeringSidecar.load(
             _write_qwen_sidecar(tmp_path / "zero_basis.safetensors", zero_basis_with_pos_strength=True),
             torch.device("cpu"),
+            hidden_size=QW_HIDDEN,
         )
 
     layer = sc.layers[7]
@@ -619,7 +621,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
     from hyperflare_recipes.components.mhc_overlap import link_fused_mhc_layers
 
     syn = _write_deepseek_sidecar(tmp_path / "ds_fused.safetensors")
-    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"))
+    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=DS_HIDDEN)
     layer = sc.layers[4]
     g = torch.Generator().manual_seed(2026)
 
@@ -1033,3 +1035,176 @@ def test_tiered_moe_offload_and_steering_sidecar_coexist_on_preparation_config(
         "tiered_moe_weights",
         "steering_sidecar_sha256",
     }
+
+
+def test_deepseek41_sm103_reference_rejects_steering_sidecar(tmp_path: Path) -> None:
+    """DeepSeek V4.1 SM103 TP1 reference preparation must explicitly reject --steering-sidecar."""
+    from dataclasses import replace
+
+    from hyperflare_recipes.components.expert_placement import ExpertPlacement
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+    from hyperflare_recipes.recipes.deepseek41.sm103 import SM103Config
+
+    syn = _write_deepseek_sidecar(tmp_path / "ds_sm103.safetensors")
+    sm103_gpu = SimpleNamespace(capability=(10, 3))
+    with pytest.raises(UsageError, match="reference SM103 preparation does not support --steering-sidecar"):
+        DeepSeek41Parameters(steering_sidecar=str(syn)).validate(
+            ParameterContext(gpus=(sm103_gpu,), world_size=1, checkpoint=None, root=None)
+        )
+
+    target = ExpertPlacement(384, tuple(range(160, 384)), tuple(range(256)))
+    draft = ExpertPlacement(128, (), tuple(range(128)))
+    placements = tuple((f"layers.{i}.ffn", target) for i in range(40)) + tuple(
+        (f"mtp.{i}.ffn", draft) for i in range(3)
+    )
+    sm103_cfg = SM103Config(placements)
+
+    # Without steering_sidecar, SM103 TP1 reference PreparationConfig constructs cleanly.
+    ok_cfg = ds_bootstrap.PreparationConfig(
+        devices=(0,),
+        kernel_cache=tmp_path,
+        sm103=sm103_cfg,
+        parameters=replace(DeepSeek41Parameters(), row_shard_prefill=False, expert_scale_compression=replace(DeepSeek41Parameters().expert_scale_compression, encoding=None)),
+    )
+    assert ok_cfg.steering_sidecar is None
+
+    # With steering_sidecar, PreparationConfig must fail closed instead of silently dropping it.
+    with pytest.raises(ValueError, match="reference SM103 preparation does not support --steering-sidecar"):
+        ds_bootstrap.PreparationConfig(
+            devices=(0,),
+            kernel_cache=tmp_path,
+            sm103=sm103_cfg,
+            parameters=replace(
+                DeepSeek41Parameters(),
+                row_shard_prefill=False,
+                expert_scale_compression=replace(DeepSeek41Parameters().expert_scale_compression, encoding=None),
+                steering_sidecar=str(syn),
+            ),
+        )
+
+
+def test_prepared_batch_begin_skips_steering_gather_for_validator_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreparedBatch.begin skips steering_scale gather when Metadata was allocated without steering, even after functional()."""
+    import hyperflare_recipes.components.paged_batch as pb
+
+    device = torch.device("cpu")
+    capacity = 4
+    tokens = 4
+    blocks = 2
+    inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity, steering=True)
+    inputs.steering_scales.copy_(torch.tensor([0.25, 0.75, 0.0, 0.5], dtype=torch.float32))
+    inputs.live_rows.fill_(2)
+    inputs.row_slot_ids[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
+    inputs.row_generations[:2].copy_(torch.tensor([1, 1], dtype=torch.int32))
+    inputs.page_tables[0, 0] = 0
+    inputs.page_tables[1, 0] = 1
+    requests = SimpleNamespace(
+        capacity=capacity,
+        vocab_size=32,
+        generation=torch.tensor([1, 1, 0, 0], dtype=torch.int32),
+        status=torch.zeros(capacity, dtype=torch.int32),
+        error_code=torch.zeros(capacity, dtype=torch.int32),
+    )
+    pool = SimpleNamespace(
+        capacity=capacity,
+        state_rows=capacity,
+        backing=SimpleNamespace(nbytes=0),
+    )
+    shard = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(
+        pb,
+        "PreparedTokenState",
+        lambda *a, **kw: SimpleNamespace(
+            prepare=lambda: None,
+            functional=lambda: None,
+            consume=lambda *x: None,
+            gather=lambda: (
+                torch.tensor([5, 6], dtype=torch.int64),
+                torch.tensor([0, 0], dtype=torch.int64),
+                torch.tensor([1, 1], dtype=torch.int32),
+                torch.tensor([1, 1], dtype=torch.int32),
+            ),
+        ),
+    )
+
+    validator_meta = Metadata.allocate(tokens, 2, blocks, device, steering=False)
+    steered_meta = Metadata.allocate(tokens, 2, blocks, device, steering=True)
+    validator_batch = pb.PreparedBatch(inputs, requests, validator_meta, pool=pool, mode="decode", shard=shard).functional()
+    steered_batch = pb.PreparedBatch(inputs, requests, steered_meta, pool=pool, mode="decode", shard=shard).functional()
+    assert validator_batch.metadata is None
+    assert steered_batch.metadata is None
+
+    gather_calls = 0
+    orig_gather = pb.gather_token_steering_scale
+
+    def spy_gather(*args, **kwargs):
+        nonlocal gather_calls
+        gather_calls += 1
+        return orig_gather(*args, **kwargs)
+
+    monkeypatch.setattr(pb, "gather_token_steering_scale", spy_gather)
+
+    totals = torch.zeros((1, 2 * capacity), dtype=torch.bfloat16)
+    totals[0, capacity : capacity + 2] = 1.0
+    present = torch.tensor([True, True, False, False])
+
+    out_validator = validator_batch.begin(totals, present=present)
+    assert out_validator.steering_scale is None
+    assert gather_calls == 0
+
+    out_steered = steered_batch.begin(totals, present=present)
+    assert gather_calls == 1
+    assert out_steered.steering_scale is not None
+    assert out_steered.steering_scale.shape == (tokens, 1)
+    assert torch.allclose(out_steered.steering_scale[:2, 0], torch.tensor([0.25, 0.75]))
+    assert torch.all(out_steered.steering_scale[2:, 0] == 0.0)
+
+
+def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sidecar loaders require explicit hidden_size, check layer_count before allocating buffers, and support Qwen4 hidden_size=2048."""
+    import hyperflare_recipes.recipes.deepseek41.steering as ds_steering_mod
+    import hyperflare_recipes.recipes.qwen38.steering as qw_steering_mod
+
+    ds_path = _write_deepseek_sidecar(tmp_path / "ds_req.safetensors")
+    qw_path = _write_qwen_sidecar(tmp_path / "qw_req.safetensors")
+
+    with pytest.raises(TypeError):
+        DeepSeekSteeringSidecar.load(ds_path, torch.device("cpu"))
+    with pytest.raises(TypeError):
+        QwenSteeringSidecar.load(qw_path, torch.device("cpu"))
+
+    def fail_alloc(*_args, **_kwargs):
+        raise AssertionError("persistent_copy should not run when layer_count validation fails")
+
+    monkeypatch.setattr(ds_steering_mod, "persistent_copy", fail_alloc)
+    monkeypatch.setattr(qw_steering_mod, "persistent_copy", fail_alloc)
+
+    with pytest.raises(ValueError, match="layer outside the DeepSeek V4.1 decoder"):
+        DeepSeekSteeringSidecar.load(ds_path, torch.device("cpu"), hidden_size=DS_HIDDEN, layer_count=6)
+    with pytest.raises(ValueError, match="layer outside the Qwen decoder"):
+        QwenSteeringSidecar.load(qw_path, torch.device("cpu"), hidden_size=QW_HIDDEN, layer_count=3)
+
+    monkeypatch.undo()
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+
+    qw4_hidden = QWEN4_35B_GEOMETRY.hidden_size
+    assert qw4_hidden == 2048
+    g = torch.Generator().manual_seed(77)
+    b0 = torch.randn(qw4_hidden, generator=g, dtype=torch.float32)
+    b0 = b0 / b0.norm()
+    basis = torch.stack((b0, torch.zeros(qw4_hidden, dtype=torch.float32)), dim=0).to(torch.bfloat16)
+    qw4_path = tmp_path / "qw4_sidecar.safetensors"
+    save_file(
+        {
+            "layers.5.strength": torch.tensor(0.8, dtype=torch.float32),
+            "layers.5.basis": basis,
+        },
+        str(qw4_path),
+    )
+    sc_qw4 = QwenSteeringSidecar.load(qw4_path, torch.device("cpu"), hidden_size=qw4_hidden, layer_count=40)
+    assert list(sc_qw4.layers) == [5]
+    assert sc_qw4.layers[5].basis.shape == (QW_RANK, qw4_hidden)

@@ -217,10 +217,8 @@ class ModelWeights:
             vision = VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
         steering = None if steering_sidecar is None else SteeringSidecar.load(
-            steering_sidecar, device, hidden_size=g.hidden_size
+            steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
-        if steering is not None and len(layers) <= max(steering.layers):
-            raise ValueError("steering sidecar names a layer outside the Qwen decoder")
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard, g, steering)
 

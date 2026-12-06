@@ -5,16 +5,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+import hashlib
+from pathlib import Path
+import re
+from types import MappingProxyType
+from typing import TypeVar
+
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from safetensors.torch import load as load_safetensors
 import torch
+import triton
+import triton.language as tl
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover - CPU-only environments without Triton
-    triton = None
-    tl = None
+T = TypeVar("T")
 
 STEERING_PARAMETER = "steering_scale"
 STEERING_BUFFER = "steering_scales"
@@ -67,72 +72,109 @@ def gather_token_steering_scale(
     return token_scales.unsqueeze(1)
 
 
-if triton is not None:
-    @triton.jit
-    def _project_subspace_steering_kernel(
-        InPtr,
-        OutPtr,
-        BasisPtr,
-        GainPtr,
-        ScalePtr,
-        strength,
-        in_row_stride,
-        out_row_stride,
-        basis_row_stride,
-        scale_row_stride,
-        HIDDEN: tl.constexpr,
-        RANK: tl.constexpr,
-        HAS_STRENGTH: tl.constexpr,
-        HAS_GAIN: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
-        in_base = InPtr + row * in_row_stride
-        out_base = OutPtr + row * out_row_stride
+def load_sidecar_layers(
+    path: str | Path,
+    key_re: re.Pattern[str],
+    required_names: tuple[str, ...],
+    validate_layer: Callable[[int, dict[str, torch.Tensor]], T],
+    *,
+    label: str,
+    layer_count: int | None = None,
+) -> tuple[Mapping[int, T], bytes]:
+    """Load, hash, structurally validate, and parse per-layer steering sidecar tensors."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise ValueError(f"steering sidecar is not a file: {resolved}")
+    raw_bytes = resolved.read_bytes()
+    digest = hashlib.sha256(raw_bytes).digest()
+    tensors = load_safetensors(raw_bytes)
+    layer_indices: set[int] = set()
+    for key in tensors:
+        match = key_re.match(key)
+        if match is None:
+            raise ValueError(f"unexpected {label} steering sidecar tensor key: {key!r}")
+        layer_indices.add(int(match.group(1)))
+    if not layer_indices:
+        raise ValueError(f"{label} steering sidecar contains no layer entries")
+    if layer_count is not None and max(layer_indices) >= layer_count:
+        raise ValueError(f"steering sidecar names a layer outside the {label} decoder")
+    expected = {
+        f"layers.{layer}.{name}"
+        for layer in layer_indices
+        for name in required_names
+    }
+    if set(tensors) != expected:
+        missing = sorted(expected - set(tensors))
+        raise ValueError(f"{label} steering sidecar is missing required tensors: {missing}")
+    layers = {layer: validate_layer(layer, tensors) for layer in sorted(layer_indices)}
+    return MappingProxyType(layers), digest
 
-        if s == 0.0:
-            # Bit-exact BF16 copy (preserves -0.0 and NaN payloads) without reading Basis or GainPtr.
-            in_bits = in_base.to(tl.pointer_type(tl.uint16))
-            out_bits = out_base.to(tl.pointer_type(tl.uint16))
-            for start in tl.static_range(0, HIDDEN, BLOCK_D):
-                cols = start + tl.arange(0, BLOCK_D)
-                mask = cols < HIDDEN
-                raw = tl.load(in_bits + cols, mask=mask, other=0)
-                tl.store(out_bits + cols, raw, mask=mask)
-        else:
-            c0 = tl.full((), 0.0, tl.float32)
-            c1 = tl.full((), 0.0, tl.float32)
-            if HAS_STRENGTH:
-                for start in tl.static_range(0, HIDDEN, BLOCK_D):
-                    cols = start + tl.arange(0, BLOCK_D)
-                    mask = cols < HIDDEN
-                    x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
-                    b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                    c0 += tl.sum(x * b0, axis=0)
-                    if RANK == 2:
-                        b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-                        c1 += tl.sum(x * b1, axis=0)
 
-            # Keep arithmetic strictly FP32 under whole-forward compilation (which may pass Python floats as FP64).
-            s_strength = s * tl.cast(strength, tl.float32)
-            coeff0 = s_strength * c0
-            coeff1 = s_strength * c1
+@triton.jit
+def _project_subspace_steering_kernel(
+    InPtr,
+    OutPtr,
+    BasisPtr,
+    GainPtr,
+    ScalePtr,
+    strength,
+    in_row_stride,
+    out_row_stride,
+    basis_row_stride,
+    scale_row_stride,
+    HIDDEN: tl.constexpr,
+    RANK: tl.constexpr,
+    HAS_STRENGTH: tl.constexpr,
+    HAS_GAIN: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
+    in_base = InPtr + row * in_row_stride
+    out_base = OutPtr + row * out_row_stride
 
+    if s == 0.0:
+        # Bit-exact BF16 copy (preserves -0.0 and NaN payloads) without reading Basis or GainPtr.
+        in_bits = in_base.to(tl.pointer_type(tl.uint16))
+        out_bits = out_base.to(tl.pointer_type(tl.uint16))
+        for start in tl.static_range(0, HIDDEN, BLOCK_D):
+            cols = start + tl.arange(0, BLOCK_D)
+            mask = cols < HIDDEN
+            raw = tl.load(in_bits + cols, mask=mask, other=0)
+            tl.store(out_bits + cols, raw, mask=mask)
+    else:
+        c0 = tl.full((), 0.0, tl.float32)
+        c1 = tl.full((), 0.0, tl.float32)
+        if HAS_STRENGTH:
             for start in tl.static_range(0, HIDDEN, BLOCK_D):
                 cols = start + tl.arange(0, BLOCK_D)
                 mask = cols < HIDDEN
                 x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
-                if HAS_STRENGTH:
-                    b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                    x = x - coeff0 * b0
-                    if RANK == 2:
-                        b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-                        x = x - coeff1 * b1
-                if HAS_GAIN:
-                    gd = tl.load(GainPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                    x = x * (1.0 + s * gd)
-                tl.store(out_base + cols, x.to(tl.bfloat16), mask=mask)
+                b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                c0 += tl.sum(x * b0, axis=0)
+                if RANK == 2:
+                    b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                    c1 += tl.sum(x * b1, axis=0)
+
+        # Keep arithmetic strictly FP32 under whole-forward compilation (which may pass Python floats as FP64).
+        s_strength = s * tl.cast(strength, tl.float32)
+        coeff0 = s_strength * c0
+        coeff1 = s_strength * c1
+
+        for start in tl.static_range(0, HIDDEN, BLOCK_D):
+            cols = start + tl.arange(0, BLOCK_D)
+            mask = cols < HIDDEN
+            x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_STRENGTH:
+                b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                x = x - coeff0 * b0
+                if RANK == 2:
+                    b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                    x = x - coeff1 * b1
+            if HAS_GAIN:
+                gd = tl.load(GainPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                x = x * (1.0 + s * gd)
+            tl.store(out_base + cols, x.to(tl.bfloat16), mask=mask)
 
 
 def _project_subspace_steering_torch(
@@ -167,8 +209,10 @@ def project_subspace_steering(
     Uses a single-launch fused Triton kernel on CUDA BF16 2D activations for rank 1 or 2
     bases (eliminating temporary FP32 activation allocations and skipping basis/gain loads
     when ``token_scale == 0.0``), falling back to a pure PyTorch FP32 implementation on CPU
-    or non-BF16 / higher-rank inputs. Rows whose ``token_scale`` equals ``0.0`` (including
-    ``-0.0``) retain exact input bits.
+    or non-BF16 / higher-rank inputs. When the CUDA Triton kernel launches, returns a newly allocated contiguous
+    tensor and never mutates or aliases ``output`` in place (the early
+    ``strength == 0.0 and gain_delta is None`` no-op returns ``output``). Rows
+    whose ``token_scale`` equals ``0.0`` (including ``-0.0``) retain exact input bits.
     """
     if strength == 0.0 and gain_delta is None:
         return output
@@ -178,8 +222,7 @@ def project_subspace_steering(
     ):
         raise ValueError("subspace steering operands must reside on the same device as output")
     if (
-        triton is not None
-        and output.is_cuda
+        output.is_cuda
         and output.dtype == torch.bfloat16
         and output.ndim == 2
         and output.stride(-1) == 1

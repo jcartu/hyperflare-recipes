@@ -145,11 +145,12 @@ class ModelWeights:
             None
             if steering_sidecar is None
             else SteeringSidecar.load(
-                steering_sidecar, device, hidden_size=int(config.text["hidden_size"])
+                steering_sidecar,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+                layer_count=len(layers),
             )
         )
-        if steering is not None and len(layers) <= max(steering.layers):
-            raise ValueError("steering sidecar names a layer outside the DeepSeek decoder")
         return cls(config, shard, embedding, norm, head, layers, draft,
                    allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
 
