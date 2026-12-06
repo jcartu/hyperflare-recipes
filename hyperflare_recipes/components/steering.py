@@ -65,6 +65,8 @@ def gather_token_steering_scale(
         raise ValueError("steering_scales must be a 1D FP32 submission-row tensor")
     if request_rows.ndim != 1:
         raise ValueError("request_rows must be a 1D token-row tensor")
+    if steering_scales.numel() == 0:
+        return torch.zeros((request_rows.numel(), 1), dtype=torch.float32, device=request_rows.device)
     in_bounds = (request_rows >= 0) & (request_rows < steering_scales.numel())
     active = in_bounds if valid_mask is None else (in_bounds & valid_mask)
     safe_rows = request_rows.long().clamp(0, max(0, steering_scales.numel() - 1))

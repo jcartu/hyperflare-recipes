@@ -1208,3 +1208,489 @@ def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_alloca
     sc_qw4 = QwenSteeringSidecar.load(qw4_path, torch.device("cpu"), hidden_size=qw4_hidden, layer_count=40)
     assert list(sc_qw4.layers) == [5]
     assert sc_qw4.layers[5].basis.shape == (QW_RANK, qw4_hidden)
+
+
+def test_gather_token_steering_scale_handles_empty_scales() -> None:
+    """Empty steering_scales returns zero per-token scales without IndexError."""
+    scales = torch.empty(0, dtype=torch.float32)
+    rows = torch.tensor([0, 1, -1], dtype=torch.int64)
+    out = gather_token_steering_scale(scales, rows, torch.tensor([True, True, False]))
+    assert out.shape == (3, 1) and out.dtype == torch.float32
+    assert torch.equal(out, torch.zeros((3, 1), dtype=torch.float32))
+
+
+def test_prepared_batch_begin_rejects_missing_steering_scales_when_steered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreparedBatch.begin fails closed when steering metadata is enabled but inputs lack steering_scales."""
+    import hyperflare_recipes.components.paged_batch as pb
+
+    device = torch.device("cpu")
+    capacity = 4
+    tokens = 4
+    blocks = 2
+    inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity, steering=False)
+    inputs.live_rows.fill_(2)
+    inputs.row_slot_ids[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
+    inputs.row_generations[:2].copy_(torch.tensor([1, 1], dtype=torch.int32))
+    requests = SimpleNamespace(
+        capacity=capacity,
+        vocab_size=32,
+        generation=torch.tensor([1, 1, 0, 0], dtype=torch.int32),
+        status=torch.zeros(capacity, dtype=torch.int32),
+        error_code=torch.zeros(capacity, dtype=torch.int32),
+    )
+    pool = SimpleNamespace(capacity=capacity, state_rows=capacity, backing=SimpleNamespace(nbytes=0))
+    shard = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(
+        pb,
+        "PreparedTokenState",
+        lambda *a, **kw: SimpleNamespace(
+            prepare=lambda: None,
+            functional=lambda: None,
+            consume=lambda *x: None,
+            gather=lambda: (
+                torch.tensor([5, 6], dtype=torch.int64),
+                torch.tensor([0, 0], dtype=torch.int64),
+                torch.tensor([1, 1], dtype=torch.int32),
+                torch.tensor([1, 1], dtype=torch.int32),
+            ),
+        ),
+    )
+    steered_meta = Metadata.allocate(tokens, 2, blocks, device, steering=True)
+    batch = pb.PreparedBatch(inputs, requests, steered_meta, pool=pool, mode="decode", shard=shard).functional()
+    totals = torch.zeros((1, 2 * capacity), dtype=torch.bfloat16)
+    totals[0, capacity : capacity + 2] = 1.0
+    present = torch.tensor([True, True, False, False])
+    with pytest.raises(ValueError, match="steering metadata requires submission-row steering scales"):
+        batch.begin(totals, present=present)
+
+
+def _make_qwen38_decoder_stub(
+    *,
+    steered_layers: tuple[int, ...] = (0, 1, 3),
+    row_shard_dma: bool = False,
+    pipelined_prefill: bool = False,
+    last_layer_single_row_tail: bool = False,
+    qsa_row_gather: bool = False,
+    has_combine_mix: bool = False,
+    tokens: int = 8,
+    hidden_size: int = 8,
+    hc_count: int = 4,
+):
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+    from hyperflare_recipes.recipes.qwen38.steering import LayerSteering, SteeringSidecar
+
+    residual_width = hc_count * hidden_size
+    half = tokens // 2
+    shard_tokens = half // 2
+    shard_offset_a = 1
+    shard_offset_b = half + 1
+
+    class _FakeHC:
+        def __init__(self, combine_mix: bool = False):
+            self.has_combine_mix = combine_mix
+            self.has_combine_mix_mlp = False
+
+        def mix_runtime(self, residual, normalized=None):
+            rows = residual.shape[0]
+            mixed = residual[:, :hidden_size].clone()
+            inj = torch.ones((rows, hc_count), dtype=torch.bfloat16)
+            return mixed, inj
+
+        def combine_norm_runtime(self, residual, block, injection):
+            out = residual.clone()
+            out[:, :hidden_size] = out[:, :hidden_size] + block
+            return out, out[:, :hidden_size].clone()
+
+        def combine_mix_runtime(self, residual, block, injection):
+            out = residual.clone()
+            out[:, :hidden_size] = out[:, :hidden_size] + block
+            return out, out[:, :hidden_size].clone(), injection
+
+        def combine_runtime(self, residual, block, injection):
+            out = residual.clone()
+            out[:, :hidden_size] = out[:, :hidden_size] + block
+            return out
+
+    class _FakeGDN:
+        sharded = None
+
+        def __call__(self, mixed, *, records=None, metadata=None, partitions=None):
+            return torch.ones((mixed.shape[0], hidden_size), dtype=torch.bfloat16)
+
+        def project_input_runtime(self, attn_full, *, input_encoded_bases=None, precomputed_ba=None):
+            t = attn_full.clone()
+            return (t, t, t, t, t, t)
+
+        def finish_sequence_runtime(self, *args, qkvz=None, ba=None, metadata=None, input_dependencies=()):
+            return torch.ones((qkvz.shape[0], hidden_size), dtype=torch.bfloat16)
+
+    class _FakeQSA:
+        def __init__(self, row_gather: bool):
+            self.sharded = SimpleNamespace(mode="row") if row_gather else None
+
+        def __call__(self, mixed, qsa_meta, *, input_encoded_bases=None):
+            return torch.ones((mixed.shape[0], hidden_size), dtype=torch.bfloat16)
+
+        def pre_gather_runtime(self, mixed, qsa_meta, *, input_encoded_bases=None):
+            return SimpleNamespace(send=mixed.clone(), rows=mixed.shape[0])
+
+        def gather_row_runtime(self, stage, *, gather_dependencies=()):
+            return stage.send
+
+        def attend_project_runtime(self, stage, gathered):
+            return torch.ones((stage.rows, hidden_size), dtype=torch.bfloat16)
+
+        def post_gather_runtime(self, stage, *, gather_dependencies=()):
+            return torch.ones((stage.rows, hidden_size), dtype=torch.bfloat16)
+
+    class _FakeMoE:
+        experts = SimpleNamespace(reduces_into_shared=False)
+
+        def __call__(self, mixed, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None):
+            out = torch.zeros((mixed.shape[0], hidden_size), dtype=torch.bfloat16)
+            return out if combine_output else (out, out)
+
+        def local_shared_runtime(self, src):
+            return torch.zeros((src.shape[0], hidden_size), dtype=torch.bfloat16)
+
+    class _FakeCR:
+        def __init__(self, *, rows_out: int | None = None, slice_indices: torch.Tensor | None = None):
+            self.rows_out = rows_out
+            self.slice_indices = slice_indices
+
+        def start(self, x, *, dependencies=()):
+            return x
+
+        def finish(self, pending, dep, *, dependencies=()):
+            if self.slice_indices is not None:
+                return torch.index_select(pending, 0, self.slice_indices)
+            if self.rows_out is not None and pending.shape[0] != self.rows_out:
+                return torch.ones((self.rows_out, pending.shape[1]), dtype=pending.dtype)
+            return pending
+
+        def __call__(self, x, *, dependencies=()):
+            return x
+
+    layer_map = {}
+    for layer_idx in steered_layers:
+        basis = torch.zeros((2, hidden_size), dtype=torch.float32)
+        basis[0, 0] = 1.0
+        basis[1, 1] = 1.0
+        layer_map[layer_idx] = LayerSteering(strength=0.5, basis=basis)
+    sidecar = SteeringSidecar(layers=layer_map, sha256=b"" * 32)
+
+    dec = qwen_decoder.PreparedDecoder.__new__(qwen_decoder.PreparedDecoder)
+    dec.geometry = SimpleNamespace(
+        hidden_size=hidden_size,
+        residual_width=residual_width,
+        hc_count=hc_count,
+        linear_num_value_heads=2,
+        num_experts_per_tok=2,
+    )
+    dec.weights = SimpleNamespace(steering=sidecar)
+    dec.tokens = tokens
+    dec.half_tokens = half
+    dec.shard_tokens = shard_tokens
+    dec.shard_offset_a = shard_offset_a
+    dec.shard_offset_b = shard_offset_b
+    dec.shard_rows_a = torch.arange(shard_offset_a, shard_offset_a + shard_tokens, dtype=torch.int64)
+    dec.shard_rows_b = torch.arange(shard_offset_b, shard_offset_b + shard_tokens, dtype=torch.int64)
+    dec.row_shard_dma = row_shard_dma
+    dec.pipelined_prefill = pipelined_prefill
+    dec.last_layer_single_row_tail = last_layer_single_row_tail
+    dec.sample = True
+    dec._single_row_final_mixer = last_layer_single_row_tail
+    dec._single_row_residual = False
+    dec._tiered_moe = None
+    dec.embedding_injection = None
+    dec.record_layout = None
+    dec.context_capture = None
+    dec.context_capture_reduce = None
+    dec.context_layers = ()
+    dec.sharded_context_layers = ()
+    dec.capture_mixed_input = False
+    dec.layer_outputs = None
+    dec.residual_output = None
+    dec.reductions = ()
+    dec.ple = SimpleNamespace(
+        publish_lookahead=lambda ple_meta: None,
+        embedding_lookup=SimpleNamespace(publish=lambda ple_meta: None),
+        add_to_residual=lambda res, ple_meta, parts=None: (res, None),
+    )
+    dec.embedding = lambda *, token_ids, num_rows: torch.ones((tokens, hidden_size), dtype=torch.bfloat16)
+    dec.final_mixer = _FakeHC()
+    dec.scoring = None
+    dec.state = SimpleNamespace(finish_runtime=lambda rt, h, r: h)
+    dec.lm_head = lambda s: s
+    dec.sampler = None
+    dec.layers = [
+        (_FakeHC(has_combine_mix), _FakeGDN(), _FakeHC(), _FakeMoE()),
+        (_FakeHC(has_combine_mix), _FakeGDN(), _FakeHC(), _FakeMoE()),
+        (_FakeHC(has_combine_mix), _FakeGDN(), _FakeHC(), _FakeMoE()),
+        (_FakeHC(has_combine_mix), _FakeQSA(qsa_row_gather), _FakeHC(), _FakeMoE()),
+    ]
+    dec._tail_pack_cols = hidden_size + residual_width + hc_count
+    dec._tail_reductions = (_FakeCR(), _FakeCR())
+    dec.row_shard_att_pack = tuple(SimpleNamespace(mode="bf16") for _ in dec.layers)
+    dec.row_shard_ffn_pack = tuple("bf16" for _ in dec.layers)
+    dec._prepare_ffn_shard = lambda moe, mixed_shard: mixed_shard
+    dec._run_ffn_gathered = lambda moe, packed_full: torch.zeros((packed_full.shape[0], hidden_size), dtype=torch.bfloat16)
+    dec.final_res_gather_a = _FakeCR(rows_out=half)
+    dec.final_res_gather_b = _FakeCR(rows_out=half)
+    dec.final_row_reduce = None
+    dec.final_hidden_gather_a = _FakeCR(rows_out=half)
+    dec.final_hidden_gather_b = _FakeCR(rows_out=half)
+
+    if row_shard_dma:
+        local_slice_a = dec.shard_rows_a
+        local_slice_b = dec.shard_rows_b - half
+        dec.pipelined_reductions = [
+            (_FakeCR(), _FakeCR(), _FakeCR(), _FakeCR()),
+            *(
+                (
+                    _FakeCR(rows_out=half),
+                    _FakeCR(rows_out=half),
+                    _FakeCR(slice_indices=local_slice_a),
+                    _FakeCR(slice_indices=local_slice_b),
+                    _FakeCR(rows_out=half),
+                    _FakeCR(rows_out=half),
+                    _FakeCR(slice_indices=local_slice_a),
+                    _FakeCR(slice_indices=local_slice_b),
+                )
+                for _ in range(1, len(dec.layers))
+            ),
+        ]
+    elif pipelined_prefill:
+        dec.pipelined_reductions = [(_FakeCR(), _FakeCR(), _FakeCR(), _FakeCR()) for _ in dec.layers]
+    else:
+        dec.pipelined_reductions = ()
+    return dec
+
+
+def _make_qwen38_runtime(
+    *,
+    tokens: int = 8,
+    live_tokens: int = 6,
+    request_ids: list[int] | None = None,
+    steering_scales: list[float] | None = None,
+):
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata
+
+    req = torch.tensor(
+        request_ids if request_ids is not None else [0, 0, 1, 1, 2, 2, 3, 3],
+        dtype=torch.int64,
+    )
+    pos = torch.tensor(
+        [i if i < live_tokens else -1 for i in range(tokens)],
+        dtype=torch.int64,
+    )
+    gdn = DeltaMetadata(
+        query_start_loc=torch.tensor([0, live_tokens], dtype=torch.int32),
+        convolution_slots=torch.tensor([0], dtype=torch.int32),
+        fresh=torch.tensor([1], dtype=torch.int32),
+        accepted_tokens=torch.tensor([0], dtype=torch.int32),
+        state_indices=torch.tensor([0], dtype=torch.int32),
+        initial_state_indices=torch.tensor([0], dtype=torch.int32),
+        final_state_indices=torch.tensor([0], dtype=torch.int32),
+        checkpoint_state_indices=torch.tensor([0], dtype=torch.int32),
+        checkpoint_offsets=torch.tensor([0], dtype=torch.int32),
+        num_seqs=torch.tensor([1], dtype=torch.int32),
+        num_tokens=torch.tensor([live_tokens], dtype=torch.int32),
+    )
+    qsa = QSAMetadata.allocate(tokens=tokens, batch=1, context=64, device=torch.device("cpu"))
+    qsa.query_positions.copy_(pos)
+    qsa.rope_positions.copy_(pos[:, None])
+    qsa.request_ids.copy_(req)
+    qsa.query_start_loc.copy_(torch.tensor([0, live_tokens], dtype=torch.int32))
+    qsa.sequence_lengths.fill_(live_tokens)
+    qsa.is_prefilling.fill_(True)
+    inputs = (
+        None
+        if steering_scales is None
+        else SimpleNamespace(steering_scales=torch.tensor(steering_scales, dtype=torch.float32))
+    )
+    return SimpleNamespace(
+        ple=SimpleNamespace(token_ids=torch.arange(tokens, dtype=torch.int64)),
+        gdn=gdn,
+        qsa=qsa,
+        inputs=inputs,
+        capture_metadata=None,
+    )
+
+
+@pytest.mark.parametrize("has_combine_mix", [False, True])
+@pytest.mark.parametrize("single_row_tail", [False, True])
+def test_qwen38_decoder_call_applies_steering_and_validates_scales(
+    monkeypatch: pytest.MonkeyPatch,
+    has_combine_mix: bool,
+    single_row_tail: bool,
+) -> None:
+    """Qwen3.8 PreparedDecoder.__call__ enforces steering_scales and steers normal + single-row tail paths."""
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+
+    dec = _make_qwen38_decoder_stub(
+        steered_layers=(0, 1, 3),
+        has_combine_mix=has_combine_mix,
+        last_layer_single_row_tail=single_row_tail,
+    )
+
+    # Missing inputs or missing steering_scales fails closed before layer execution.
+    with pytest.raises(ValueError, match="steering-enabled Qwen decoder requires submission-row steering_scales"):
+        dec(_make_qwen38_runtime(steering_scales=None))
+    missing_attr_rt = _make_qwen38_runtime(steering_scales=[0.25, 0.5, 0.75, 1.0])
+    missing_attr_rt.inputs = SimpleNamespace(steering_scales=None)
+    with pytest.raises(ValueError, match="steering-enabled Qwen decoder requires submission-row steering_scales"):
+        dec(missing_attr_rt)
+
+    recorded: list[tuple[int, list[float], torch.Tensor]] = []
+    orig_steer = qwen_decoder.steer_attention
+
+    def spy_steer(output, layer_steering, token_scale):
+        steered = orig_steer(output, layer_steering, token_scale)
+        layer_idx = next(idx for idx, val in dec.weights.steering.layers.items() if val is layer_steering)
+        recorded.append((layer_idx, token_scale.squeeze(1).tolist(), steered))
+        return steered
+
+    monkeypatch.setattr(qwen_decoder, "steer_attention", spy_steer)
+    rt = _make_qwen38_runtime(live_tokens=5, steering_scales=[0.2, 0.4, 0.6, 0.8])
+    dec(rt)
+
+    expected_full = [0.2, 0.2, 0.4, 0.4, 0.6, 0.0, 0.0, 0.0]
+    assert [idx for idx, _, _ in recorded] == [0, 1, 3]
+    assert recorded[0][1] == pytest.approx(expected_full)
+    assert recorded[1][1] == pytest.approx(expected_full)
+    # Layer 3 is the last layer: single-row tail slices token_scale at last_idx = live_tokens - 1 = 4.
+    expected_l3 = [expected_full[4]] if single_row_tail else expected_full
+    assert recorded[2][1] == pytest.approx(expected_l3)
+    # Real steer_attention numerically removes 0.5 * s along basis rows 0 and 1 (from 1.0 -> 1.0 - 0.5*s).
+    for _, scales, steered in recorded:
+        for row_idx, s in enumerate(scales):
+            assert steered[row_idx, 0].item() == pytest.approx(1.0 - 0.5 * s, abs=1e-2)
+            assert steered[row_idx, 2].item() == pytest.approx(1.0, abs=1e-2)
+
+
+@pytest.mark.parametrize("single_row_tail", [False, True])
+def test_qwen38_decoder_run_pipelined_applies_steering_and_single_row_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    single_row_tail: bool,
+) -> None:
+    """Qwen3.8 _run_pipelined aligns token_scale[:h], token_scale[h:], and last_idx single-row tail."""
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+
+    dec = _make_qwen38_decoder_stub(
+        steered_layers=(0, 1, 3),
+        pipelined_prefill=True,
+        last_layer_single_row_tail=single_row_tail,
+    )
+    recorded: list[tuple[int, list[float]]] = []
+    orig_steer = qwen_decoder.steer_attention
+
+    def spy_steer(output, layer_steering, token_scale):
+        layer_idx = next(idx for idx, val in dec.weights.steering.layers.items() if val is layer_steering)
+        recorded.append((layer_idx, token_scale.squeeze(1).tolist()))
+        return orig_steer(output, layer_steering, token_scale)
+
+    monkeypatch.setattr(qwen_decoder, "steer_attention", spy_steer)
+    rt = _make_qwen38_runtime(live_tokens=6, steering_scales=[0.1, 0.3, 0.5, 0.9])
+    dec(rt)
+
+    expected_full = [0.1, 0.1, 0.3, 0.3, 0.5, 0.5, 0.0, 0.0]
+    expected = [
+        (0, expected_full[:4]),
+        (0, expected_full[4:]),
+        (1, expected_full[:4]),
+        (1, expected_full[4:]),
+    ]
+    if single_row_tail:
+        expected.append((3, [expected_full[5]]))
+    else:
+        expected.extend([(3, expected_full[:4]), (3, expected_full[4:])])
+    assert [idx for idx, _ in recorded] == [idx for idx, _ in expected]
+    for (_, got), (_, want) in zip(recorded, expected, strict=True):
+        assert got == pytest.approx(want)
+
+
+@pytest.mark.parametrize("qsa_row_gather", [False, True])
+@pytest.mark.parametrize("single_row_tail", [False, True])
+def test_qwen38_decoder_run_row_shard_dma_applies_steering_across_all_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    qsa_row_gather: bool,
+    single_row_tail: bool,
+) -> None:
+    """Qwen3.8 _run_row_shard_dma aligns layer-0 halves, sharded GDN/QSA scale_a/scale_b, and single-row tail."""
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+
+    dec = _make_qwen38_decoder_stub(
+        steered_layers=(0, 1, 3),
+        row_shard_dma=True,
+        qsa_row_gather=qsa_row_gather,
+        last_layer_single_row_tail=single_row_tail,
+    )
+    recorded: list[tuple[int, list[float]]] = []
+    orig_steer = qwen_decoder.steer_attention
+
+    def spy_steer(output, layer_steering, token_scale):
+        layer_idx = next(idx for idx, val in dec.weights.steering.layers.items() if val is layer_steering)
+        recorded.append((layer_idx, token_scale.squeeze(1).tolist()))
+        return orig_steer(output, layer_steering, token_scale)
+
+    monkeypatch.setattr(qwen_decoder, "steer_attention", spy_steer)
+    rt = _make_qwen38_runtime(
+        live_tokens=7,
+        request_ids=[0, 1, 2, 3, 4, 5, 6, 7],
+        steering_scales=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+    )
+    dec(rt)
+
+    expected_full = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.0]
+    # shard_rows_a = [1, 2] -> [0.2, 0.3]; shard_rows_b = [5, 6] -> [0.6, 0.7]
+    expected_scale_a = [expected_full[1], expected_full[2]]
+    expected_scale_b = [expected_full[5], expected_full[6]]
+    expected = [
+        (0, expected_full[:4]),
+        (0, expected_full[4:]),
+        (1, expected_scale_a),
+        (1, expected_scale_b),
+    ]
+    if single_row_tail:
+        # last_idx = live_tokens - 1 = 6
+        expected.append((3, [expected_full[6]]))
+    else:
+        expected.extend([(3, expected_scale_a), (3, expected_scale_b)])
+    assert [idx for idx, _ in recorded] == [idx for idx, _ in expected]
+    for (_, got), (_, want) in zip(recorded, expected, strict=True):
+        assert got == pytest.approx(want)
+
+
+def test_qwen38_staged_compilation_disabled_when_steering_active() -> None:
+    """Qwen3.8 per-layer staged compilation falls back to monolithic PreparedDecoder when steering is active."""
+    from hyperflare_recipes.recipes.qwen38.staged import (
+        _decoder_can_stage,
+        build_decoder_stages,
+        build_speculative_stages,
+    )
+
+    unsteered = _make_qwen38_decoder_stub(steered_layers=(0,))
+    unsteered.weights = SimpleNamespace(steering=None)
+    unsteered._functional_requested = True
+    unsteered.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
+    assert _decoder_can_stage(unsteered) is True
+
+    steered = _make_qwen38_decoder_stub(steered_layers=(0,))
+    steered._functional_requested = True
+    steered.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
+    assert steered.weights.steering is not None
+    assert _decoder_can_stage(steered) is False
+    assert build_decoder_stages(steered) is None
+    assert build_speculative_stages(SimpleNamespace(decoder=steered, state=steered.state)) is None
+
+    # Fail closed instead of silently bypassing steering if weights.steering attribute is absent.
+    malformed = _make_qwen38_decoder_stub(steered_layers=(0,))
+    malformed.weights = SimpleNamespace()
+    malformed._functional_requested = True
+    malformed.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
+    with pytest.raises(AttributeError):
+        _decoder_can_stage(malformed)
