@@ -20,18 +20,19 @@ WORLD, ROWS, TOPK, MAXIMUM = 16, 4096, 2048, 16384
 
 
 def configure(checkpoint, path):
+    from hyperflare_recipes.recipes import recipes
     from ignition.cli.config import Configuration
     from ignition.cli.environment import apply
-    from ignition.cli.preparation import Host, resolve_model, tuning_effort
+    from ignition.cli.preparation import Host, resolve_model
 
     configuration = Configuration.load(path)
-    model, gpus = resolve_model(configuration, str(checkpoint)), Host.discover().gpus
+    model, gpus = resolve_model(configuration, str(checkpoint), recipes=recipes()), Host.discover().gpus
     if model.recipe.name != "kimi31" or len(gpus) != WORLD:
         raise ValueError("the qualifier requires Kimi K3.1 and sixteen assigned GPUs")
     apply(configuration, gpus, model.recipe.b12x_environment)
     return dict(recipe=model.recipe.name, checkpoint=str(checkpoint), config=str(configuration.path),
         b12x={key: value for key, value in os.environ.items() if key.startswith("B12X_")},
-        autotune_effort=tuning_effort(configuration), gpu_uuids=[gpu.uuid for gpu in gpus])
+        autotune_effort=configuration.get("preparation.autotune_effort").value, gpu_uuids=[gpu.uuid for gpu in gpus])
 
 
 def load_weights(checkpoint, layer, device):

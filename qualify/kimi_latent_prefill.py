@@ -24,12 +24,13 @@ def configure_environment(checkpoint, configuration_path, gpus):
     """Apply the checkpoint recipe before any b12x module is imported."""
     if any(name == 'b12x' or name.startswith(('b12x.', 'flashinfer.experimental.b12x')) for name in sys.modules):
         raise RuntimeError('configure the qualifier before importing b12x')
+    from hyperflare_recipes.recipes import recipes
     from ignition.cli.config import Configuration
     from ignition.cli.environment import apply
-    from ignition.cli.preparation import resolve_model, tuning_effort
+    from ignition.cli.preparation import resolve_model
 
     configuration = Configuration.load(configuration_path)
-    model = resolve_model(configuration, str(checkpoint))
+    model = resolve_model(configuration, str(checkpoint), recipes=recipes())
     if model.recipe.name != 'kimi31':
         raise ValueError('latent projection qualification requires a Kimi K3.1 checkpoint')
     apply(configuration, gpus, model.recipe.b12x_environment)
@@ -37,7 +38,7 @@ def configure_environment(checkpoint, configuration_path, gpus):
         recipe_b12x=dict(model.recipe.b12x_environment),
         effective_b12x={name: value for name, value in sorted(os.environ.items()) if name.startswith('B12X_')},
         gpu_uuids=[gpu.uuid for gpu in gpus],
-        autotune_effort=tuning_effort(configuration))
+        autotune_effort=configuration.get('preparation.autotune_effort').value)
 
 
 def projection_errors(actual, reference):
