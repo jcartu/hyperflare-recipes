@@ -426,12 +426,13 @@
     Close when TP3 and TP6 compiled-layer replay and signed serving pass
     validation with padded rows.
 
-[ ] Narrow packed speculative proposal and target widths to
-    `min(draft_tokens, packed_tokens - 1)` in `minimax_m3`
-    (`hyperflare_recipes/recipes/minimax_m3/bootstrap.py` and `draft.py`).
-    Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
-    rejected by pre-sliced draft logit indexing until selector-aware slicing
-    is implemented and qualified on MiniMax M3 checkpoints.
+[ ] Qualify narrowed packed speculative proposal and target widths
+    (`min(draft_tokens, packed_tokens - 1)`) and selector-aware
+    `round_combined_logits` pre-sliced draft logits on full TP4 MiniMax M3
+    exported-core serving. Selector-aware slicing, shared draft backbones,
+    and narrowed packed catalog preparation are implemented and verified in
+    CPU and single-GPU SM120 CUDA tests; close after matched TP4 checkpoint
+    export and native serving validation complete.
 
 [ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
     SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`

@@ -156,6 +156,12 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
 
+def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
+    if batch < 1 or packed_tokens <= batch or max_drafts < 1:
+        raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
+    return min(max_drafts, packed_tokens - 1)
+
+
 def _verification_variants(shapes, selected):
     for batch, width in sorted(shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
         kinds = ("speculative",)
@@ -163,6 +169,85 @@ def _verification_variants(shapes, selected):
             name = f"{kind}{batch}x{width}"
             if selected is None or name in selected:
                 yield name, kind, batch, width
+
+
+def _prepare_speculation_catalog(config, owner_for, *, add, buffers, confidence, forward_inputs, selected=None):
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+    shapes = config.speculative_shapes
+    packed_shapes = config.packed_speculative_shapes
+    draft_depth = max(config.speculative_widths) - 1 if config.dspark else 0
+    for name, kind, batch, width in _verification_variants(shapes, selected):
+        target = PreparedParallelDraftRound(
+            owner_for(), batch, width, name, generate_proposals=kind == "speculative"
+        )
+        target.prepare()
+        add(name, target, kind, batch, width, forward_inputs, True)
+    if not packed_shapes:
+        return
+    from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+
+    packed_inputs = tuple(field for field in forward_inputs if field != "query_lengths")
+    packed_inputs += ("speculative_prefix_limits",)
+    logical_width = max(config.speculative_widths)
+    ordered_packed = []
+    for batch, packed_tokens in sorted(packed_shapes, key=lambda shape: (shape[1], shape[0]), reverse=True):
+        eff_drafts = _packed_proposal_depth(batch, packed_tokens, draft_depth)
+        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        if selected is not None and name not in selected:
+            continue
+        ordered_packed.append((batch, packed_tokens, eff_drafts, name))
+    proposals = {}
+    packed_batches = sorted({batch for batch, _, _, _ in ordered_packed}, reverse=True)
+    for batch in packed_batches:
+        depths = sorted(
+            {eff_drafts for b, _, eff_drafts, _ in ordered_packed if b == batch},
+            reverse=True,
+        )
+        widest = depths[0]
+        widest_name = f"proposal{batch}x{widest + 1}"
+        source = PreparedParallelDraftRound(owner_for(), batch, widest + 1, widest_name, proposal_only=True)
+        source.prepare()
+        proposals[(batch, widest)] = source
+        backbone = getattr(source, "draft", None)
+        for eff_drafts in depths[1:]:
+            proposal_name = f"proposal{batch}x{eff_drafts + 1}"
+            narrower = PreparedParallelDraftRound(
+                owner_for(), batch, eff_drafts + 1, proposal_name, proposal_only=True, draft_backbone=backbone
+            )
+            narrower.prepare()
+            proposals[(batch, eff_drafts)] = narrower
+    for batch, packed_tokens, eff_drafts, name in ordered_packed:
+        eff_width = eff_drafts + 1
+        target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
+        target = PreparedParallelDraftRound(
+            owner_for(),
+            batch,
+            eff_width,
+            target_name,
+            generate_proposals=False,
+            target_token_capacity=packed_tokens,
+            reported_verification_width=logical_width,
+        )
+        target.prepare()
+        forward = PreparedPackedSpeculativeRound(
+            proposals[(batch, eff_drafts)],
+            target,
+            buffers["speculative_prefix_limits"],
+            confidence.device_view,
+            name=name,
+        )
+        add(
+            name,
+            forward,
+            "speculative",
+            batch,
+            logical_width,
+            packed_inputs,
+            True,
+            packed_tokens=packed_tokens,
+            draft_tokens=eff_drafts,
+        )
 
 
 @torch.no_grad()
@@ -312,8 +397,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     patches = PATCH_CAPACITIES if config.vision else ()
     count = (len(modes) * (len(prefills) + len(terminal_capacities) + 4 * len(batches))
              + (len(batches) if False in modes else 0) + len(patches)
-             + (len(shapes) + len(packed_shapes) + (2 * len(batches) if draft_depth and not packed_shapes else 0)
-                if config.dspark else 0))
+             + (len(shapes) + len(packed_shapes) if config.dspark else 0))
     selected = (None if config.diagnostic_graphs is None
                 else set(config.diagnostic_graphs) | set(config.diagnostic_support_graphs))
     if selected is not None and not selected:
@@ -359,7 +443,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and config.vision else ())), enabled)
         if speculation is not None:
             from copy import copy
-            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
             from .draft import PreparedContext, PreparedDraft, PreparedMarkov
 
             def owner_for():
@@ -373,36 +456,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     markov=partial(PreparedMarkov))
                 return owner
 
-            proposals = {}
-            for batch in reversed(batches) if draft_depth else ():
-                name = f"proposal{batch}x{draft_depth + 1}"
-                if not packed_shapes and selected is not None and name not in selected:
-                    continue
-                source = PreparedParallelDraftRound(owner_for(), batch, draft_depth + 1, name,
-                    proposal_only=True)
-                source.prepare()
-                proposals[batch] = source
-            for name, kind, batch, width in _verification_variants(shapes, selected):
-                target = PreparedParallelDraftRound(owner_for(), batch, width, name,
-                    generate_proposals=kind == "speculative")
-                target.prepare()
-                forward = target
-                add(name, forward, kind, batch, width, forward_inputs, True)
-            if packed_shapes:
-                from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
-
-                packed_inputs = tuple(field for field in forward_inputs if field != "query_lengths")
-                packed_inputs += ("speculative_prefix_limits",)
-                width = max(config.speculative_widths)
-                for batch, packed_tokens in sorted(packed_shapes, key=lambda shape: (shape[1], shape[0]), reverse=True):
-                    name = f"packed-speculative{batch}x{width}-drafts{draft_depth}-tokens{packed_tokens}"
-                    target = PreparedParallelDraftRound(owner_for(), batch, width, name + ".target",
-                        generate_proposals=False, target_token_capacity=packed_tokens)
-                    target.prepare()
-                    forward = PreparedPackedSpeculativeRound(proposals[batch], target,
-                        buffers["speculative_prefix_limits"], confidence.device_view, name=name)
-                    add(name, forward, "speculative", batch, width, packed_inputs, True,
-                        packed_tokens=packed_tokens, draft_tokens=draft_depth)
+            _prepare_speculation_catalog(
+                config,
+                owner_for,
+                add=add,
+                buffers=buffers,
+                confidence=confidence,
+                forward_inputs=forward_inputs,
+                selected=selected,
+            )
         for capacity in reversed(patches):
             if selected is not None and f"vision{capacity}" not in selected:
                 continue

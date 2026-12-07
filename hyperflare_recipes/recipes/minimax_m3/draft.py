@@ -22,6 +22,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_zeros, persistent_copy
+from ignition.preparation.tuning import register_finalizer
 
 from .config import ModelConfig
 from .decoder import projection
@@ -397,50 +398,120 @@ class _MLP(torch.nn.Module):
         return self.reduce(self.mlp(hidden_states))
 
 
+class RoundCombinedLogitsSelector:
+    """Position-invariant selector that rounds combined draft + Markov logits to BF16."""
+
+    def apply(self, logits, predecessor, position, selector_features=None):
+        del predecessor, position, selector_features
+        return logits.to(torch.bfloat16).to(logits.dtype)
+
+
+round_combined_logits = RoundCombinedLogitsSelector()
+
+
 class PreparedDraft:
+    logit_pre_sliced = False
+    selector_pre_sliced = False
+    head_hidden_pre_sliced = False
+
     def __init__(self, weights, scratch, metadata, pool, *, block, runtime, vocabulary_runtime,
-                 embedding_runtime, coordinator, session, name, workspace):
+                 embedding_runtime, coordinator, session, name, workspace,
+                 logit_slice=None, backbone=None):
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         d, draft = weights.config.draft, weights.draft
         if block != d.block_size:
             raise ValueError("MiniMax M3 DSpark requires all seven query positions")
-        self.embedding = PreparedShardedEmbedding(draft.embedding, metadata.token_ids, scratch.local_embedding,
-            scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
-            name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
-        self.layers = []
-        for index, layer_weights in enumerate(draft.layers):
-            layer = MiniMaxM3VLDecoderLayer.__new__(MiniMaxM3VLDecoderLayer)
-            torch.nn.Module.__init__(layer)
-            layer.self_attn = _Attention(index, layer_weights, weights.config, weights.shard, scratch,
-                metadata, pool, block=block, runtime=runtime, coordinator=coordinator, session=session,
-                name=f"{name}.layer{index}.attention", workspace=workspace)
-            layer.mlp = _MLP(layer_weights.mlp, weights.config, scratch, runtime=runtime, coordinator=coordinator,
-                session=session, name=f"{name}.layer{index}.mlp", workspace=workspace)
-            layer.input_layernorm = canonical_norm(layer_weights.input_norm, d.text["rms_norm_eps"])
-            layer.post_attention_layernorm = canonical_norm(layer_weights.post_attention_norm, d.text["rms_norm_eps"])
-            self.layers.append(layer.eval())
-        self.norm = canonical_norm(draft.norm, d.text["rms_norm_eps"])
-        self.head_hidden = scratch.hidden
-        self.logit_shape, self.logit_dtype = tuple(scratch.logits.shape), scratch.logits.dtype
+        self.block = block
+        self.device = scratch.hidden.device
+        self._pool_id = id(pool)
+        self._session_id = id(session)
+        self.head_hidden_shape = tuple(scratch.hidden.shape)
+        if backbone is not None:
+            if (not isinstance(backbone, PreparedDraft)
+                    or getattr(backbone, "head_hidden_shape", None) != self.head_hidden_shape
+                    or getattr(backbone, "weights", None) is not weights
+                    or getattr(backbone, "block", None) != block
+                    or getattr(backbone, "device", None) != self.device
+                    or getattr(backbone, "_pool_id", None) != self._pool_id
+                    or getattr(backbone, "_session_id", None) != self._session_id):
+                raise ValueError("draft backbone geometry must match caller scratch, weights, pool, and session")
+            self.embedding = backbone.embedding
+            self.layers = backbone.layers
+            self.norm = backbone.norm
+        else:
+            self.embedding = PreparedShardedEmbedding(draft.embedding, metadata.token_ids, scratch.local_embedding,
+                scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
+                name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+            layers = []
+            for index, layer_weights in enumerate(draft.layers):
+                layer = MiniMaxM3VLDecoderLayer.__new__(MiniMaxM3VLDecoderLayer)
+                torch.nn.Module.__init__(layer)
+                layer.self_attn = _Attention(index, layer_weights, weights.config, weights.shard, scratch,
+                    metadata, pool, block=block, runtime=runtime, coordinator=coordinator, session=session,
+                    name=f"{name}.layer{index}.attention", workspace=workspace)
+                layer.mlp = _MLP(layer_weights.mlp, weights.config, scratch, runtime=runtime, coordinator=coordinator,
+                    session=session, name=f"{name}.layer{index}.mlp", workspace=workspace)
+                layer.input_layernorm = canonical_norm(layer_weights.input_norm, d.text["rms_norm_eps"])
+                layer.post_attention_layernorm = canonical_norm(layer_weights.post_attention_norm, d.text["rms_norm_eps"])
+                layers.append(layer.eval())
+            self.layers = tuple(layers)
+            self.norm = canonical_norm(draft.norm, d.text["rms_norm_eps"])
+        if logit_slice is not None:
+            rows = metadata.starts.numel()
+            if (rows <= 0 or metadata.positions.numel() != rows * block
+                    or metadata.sample_indices.numel() != rows * block
+                    or scratch.hidden.shape[0] != rows * block):
+                raise ValueError(
+                    "draft logit_slice requires metadata positions, sample_indices, and scratch rows matching batch * block"
+                )
+            if (not isinstance(logit_slice, tuple) or len(logit_slice) != 2
+                    or type(logit_slice[0]) is not int or type(logit_slice[1]) is not int):
+                raise ValueError("draft logit_slice must be an integer (start, stop) pair")
+            start, stop = logit_slice
+            if not (0 <= start < stop <= block):
+                raise ValueError(f"draft logit_slice {(start, stop)} must satisfy 0 <= start < stop <= {block}")
+            head_rows = rows * (stop - start)
+            self.logit_slice = (start, stop)
+            self.logit_pre_sliced = True
+            self.selector_pre_sliced = True
+            self.head_hidden_pre_sliced = True
+            head_in = scratch.hidden[:head_rows]
+            head_local = scratch.local_logits[:head_rows]
+            head_out = scratch.logits[:head_rows]
+        else:
+            self.logit_slice = None
+            self.logit_pre_sliced = False
+            self.selector_pre_sliced = False
+            self.head_hidden_pre_sliced = False
+            head_in = scratch.hidden
+            head_local = scratch.local_logits
+            head_out = scratch.logits
+        self.head_hidden = head_in
+        self.logit_shape, self.logit_dtype = tuple(head_out.shape), head_out.dtype
+        self.local_logit_shape, self.local_logit_dtype = tuple(head_local.shape), head_local.dtype
         self.selector = round_combined_logits
-        self.head = PreparedVocabularyProjection(scratch.hidden, draft.head, scratch.local_logits, scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",  workspace=workspace).functional(session=session)
+        self.head = PreparedVocabularyProjection(head_in, draft.head, head_local, head_out,
+            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", workspace=workspace).functional(session=session)
+        register_finalizer(session, self.release_outputs)
 
     def __call__(self, metadata):
         hidden = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         for layer in self.layers:
             hidden = layer(hidden, metadata=metadata)
-        normalized = self.norm(hidden[metadata.sample_indices])
-        return self.head(normalized), normalized
+        batch = metadata.starts.numel()
+        indices = metadata.sample_indices
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            indices = indices.view(batch, self.block)[:, start:stop].reshape(-1)
+        sampled = hidden[indices]
+        normalized = self.norm(sampled)
+        features = {"head_hidden": normalized.view(batch, -1, normalized.shape[-1])}
+        return self.head(normalized), None, features
 
     def release_outputs(self):
         self.scratch = self.metadata = self.head_hidden = None
         for layer in self.layers:
             layer.self_attn.s = layer.self_attn.m = layer.self_attn.key = layer.self_attn.value = layer.self_attn.lengths = None
-
-
-def round_combined_logits(logits, preceding_tokens, position):
-    logits.copy_(logits.to(torch.bfloat16))
 
 
 class PreparedMarkov:
