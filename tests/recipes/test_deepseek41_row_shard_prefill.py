@@ -1689,7 +1689,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
     attn._project_q_b_with_rope = lambda ql, ang, encoded_bases=None: attn_events.append("q_b") or ql
 
     class FakeWinGather:
-        def start(self, wv):
+        def start(self, wv, *, anchors=()):
             attn_events.append("win_start")
             return ("pending_win", wv)
 
@@ -1732,7 +1732,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
     comp.project_values = lambda src: comp_events.append("proj_values") or torch.ones((2, 512), dtype=torch.float32)
 
     class FakeGatesGather:
-        def start(self, g):
+        def start(self, g, *, anchors=()):
             comp_events.append("gates_start")
             return ("pending_gates", g)
 

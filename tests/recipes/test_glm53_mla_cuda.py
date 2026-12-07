@@ -342,6 +342,11 @@ def test_cp_prefill_query_reuse_matches_separate_values_across_slices(model_weig
                     expand = projection(attended.transpose(0, 1), expand_weights,
                         s.expanded[start:end].transpose(0, 1), major="k", session=session, name=name + ".expand")
                     op.slices.append((start, end, absorb, attention, expand))
+                op.context_gather.functional(session=session)
+                for _, _, absorb, attention, expand in op.slices:
+                    absorb.functional(session=session)
+                    attention.functional(session=session)
+                    expand.functional(session=session)
                 operations[key] = op
         session.tune()
         for key, op in operations.items():

@@ -12,7 +12,7 @@ import torch
 
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter
 from hyperflare_recipes.components.compressor_overlap import ConcurrentGatedCompression
-from hyperflare_recipes.components.fp8_indexer import _write_keys
+from hyperflare_recipes.components.fp8_indexer import write_fp8_index_keys
 from hyperflare_recipes.components.gated_compression import PreparedGatedCompressor, pool_gated
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
@@ -103,9 +103,10 @@ class CompressionForward:
             if ordinal == 0:
                 self.writer(normalized, self.slots)
             else:
-                torch.library.wrap_triton(_write_keys)[(self.source.shape[0],)](
-                    normalized, self.indexer.cache.view(torch.float8_e4m3fn), self.indexer.cache.view(torch.float32),
-                    self.slots, self.indexer.cache.stride(0), num_warps=4)
+                write_fp8_index_keys(
+                    normalized, self.slots, self.indexer.cache,
+                    hadamard=getattr(self.indexer, "hadamard", True),
+                    power_of_two=getattr(self.indexer, "key_power_of_two", True))
             compressed.extend((pooled, normalized))
             offset += 2 * width
         compressed.append(self.head(self.source))

@@ -15,6 +15,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     mxfp8_bases_from_byte_buffer,
     run_fused_swiglu_down,
 )
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import QuantizedProjection
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
@@ -301,7 +302,7 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source):
+    def start(self, source, *, anchors=()):
         if self.outputs is None:
             outputs = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.output_layouts]
@@ -317,11 +318,17 @@ class ConcurrentSharedExpert:
             _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                 self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,
                 self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers)
+            order_barrier(source, [outputs[2]])
+            for anchor in anchors:
+                order_barrier(anchor, [outputs[2]])
             return pending
         _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                             self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
                             self.round_silu, self.stream_handle, self.launch_order,
                             self.bound_encoded, self.encoding_offsets, self.quantizers)
+        order_barrier(source, [self.outputs[2]])
+        for anchor in anchors:
+            order_barrier(anchor, [self.outputs[2]])
 
     def finish(self, source, routed):
         from hyperflare_recipes.components.collectives import WeightedGroupSource

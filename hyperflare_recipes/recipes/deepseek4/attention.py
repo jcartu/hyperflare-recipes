@@ -577,7 +577,10 @@ class PreparedAttention:
                 angles=indices.angles[(True, self.ratio)])
         projected = self.qkv(source)
         query_low = self.qnorm(projected[:, :1024])
-        index_pending = self.concurrent_index.start(query_low) if self.concurrent_index is not None else None
+        index_pending = (
+            self.concurrent_index.start(query_low, anchors=(projected,))
+            if self.concurrent_index is not None else None
+        )
         window_values = self.kvnorm(projected[:, 1024:])
         query = self.qb(query_low).view(source.shape[0], self.heads, 512)
         angles = None if self.angles is None else indices.angles[(bool(self.ratio), 0)]

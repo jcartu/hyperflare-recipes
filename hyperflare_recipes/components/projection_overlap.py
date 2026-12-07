@@ -15,6 +15,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     run_encoded_dense_rope,
     run_quantized_dense_rope,
 )
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.rotary import _rotate_grouped
 from ignition.preparation.scratch import ScratchArena
@@ -328,7 +329,7 @@ class ConcurrentProjectionChain:
         self.projections = self.parallel_plans = self.encoded_projection = self.arena = self.workspace = None
         self.outputs = None
 
-    def start(self, source, *, encoded_bases=None):
+    def start(self, source, *, encoded_bases=None, anchors=()):
         if self.projections is None:
             outputs = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.output_layouts]
@@ -348,6 +349,9 @@ class ConcurrentProjectionChain:
                 _start(source, self.weights, self.scales, self.gains, self.activation_scales,
                        self.scale_kinds, self.input_indices, self.slice_starts,
                        outputs, workspace, self.plans, self.stream_handle)
+            order_barrier(source, [outputs[-1]])
+            for anchor in anchors:
+                order_barrier(anchor, [outputs[-1]])
             return source, outputs, workspace, encoded_bases
         if self.encoded_projection is not None:
             projection = self.encoded_projection
@@ -358,9 +362,15 @@ class ConcurrentProjectionChain:
                 _start_encoded(source, projection.parts[0], projection.parts[1], projection.output,
                     *projection.encoded_bases, self.workspace, projection.quantizer_plan.handle,
                     projection.plan.handle, self.stream_handle)
+            order_barrier(source, [projection.output])
+            for anchor in anchors:
+                order_barrier(anchor, [projection.output])
             return source
         _start(source, self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds,
                self.input_indices, self.slice_starts, self.outputs, self.workspace, self.plans, self.stream_handle)
+        order_barrier(source, [self.outputs[-1]])
+        for anchor in anchors:
+            order_barrier(anchor, [self.outputs[-1]])
         return source
 
     def finish(self, source, dependency):
@@ -731,7 +741,7 @@ class ConcurrentAttentionAux:
         self.q_b = self.index_query = self.index_weight = self.selectors = None
         self.parallel_plans = self.selector_plans = self.arena = self.workspace = self.q_workspace = None
 
-    def start(self, query_low, source, layer_angles, *, index_angles=None, encoded_bases=None):
+    def start(self, query_low, source, layer_angles, *, index_angles=None, encoded_bases=None, anchors=()):
         device = query_low.device
         q_out = torch.empty_strided(self.q_layout[0], self.q_layout[1], dtype=self.q_layout[2], device=device)
         workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=device)
@@ -753,6 +763,11 @@ class ConcurrentAttentionAux:
                 self.selector_handles, self.selector_starts, self.selector_ends,
                 workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
                 float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+            order_barrier(query_low, [q_out])
+            if source is not None:
+                order_barrier(source, [q_out])
+            for anchor in anchors:
+                order_barrier(anchor, [q_out])
             return (query_low, source, layer_angles, index_angles, encoded_bases,
                     q_out, iq_out, iw_out, packed_list, scales_list, workspace)
         if self.q_preencoded:
@@ -765,6 +780,11 @@ class ConcurrentAttentionAux:
             _start_attn_q_rope(query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
                                self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
                                workspace, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
+        order_barrier(query_low, [q_out])
+        if source is not None:
+            order_barrier(source, [q_out])
+        for anchor in anchors:
+            order_barrier(anchor, [q_out])
         return (query_low, layer_angles, encoded_bases, q_out, workspace)
 
     def finish_indexer(self, pending, dependency, *, global_dependency=None):

@@ -495,7 +495,7 @@ class PreparedCompressor:
                               m.state_rows, tuple(pending.values()))
             gates = self.project_gates(source)
             if getattr(self, "cr_gates_gather", None) is not None:
-                p_gates = self.cr_gates_gather.start(gates.view(torch.bfloat16))
+                p_gates = self.cr_gates_gather.start(gates.view(torch.bfloat16), anchors=(source,))
                 values = self.project_values(source)
                 gates = self.cr_gates_gather.finish(p_gates, values).view(torch.float32)
             else:
@@ -1566,17 +1566,24 @@ class PreparedAttention:
                 if self.concurrent_query.has_indexer
                 else None
             )
+            aux_anchor = (
+                projected
+                if (not self.fused_qkv_norm_rope and self.norm_quant is None)
+                else window_values
+            )
             pending = self.concurrent_query.start(
                 query_low, source, layer_angles,
                 index_angles=concurrent_index_angles,
-                encoded_bases=encoded_bases)
+                encoded_bases=encoded_bases,
+                anchors=(aux_anchor,))
         if not self.fused_qkv_norm_rope and not getattr(self, "norm_quant_fused_kv_rope", False):
             if self.window_norm is not None:
                 window_values = self.window_norm(projected[:, 1280:])
             self.angles.apply(window_values, layer_angles)
         p_win = None
         if getattr(self, "cr_window_gather", None) is not None and self.concurrent_query is None:
-            p_win = self.cr_window_gather.start(window_values)
+            win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
+            p_win = self.cr_window_gather.start(window_values, anchors=win_anchors)
         if self.concurrent_query is None:
             query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
         if p_win is not None:

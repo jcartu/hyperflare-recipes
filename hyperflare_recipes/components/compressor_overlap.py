@@ -9,9 +9,10 @@ import torch
 from b12x.attention import compressed_sparse_mla
 from b12x.preparation.types import plan_from_handle
 
-from hyperflare_recipes.components.fp8_indexer import _write_keys
+from hyperflare_recipes.components.fp8_indexer import write_fp8_index_keys
 from hyperflare_recipes.components.gated_compression import pool_gated
 from hyperflare_recipes.components.rotary import _rotate
+from hyperflare_recipes.components.collectives import order_barrier
 from ignition.preparation.tuning import register_finalizer
 
 
@@ -19,7 +20,8 @@ from ignition.preparation.tuning import register_finalizer
 def _start(source: torch.Tensor, weights: list[torch.Tensor], history: list[torch.Tensor],
            metadata: list[torch.Tensor], positions: torch.Tensor, frequencies: torch.Tensor, angles: torch.Tensor | None,
            slots: torch.Tensor, borrowed: list[torch.Tensor], outputs: list[torch.Tensor], caches: list[torch.Tensor],
-           plans: list[int], ratio: int, eps: float, stream: int) -> None:
+           plans: list[int], ratio: int, eps: float, stream: int,
+           index_hadamard: bool = True, index_key_power_of_two: bool = True) -> None:
     inputs = [source, *metadata, positions, slots]
     if angles is not None:
         inputs.append(angles)
@@ -52,16 +54,15 @@ def _start(source: torch.Tensor, weights: list[torch.Tensor], history: list[torc
                 compressed_sparse_mla.write_cache(normalized, caches[0], slots,
                     plan=plan_from_handle(plans[-1]))
             else:
-                torch.library.wrap_triton(_write_keys)[(normalized.shape[0],)](
-                    normalized, caches[1].view(torch.float8_e4m3fn), caches[1].view(torch.float32),
-                    slots, caches[1].stride(0), num_warps=4)
+                write_fp8_index_keys(normalized, slots, caches[1],
+                                     hadamard=index_hadamard, power_of_two=index_key_power_of_two)
         if len(caches) == 2:
             torch.ops.b12x.bf16_gemv_small_n_out(source, weights[-1], outputs[-1], plans[-2], None)
 
 
 @_start.register_fake
 def _start_fake(source, weights, history, metadata, positions, frequencies, angles, slots, borrowed, outputs, caches,
-                plans, ratio, eps, stream):
+                plans, ratio, eps, stream, index_hadamard=True, index_key_power_of_two=True):
     pass
 
 
@@ -102,8 +103,12 @@ class ConcurrentGatedCompression:
             self.plans.append(compressor.normalize.plan.handle)
             self.side_plans.append(compressor.normalize.plan)
         self.caches = [writer.cache]
+        self.index_hadamard = True
+        self.index_key_power_of_two = True
         if indexer is not None:
             self.caches.append(indexer.cache)
+            self.index_hadamard = getattr(indexer, "hadamard", True)
+            self.index_key_power_of_two = getattr(indexer, "key_power_of_two", True)
             self.weights.append(index_weight.weight)
             self.outputs.append(index_weight.output)
             self.plans.append(index_weight.plan.handle)
@@ -141,9 +146,13 @@ class ConcurrentGatedCompression:
         inputs = [source, *operands, positions, slots]
         if angles is not None:
             inputs.append(angles)
-        borrowed = [torch.empty_like(value) for value in inputs]
+        # Stage contiguous private copies without an empty_like FX edge from source (which would trigger
+        # a snapshot clone across the order_barrier below); _start copies into and reads these contiguously.
+        borrowed = [torch.empty(value.shape, dtype=value.dtype, device=value.device) for value in inputs]
         _start(source, self.weights, self.history, operands, positions, self.frequencies, angles,
-               slots, borrowed, outputs, self.caches, self.plans, self.ratio, self.eps, self.stream_handle)
+               slots, borrowed, outputs, self.caches, self.plans, self.ratio, self.eps, self.stream_handle,
+               getattr(self, "index_hadamard", True), getattr(self, "index_key_power_of_two", True))
+        order_barrier(source, [outputs[0]])
         return borrowed, outputs
 
     def finish(self, pending, dependencies):

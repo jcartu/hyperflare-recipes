@@ -35,7 +35,7 @@ class SharedExpertOverlap:
         self.launches, self.mlp = launches, mlp
         constructed.append(tuple(plan.name for plan in parallel_plans))
 
-    def start(self, source):
+    def start(self, source, *, anchors=()):
         self.launches.append("fork")
         return SimpleNamespace(source=source, gate=None)
 

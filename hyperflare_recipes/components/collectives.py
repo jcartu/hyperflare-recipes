@@ -991,7 +991,7 @@ class ConcurrentGatherShards:
         self.gather.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.gather.output
         if output is None:
@@ -1000,6 +1000,11 @@ class ConcurrentGatherShards:
         send = source.clone() if (clone and self.gather.concurrent_input is None) else source
         deps = list(dependencies)
         _start_gather_shards(send, output, deps, self.gather.handle, self.stream_handle)
+        # Do not barrier `source` directly: when `clone=True`, `source.clone()` is an ATen read
+        # preceding this op and mutating `source` would trigger a `flare::snapshot` copy in
+        # `_lower_storage`. Callers pass independent main-stream tensors via `anchors=()`.
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingGatherShards(send, output, deps)
 
     def finish(self, pending, dependency, *, dependencies=()):

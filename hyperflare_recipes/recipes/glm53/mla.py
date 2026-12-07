@@ -14,6 +14,7 @@ from b12x.attention import sparse_mla
 from b12x.gemm.blockscaled import NVFP4LinearWeight
 from flashinfer.triton.norm import rms_norm
 
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import (
     BatchedQuantizedProjection, BatchedUnquantizedProjection, QuantizedProjection, prepare_projection,
 )
@@ -821,6 +822,10 @@ class PreparedGlmMLA:
         chain_pending = None
         if chain is not None:
             chain_pending = chain.start(s.query_residual, s.query, s.absorbed_query, s.gathered)
+            # Anchor the auxiliary query-chain fork ahead of main-stream latent norm, cache write,
+            # and indexer stages so TorchInductor cannot sink start_glm_query_chain to its join.
+            order_barrier(s.projected_input, [s.absorbed_query])
+            order_barrier(s.query_residual, [s.absorbed_query])
             query = s.query
         else:
             query = p["q_b_proj"](s.query_residual).view(source.shape[0], self.heads, 256)
@@ -948,8 +953,6 @@ class PreparedGlmMLA:
 
     def write_and_gather_context(self, cache_payload_all, metadata):
         """Write full-chunk striped DCP caches and gather global C4 pools + latent slab on main stream."""
-        from hyperflare_recipes.components.collectives import order_barrier
-
         global_index_cache, end = self.write_and_gather_pools(cache_payload_all, metadata)
         order_barrier(end, [global_index_cache])
         slab = self.gather_slab(metadata, end)
