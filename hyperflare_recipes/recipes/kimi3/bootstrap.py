@@ -84,8 +84,22 @@ def _default_parameters() -> Kimi3Parameters:
     )
 
 
+def _effective_scale_compression(
+    configured: str | None, *, is_exl3: bool, offload_enabled: bool, shares_resident_slabs: bool
+) -> tuple[str | None, str | None]:
+    """Return ``(reported_encoding, tuning_encoding)`` for Kimi K3/K3.1 preparation.
+
+    EXL3 checkpoints carry no MXFP4 block scales and offload/shared-slab exports always
+    load native scales. Both therefore report ``None`` in memory reports while preserving
+    existing default tuning cache keys.
+    """
+    if is_exl3 or offload_enabled or shares_resident_slabs:
+        return None, "csf"
+    return configured, configured
+
+
 def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
-                           extra_fields=None):
+                           expert_scale_compression="csf", extra_fields=None):
     """Scope kernel selections to target geometry, independently of attached drafts.
 
     The target-only descriptor retains its empty draft field. Each operator's
@@ -100,6 +114,8 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
         value["online_mxfp8_scope"] = online_mxfp8_scope
     if context_parallel_size is not None and context_parallel_size != world_size:
         value["context_parallel_size"] = context_parallel_size
+    if expert_scale_compression != "csf":
+        value["expert_scale_compression"] = "native" if expert_scale_compression is None else expert_scale_compression
     if extra_fields:
         value.update(extra_fields)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -163,6 +179,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.row_shard_prefill
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -181,6 +201,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Kimi3Parameters):
             raise TypeError("Kimi PreparationConfig requires Kimi3Parameters")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Kimi expert scale compression must be None or 'csf'")
         if self.markov_head_quantization is not None and (
                 self.markov_head_quantization != "fp8" or self.speculative_method != "dspark"):
             raise ValueError("row-scaled FP8 Markov weights require the sliding-window DSpark method")
@@ -380,6 +402,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
+                                    expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     replicate_routers=replicate_routers)
@@ -560,10 +583,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         latent_runtimes = tuple(create_head_exchange(group, device, max_rows=rows, heads=shard.world_size,
                                                      head_dim=-(-latent // 8) * 8, ipc=core_storage.peer_storage)
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
+        reported_scale_compression, tuning_scale_compression = _effective_scale_compression(
+            config.expert_scale_compression,
+            is_exl3=is_exl3,
+            offload_enabled=tiered.enabled,
+            shares_resident_slabs=tiered.shares_resident_slabs,
+        )
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
-            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
+            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
+            expert_scale_compression=tuning_scale_compression)
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
+            expert_scale_compression=tuning_scale_compression,
             extra_fields=tiered.identity_fields())
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -884,7 +915,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         pages=pages, page_bytes=page_bytes(weights.config), page_tokens=config.page_tokens,
         kv_bytes=pages * page_bytes(weights.config), completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.tensor.nbytes, graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
-        headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
+        headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder,
+        expert_scale_compression=reported_scale_compression)
     if scoring is not None:
         memory.update(scoring.memory_report())
     if drafting:

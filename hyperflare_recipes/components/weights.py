@@ -1738,17 +1738,19 @@ class DirectWeightLoader:
             scale_scratch=scale_scratch[key], projection_names=(gate, up, down))
 
     def load_mxfp4_csf_experts(
-        self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
+        self, prefixes, *, hidden_size, intermediate_size, scale_scratch=None,
         intermediate_range=None, swiglu_limit=None,
         projection_names=("gate_proj", "up_proj", "down_proj"), scale_name="weight_scale",
         weight_name="weight", activation="silu", activation_mode="a8",
     ):
-        """Keep lossless MXFP4 scales compressed and expand into shared native scratch.
+        """Load MXFP4-CSF experts, keeping scales compressed or expanding once at load.
 
-        Gate and up weights use b12x's w31 source order. The caller may share
-        scale scratch between serialized expert layers, retaining both buffers
-        until every captured graph using those layers has drained. Activations
-        are quantized to MXFP8 (``a8``) or kept in BF16 (``a16``).
+        Gate and up weights use b12x's w31 source order. With ``scale_scratch``,
+        scales stay CSF-compressed and expand into caller-owned scratch on each
+        call (which serialized expert layers may share until every captured graph
+        drains). Without ``scale_scratch``, CSF scales expand once during loading
+        into native row-major E8M0 block scales. Activations are quantized to
+        MXFP8 (``a8``) or kept in BF16 (``a16``).
         """
         import torch
         from b12x.moe import fused_moe as moe
@@ -1761,20 +1763,27 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         shapes = ((count, hidden_size // 32, 2 * local),
                   (count, local // 32, hidden_size))
-        if len(scale_scratch) != 2:
-            raise ValueError("MXFP4-CSF experts require two caller-owned scale buffers")
-        for scratch, shape in zip(scale_scratch, shapes, strict=True):
-            if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
-                    or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
-                raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
+        if scale_scratch is not None:
+            if len(scale_scratch) != 2:
+                raise ValueError("MXFP4-CSF experts require two caller-owned scale buffers")
+            for scratch, shape in zip(scale_scratch, shapes, strict=True):
+                if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
+                        or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
+                    raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
         gate, up, down = projection_names
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+            activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
+                                          swiglu_limit=swiglu_limit),
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
+        packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
-                                     packing=None, n64_repack=local % 128 == 64)[0]
+                                      packing=packing, n64_repack=local % 128 == 64)
         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                    packing=None, n64_repack=local % 128 == 64)[0]
-        w13 = (persistent_empty if reuse13 else torch.empty)(
+                                     packing=packing, n64_repack=local % 128 == 64)
+        w13 = (persistent_empty if reuse13[0] else torch.empty)(
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = (persistent_empty if reuse2 else torch.empty)(
+        w2 = (persistent_empty if reuse2[0] else torch.empty)(
             (count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
         for index, prefix in enumerate(prefixes):
             for projection, destination, rows, columns in (
@@ -1798,14 +1807,37 @@ class DirectWeightLoader:
             rows=hidden_size, columns=intermediate_size // 32, quantization="mxfp4", temporary=True,
             column_range=(first // 32, last // 32))
         self._session.flush()
-        plan = moe.plan_weights(
-            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
-            activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
-                                          swiglu_limit=swiglu_limit),
-            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
-        prepared = moe.prepare_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
-            w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
-            w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
+        if scale_scratch is None:
+            from b12x.quantization import expand_source_scales, validate_csf_source as validate_source
+
+            native_shapes = ((count, 2 * local, hidden_size // 32), (count, hidden_size, local // 32))
+            expanded = []
+            for source, shape, reuse_scale in zip(
+                (scales13, scales2), native_shapes, (reuse13[1], reuse2[1]), strict=True,
+            ):
+                validate_source(source)
+                scale_allocate = persistent_empty if reuse_scale else torch.empty
+                out = scale_allocate(shape, dtype=torch.uint8, device=self.device)
+                expand_source_scales(source, out, swizzled=False)
+                expanded.append(out)
+            del scales13, scales2
+            ones13 = persistent_empty((count,), dtype=torch.float32, device=self.device)
+            ones13.fill_(1.0)
+            ones2 = persistent_empty((count,), dtype=torch.float32, device=self.device)
+            ones2.fill_(1.0)
+            packed = moe.PackedWeights(
+                w13=w13, w2=w2,
+                w13_block_scales=expanded[0], w2_block_scales=expanded[1],
+                w13_global_scales=ones13, w2_global_scales=ones2,
+            )
+            del expanded
+            prepared = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
+        else:
+            prepared = moe.prepare_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
+                w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
+                w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
+        # Checkpoint source scales are CSF planes rather than bare `{scale_name}` tensors, so
+        # scale-owner provenance is skipped even when expanded to native E8M0 at load time.
         _record_fp4_expert_owner_provenance(
             prepared, prefixes=prefixes, sources=self._sources,
             projection_names=(gate, up, down), weight_name=weight_name,

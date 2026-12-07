@@ -86,7 +86,15 @@ def test_kimi31_exl3_replacement_inspection_and_csf_rejection(tmp_path):
     with pytest.raises(UsageError, match="--expert-scale-compression csf"):
         planning.fit(KIMI31, resolved.checkpoint, gpus, parameters=csf_params, reserve_bytes=0)
 
-    # TP8/DCP8 EXL3 planning succeeds with kda-all MXFP8 and DSpark draft-body MXFP8.
+    # CLI parameter resolution clears Kimi's default CSF encoding automatically for EXL3 replacements.
+    from ignition.cli import parse_args, preparation
+
+    exl3_args = parse_args(["export", str(ckpt_dir), "--gpus", "0-7", "--max-concurrency", "4"], recipes=(KIMI31,))
+    resolved_exl3_params = preparation.resolve_parameters(resolved, exl3_args)
+    assert resolved_exl3_params.expert_scale_compression.encoding is None
+
+    # TP8/DCP8 EXL3 planning succeeds with kda-all MXFP8 and DSpark draft-body MXFP8
+    # using recipe defaults directly (implicit CSF default falls back to native on EXL3).
     kda_all_params = replace(
         base_params,
         max_concurrency=4,

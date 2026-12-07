@@ -31,6 +31,8 @@ from hyperflare_recipes.recipes.kimi3.recipe import (
 )
 from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY, WINDOW_REVISION
 
+_REPLICATED_INDEXER_BYTES = 357_052_416
+
 
 @dataclass(frozen=True)
 class Kimi31Parameters(Kimi3Parameters):
@@ -53,6 +55,21 @@ class Kimi31Parameters(Kimi3Parameters):
         draft_body_methods=("dflash2", "dspark"),
         markov_head_choices=("fp8",),
     )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            context.checkpoint is not None
+            and context.checkpoint.scale_compressed_device_bytes
+            and context.world_size is not None
+            and context.world_size > 1
+        ):
+            # Stock K3.1 checkpoints include one copy of the replicated BF16 DSA indexer in
+            # stored/device_bytes (EXL3 replacements clear scale_compressed_device_bytes and
+            # already add their replicated indexer copies inside _inspect_exl3_replacement).
+            # Add the remaining (world_size - 1) copies so every rank budgets one full indexer.
+            weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
+        return weights_bytes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -112,10 +129,12 @@ RECIPE = Recipe(
             revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
             architecture="KimiK31ForConditionalGeneration",
             stored_bytes=1_561_217_377_280,
-            # K3's matching target layout plus 357,052,416 BF16 indexer bytes replicated on sixteen ranks.
-            device_bytes=1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632,
+            # K3's matching target layout (native uncompressed scales) plus one stored copy of the 357,052,416-byte
+            # BF16 indexer (additional per-rank copies are added in Kimi31Parameters.adjust_weights_bytes).
+            # Default CSF encoding reduces resident storage by 69,833,904,628 bytes.
+            device_bytes=1_561_217_377_280 + 8_558_149_632,
             draft_bytes=8_558_149_632,
-            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632},
+            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 357_052_416 + 8_558_149_632},
         ),
     ),
     context=1048576,

@@ -42,7 +42,8 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
-             offload_packer=None, share_expert_slabs=False, replicate_routers=False):
+             expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
+             replicate_routers=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -51,6 +52,7 @@ class ModelWeights:
         before = allocated_tensor_bytes(device)
         with KimiWeightLoader(manifest, device, shard=shard, progress=progress, online_mxfp8=online_mxfp8,
                               online_mxfp8_scope=online_mxfp8_scope, peers=peers,
+                              expert_scale_compression=expert_scale_compression,
                               offload_packer=offload_packer, share_expert_slabs=share_expert_slabs,
                               replicate_routers=replicate_routers) as loader:
             config = loader.config
@@ -123,12 +125,15 @@ class ModelWeights:
 
 class KimiWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False,
-                 online_mxfp8_scope="all", peers=None, offload_packer=None, share_expert_slabs=False,
-                 replicate_routers=False):
+                 online_mxfp8_scope="all", peers=None, expert_scale_compression="csf",
+                 offload_packer=None, share_expert_slabs=False, replicate_routers=False):
         if online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
             raise ValueError("online MXFP8 scope must be all, kda-input, or kda-all")
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Kimi expert scale compression must be None or 'csf'")
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
         self.peers, self.shared_columns = peers, None
+        self.expert_scale_compression = expert_scale_compression
         self.offload_packer = offload_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.replicate_routers = bool(replicate_routers)
@@ -395,23 +400,25 @@ class KimiWeightLoader(DirectWeightLoader):
         if len(formats) != 1 or not formats <= {"mxfp4", "mxfp4_csf"}:
             raise ValueError(f"{m}: expert storage disagrees with quantization configuration")
         hidden, intermediate = c["routed_expert_hidden_size"], c["moe_intermediate_size"] // shard.world_size
-        if self.scale_scratch is None:
+        use_csf = self.expert_scale_compression == "csf"
+        if use_csf and self.scale_scratch is None:
             def buffer(rows, columns):
                 return torch.empty((c["num_experts"], (rows + 255) // 256 * 256,
                                     (columns + 7) // 8 * 8), dtype=torch.uint8, device=self.device)
             self.scale_scratch = (buffer(2 * intermediate, hidden // 32), buffer(hidden, intermediate // 32))
+        scale_scratch = self.scale_scratch if use_csf else None
         if formats == {"mxfp4"}:
-            # Native E8M0 block scales are compressed while the experts are prepared, so both
-            # checkpoint encodings keep the same resident form; gate/up follow b12x's w31 order.
+            # Default CSF encoding compresses native E8M0 block scales while preparing; native keeps
+            # them uncompressed on device. Gate/up follow b12x's w31 order.
             result["experts"] = self.load_fp4_experts(prefixes, hidden_size=hidden,
                 intermediate_size=c["moe_intermediate_size"], format="mxfp4", activation_mode=EXPERT_ACTIVATION,
                 intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=32),
                 projection_names=("w1", "w3", "w2"), weight_name="weight_packed", activation="situ",
-                w13_layout="w31", scale_compression="csf", scale_scratch=self.scale_scratch,
+                w13_layout="w31", scale_compression=self.expert_scale_compression, scale_scratch=scale_scratch,
                 shared_columns=self._shared_reads())
             return result
         result["experts"] = self.load_mxfp4_csf_experts(prefixes, hidden_size=hidden,
             intermediate_size=c["moe_intermediate_size"], intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=32),
             projection_names=("w1", "w3", "w2"), weight_name="weight_packed",
-            activation="situ", activation_mode=EXPERT_ACTIVATION, scale_scratch=self.scale_scratch)
+            activation="situ", activation_mode=EXPERT_ACTIVATION, scale_scratch=scale_scratch)
         return result

@@ -121,10 +121,10 @@
     latency. The candidate reduces latent replication but adds a serial
     collective stage.
 
-[ ] Honor --expert-scale-compression native in Kimi K3 and K3.1 preparation
-    and report the default encoding accurately. The shared loader always uses
-    CSF, and the declared resident weight estimate already includes compression.
-    Wire the option through loading and add native-scale memory costs and tests.
+[ ] Qualify Kimi K3 and K3.1 --expert-scale-compression native on hardware
+    (TP16 export, load-time native scale expansion kernel parity, and serving
+    memory measurement against default CSF; preparation wiring, native-scale
+    memory costs, and CPU tests are complete).
 
 [ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps

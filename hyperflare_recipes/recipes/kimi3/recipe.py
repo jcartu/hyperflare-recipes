@@ -41,15 +41,17 @@ class Kimi3Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         default_scope="all",
         supported_scopes=("all", "kda-input", "kda-all"),
     )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
-        # Resident CSF-compressed routed experts included in Kimi K3 / K3.1 device_bytes
-        # (92 MoE layers x 896 latent MXFP4 experts).
-        offloaded_expert_bytes=1_376_272_350_732,
+        # Native uncompressed routed experts included in Kimi K3 / K3.1 device_bytes
+        # (92 MoE layers x 896 latent MXFP4 experts; offloaded and shared slabs bypass CSF).
+        offloaded_expert_bytes=1_446_106_255_360,
     )
     row_shard_prefill: bool = param(
         False,
@@ -68,8 +70,20 @@ class Kimi3Parameters(RecipeParameters):
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
 
+    def _effective_parameters(self) -> Kimi3Parameters:
+        if self.tiered_moe_offload.uses_shared_extents and self.expert_scale_compression.encoding is not None:
+            # Offloaded and shared-slab routed experts always store native uncompressed scales.
+            return replace(self, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None))
+        return self
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        effective = self._effective_parameters()
+        if effective is not self:
+            weights_bytes = RecipeParameters.adjust_weights_bytes(
+                effective, weights_bytes, replace(context, root=effective),
+            )
+        else:
+            weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if not self.online_mxfp8.enabled or context.checkpoint is None or context.world_size is None:
             return weights_bytes
         savings = _exl3_scope_savings_for(context.checkpoint)
@@ -88,6 +102,12 @@ class Kimi3Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if (
+            self.tiered_moe_offload.uses_shared_extents
+            and self.expert_scale_compression.encoding is not None
+            and not self.expert_scale_compression.is_implicit_default(context)
+        ):
+            raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
@@ -102,6 +122,31 @@ class Kimi3Parameters(RecipeParameters):
                     )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+
+    def manifest_parameters(self, context: ParameterContext):
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.manifest_parameters(effective, replace(context, root=effective))
+        return super().manifest_parameters(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.reproduction_args(effective, replace(context, root=effective))
+        return super().reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        effective = self._effective_parameters()
+        if effective is not self:
+            ctx = None if context is None else replace(context, root=effective)
+            return RecipeParameters.to_dict(effective, ctx)
+        return super().to_dict(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.status_parts(effective, replace(context, root=effective))
+        return super().status_parts(context)
 
 
 def _exl3_quantization(metadata: Path) -> tuple[dict, dict] | None:
@@ -204,10 +249,55 @@ def _exl3_scope_savings_for(checkpoint: Checkpoint) -> dict[str, int]:
     return {}
 
 
+def _is_mxfp4_csf_directory(metadata: Path) -> bool:
+    if metadata.name == "metadata":
+        manifest_path = metadata.parent / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text())
+            except (OSError, ValueError):
+                return False
+            if isinstance(manifest, dict) and manifest.get("schema") == "lil-mxfp4-csf-checkpoint/1":
+                return True
+    index_path = metadata / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text())
+        except (OSError, ValueError):
+            return False
+        weight_map = index.get("weight_map")
+        if isinstance(weight_map, dict) and any(
+            ".weight_scale." in key for key in weight_map
+        ):
+            return True
+    return False
+
+
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    """Size an unregistered Kimi EXL3 checkpoint and reject incompatible expert scale compression."""
+    """Size unregistered Kimi replacements (EXL3 or plain native MXFP4 K3 directories)."""
     parsed = _exl3_quantization(metadata)
     if parsed is None:
+        # ignition.registry scales unregistered K3 directories from the first declared checkpoint
+        # (kimi-k3-mxfp4-csf, which carries CSF->native expansion_bytes). Plain native K3 copies
+        # already store uncompressed scales and must scale from the native kimi-k3 declaration.
+        if (
+            replacement.architecture == "KimiK3ForConditionalGeneration"
+            and replacement.expansion_bytes > 0
+            and not _is_mxfp4_csf_directory(metadata)
+        ):
+            native_ref = next(c for c in RECIPE.checkpoints if c.alias == "kimi-k3")
+            scale = replacement.stored_bytes / native_ref.stored_bytes
+            return replace(
+                replacement,
+                device_bytes=round(native_ref.device_bytes * scale),
+                draft_bytes=round(native_ref.draft_bytes * scale),
+                scale_compressed_device_bytes={
+                    enc: round(size * scale)
+                    for enc, size in native_ref.scale_compressed_device_bytes.items()
+                },
+                mapped_host_bytes=round(native_ref.mapped_host_bytes * scale),
+                expansion_bytes=0,
+            )
         return None
     raw, quant = parsed
     manifest_path = metadata / quant["exl3"]["manifest"]
@@ -292,17 +382,20 @@ RECIPE = Recipe(
         ranges={"top_p": SamplingRange(.95, 1.)},
     ),
     checkpoints=(
+        # Pre-compressed CSF checkpoints expand block scales by 69,833,904,628 bytes when native is
+        # selected; keeping default CSF encoding avoids that expansion.
         Checkpoint(
             alias="kimi-k3-mxfp4-csf", repository="/data/models/Kimi-K3-MXFP4-CSF",
             revision="local", architecture="KimiK3ForConditionalGeneration",
             stored_bytes=1_491_026_420_236, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
-        # The native checkpoint's block scales are compressed while loading, as resident as the CSF copy's.
+        # Default CSF encoding compresses native E8M0 block scales while loading; native keeps them uncompressed.
         Checkpoint(
             alias="kimi-k3", repository="moonshotai/Kimi-K3",
             revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
-            stored_bytes=1_560_860_324_864, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
+            stored_bytes=1_560_860_324_864, device_bytes=1_568_760_324_864, draft_bytes=7_900_000_000,
             scale_compressed_device_bytes={"csf": 1_498_926_420_236},
         ),
         # A local target checkpoint carrying Red Hat's DSpark weights in dspark/.
@@ -310,7 +403,8 @@ RECIPE = Recipe(
             alias="kimi-k3-dspark", repository="/data/kimi-k3-dspark", revision="local",
             architecture="KimiK3ForConditionalGeneration", stored_bytes=1_500_516_228_062,
             device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
     ),
     context=1048576,

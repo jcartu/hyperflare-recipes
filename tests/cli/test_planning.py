@@ -573,6 +573,7 @@ def test_kimi_expert_scale_compression_preserves_cli_plan_capacity(tmp_path, mod
     plan = preparation.derive(configuration, model, host, gpus=comp_args.gpus,
                               parameters=preparation.resolve_parameters(model, comp_args, configuration))
 
+    assert default.parameters.expert_scale_compression.encoding == default.to_dict()["expert_scale_compression"] == "csf"
     assert plan.parameters.expert_scale_compression.encoding == plan.to_dict()["expert_scale_compression"] == "csf"
     assert (plan.world_size, plan.concurrency, plan.prefill_chunk) == (16, 8, 4096)
     assert (plan.speculation is not None) is drafting
@@ -580,6 +581,15 @@ def test_kimi_expert_scale_compression_preserves_cli_plan_capacity(tmp_path, mod
         assert plan.speculative_token_capacity == 64
     assert (plan.weights_bytes, plan.pages, plan.cache_states) == (
         default.weights_bytes, default.pages, default.cache_states)
+
+    native_args = parse_args(["export", alias, "--gpus", "0-15", "--max-concurrency", "8",
+                              "--prefill-chunk-size", "4096", *flags, "--expert-scale-compression", "native"],
+                             recipes=recipes())
+    native = preparation.derive(configuration, model, host, gpus=native_args.gpus,
+                                parameters=preparation.resolve_parameters(model, native_args, configuration))
+    assert native.parameters.expert_scale_compression.encoding is None
+    assert native.to_dict()["expert_scale_compression"] is None
+    assert native.weights_bytes > default.weights_bytes
 
 
 @pytest.mark.parametrize("alias,scope", [("kimi-k3", "all"), ("kimi-k3.1-pro", "kda-input")])
@@ -612,7 +622,7 @@ def test_kimi_online_mxfp8_recipe_default_reaches_cli_plan_and_metadata(tmp_path
     assert plan.to_dict()["online_mxfp8_scope"] == expected_scope
     assert (plan.world_size, plan.concurrency, plan.prefill_chunk, plan.image_concurrency) == (16, 4, 4096, 4)
     assert not plan.language_model_only and plan.max_images == recipe.max_images
-    assert plan.parameters.expert_scale_compression.encoding is None
+    assert plan.parameters.expert_scale_compression.encoding == "csf"
     assert (plan.speculation is not None) is drafting
     if drafting:
         assert plan.speculation.draft_tokens == 7
