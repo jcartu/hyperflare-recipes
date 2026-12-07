@@ -1013,7 +1013,10 @@ class DirectWeightLoader:
             packing=str(target.dtype).removeprefix("torch."))
         return target
 
-    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale", temporary=False):
+    def load_linear_group(
+        self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
+        row_alignment: int = 1, temporary=False,
+    ):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
         prefixes = tuple(prefixes)
@@ -1022,7 +1025,11 @@ class DirectWeightLoader:
         formats = tuple(self.linear_format(prefix) for prefix in prefixes)
         if not formats or len(set(formats)) != 1:
             raise ValueError("fused projections must use the same quantization format")
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4"):
+            raise ValueError("row_alignment is only supported for MXFP8 and MXFP4 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1127,11 +1134,12 @@ class DirectWeightLoader:
         if any(weight.shape[1] * pack != columns for weight in weights):
             raise ValueError("packed projections must share input width")
         rows = sum(weight.shape[0] for weight in weights)
+        padded_rows = (rows + row_alignment - 1) // row_alignment * row_alignment
         stored_columns = (columns + 255) // 256 * 256 if fp4 else columns
         values = (torch.zeros if not fp4 and stored_columns % 128 else zeros)(
-            (rows, stored_columns // pack), dtype=dtype, device=self.device)
+            (padded_rows, stored_columns // pack), dtype=dtype, device=self.device)
         scales = (torch.empty if fp4 or stored_columns % 128 else empty)(
-            (rows, stored_columns // 32), dtype=torch.uint8, device=self.device).fill_(127)
+            (padded_rows, stored_columns // 32), dtype=torch.uint8, device=self.device).fill_(127)
         offset = 0
         for weight, scale in zip(weights, block_scales, strict=True):
             end = offset + weight.shape[0]

@@ -45,17 +45,18 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Evaluate combined MXFP8 GDN QKV/Z/B/A projections for Qwen3.8 Flash Next
-    through the shared loading and execution path that Qwen3.8 dense uses
-    (in_proj_qkvzba in hyperflare_recipes/components/gated_delta.py). Preserve TP
-    partitioning and compare complete graph latency against the separate QKV/Z
-    and B/A projections with stream overlap.
+[ ] Complete multi-GPU exported-core latency qualification for combined MXFP8
+    GDN QKV/Z/B/A projections in Qwen3.8 Flash Next (in_proj_qkvzba in
+    hyperflare_recipes/components/gated_delta.py). Shared loading and execution
+    with 32-row alignment padding across TP1/TP2/TP4 are wired; compare full
+    multi-GPU TP2/TP4 graph latency against separate QKV/Z and B/A projections
+    with stream overlap.
 
-[ ] Integrate the shared fused head normalization/RoPE and output gating that
-    Qwen3.8 dense uses (hyperflare_recipes/components/head_norm_rope.py and head_gate.py)
-    into Qwen3.8 Flash Next's QSA wrapper where arithmetic and layouts match.
-    Preserve sparse selection, cache-only execution, and TP behavior; validate
-    replay and graph latency.
+[ ] Complete multi-GPU exported-core replay and graph-latency qualification for
+    Qwen3.8 Flash Next QSA fused MRoPE + paged KV cache write
+    (hyperflare_recipes/components/head_norm_rope.py, alongside existing qsa_gate_mask). Single-GPU
+    SM120 parity and CUDA-graph microbenchmarks are verified; complete multi-GPU
+    TP/RoCE and SM103/SM121 exported-core validation remains.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range

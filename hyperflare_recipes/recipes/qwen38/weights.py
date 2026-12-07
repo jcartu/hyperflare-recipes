@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import CheckpointError
 
+from hyperflare_recipes.components.gated_delta import QKVZBA_ROW_ALIGNMENT
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
@@ -175,12 +176,14 @@ class QwenWeightLoader(DirectWeightLoader):
         ba_parts = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
         if (
             pack_ba
-            and (2 * (heads[1] - heads[0])) % 32 == 0
             and all(self.linear_format(part) == "mxfp8" for part in (*qkvz_parts, *ba_parts))
         ):
             return {
                 "in_proj_qkvzba": self.load_linear_group(
-                    (*qkvz_parts, *ba_parts), row_ranges=(*qkv, value, heads, heads)),
+                    (*qkvz_parts, *ba_parts),
+                    row_ranges=(*qkv, value, heads, heads),
+                    row_alignment=QKVZBA_ROW_ALIGNMENT,
+                ),
                 "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
             }
         result = {
