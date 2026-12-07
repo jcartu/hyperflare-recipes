@@ -274,7 +274,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
 def inspect_replacement(metadata, replacement):
     """Serve the context and true device weight footprint of a replacement Qwen checkpoint."""
-    from .checkpoint import CheckpointError, serving_context
+    from .checkpoint import (
+        CheckpointError,
+        is_compressed_tensors_quantization,
+        qwen38_quantized_layers,
+        serving_context,
+    )
 
     raw = json.loads((metadata / "config.json").read_text())
     text = raw.get("text_config")
@@ -293,7 +298,14 @@ def inspect_replacement(metadata, replacement):
     # and non-CSF NVFP4 checkpoints need no scale expansion buffer.
     has_qcfg = isinstance(raw.get("quantization_config"), dict)
     qcfg = raw.get("quantization_config") or {}
-    qlayers = qcfg.get("quantized_layers") or {}
+    is_compressed = is_compressed_tensors_quantization(raw)
+    if is_compressed:
+        try:
+            qlayers = qwen38_quantized_layers(raw, geometry)
+        except ValueError as error:
+            raise UsageError(str(error)) from error
+    else:
+        qlayers = qcfg.get("quantized_layers") or {}
     ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     layer_experts = tuple(
         qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
@@ -309,7 +321,11 @@ def inspect_replacement(metadata, replacement):
         entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
         for entry in layer_experts
     )
-    bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
+    bf16_mtp_experts = (
+        (geometry is QWEN4_35B_GEOMETRY or is_compressed)
+        and bool(qlayers)
+        and "mtp.layers.0.mlp.experts" not in qlayers
+    )
     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
         if ple_fp8 or not is_csf:
             ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes

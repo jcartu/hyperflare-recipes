@@ -3,6 +3,7 @@
 
 """Stored tensor contract for the pinned Qwen3.8 Flash Next checkpoint."""
 
+from collections.abc import Mapping
 import importlib.metadata
 
 MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
@@ -120,12 +121,28 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
     return entries
 
 
+def _is_compressed_tensors_map(quantization) -> bool:
+    return quantization is not None and any(
+        isinstance(entry, Mapping) and entry.get("storage") == "compressed_tensors"
+        for entry in quantization.values()
+    )
+
+
 def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unquantized=False):
     if quantization is not None:
         if prefix in quantization:
             from ignition.preparation.quantization import linear_format
 
-            quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+            entry = quantization[prefix]
+            fmt = linear_format(quantization, prefix)
+            if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
+                quant = (
+                    "COMPRESSED_W4A16_NVFP4"
+                    if entry["quant_algo"] == "W4A16_NVFP4"
+                    else "COMPRESSED_NVFP4"
+                )
+            else:
+                quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": entry["quant_algo"]}[fmt]
         elif allow_unquantized:
             quant = None
     if quant == "MXFP4":
@@ -134,6 +151,12 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unqua
     elif quant == "MXFP8":
         yield f"{prefix}.weight", "F8_E4M3", (rows, columns)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)
+    elif quant in ("COMPRESSED_NVFP4", "COMPRESSED_W4A16_NVFP4"):
+        yield f"{prefix}.weight_packed", "U8", (rows, columns // 2)
+        yield f"{prefix}.weight_scale", "F8_E4M3", (rows, columns // 16)
+        yield f"{prefix}.weight_global_scale", "F32", (1,)
+        if quant == "COMPRESSED_NVFP4":
+            yield f"{prefix}.input_global_scale", "F32", (1,)
     elif quant in ("CSF", "CSF_SLAB", "NVFP4", "W4A16_NVFP4"):
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale_2", "F32", ()
@@ -161,8 +184,20 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unqua
         yield f"{prefix}.weight", "BF16", (rows, columns)
 
 
-def _hyperconnection(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, block=True, norm_dtype=None):
-    expected_norm = geometry.norm_weight_dtypes if norm_dtype is None else norm_dtype
+def _hyperconnection(
+    prefix,
+    geometry: QwenGeometry = QWEN38_GEOMETRY,
+    *,
+    block=True,
+    norm_dtype=None,
+    allow_bf16_norm: bool = False,
+):
+    if norm_dtype is not None:
+        expected_norm = norm_dtype
+    elif allow_bf16_norm:
+        expected_norm = ("F32", "BF16")
+    else:
+        expected_norm = geometry.norm_weight_dtypes
     if isinstance(expected_norm, tuple) and len(expected_norm) == 1:
         expected_norm = expected_norm[0]
     residual = geometry.residual_width
@@ -175,7 +210,7 @@ def _hyperconnection(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, block=
 
 def _sparse_attention(prefix, quant, geometry: QwenGeometry = QWEN38_GEOMETRY, *, quantization=None):
     hidden = geometry.hidden_size
-    allow_bf16 = not geometry.strict_frontend_hashes
+    allow_bf16 = not geometry.strict_frontend_hashes or _is_compressed_tensors_map(quantization)
     for proj, rows, cols in (
         ("q_proj", geometry.qsa_q_proj_width, hidden),
         ("k_proj", geometry.qsa_kv_proj_width, hidden),
@@ -196,7 +231,8 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     shared_intermediate = geometry.shared_expert_intermediate_size
     yield from _linear(f"{prefix}.gate", geometry.num_experts, hidden)
     yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
-    allow_bf16 = not geometry.strict_frontend_hashes
+    compressed = _is_compressed_tensors_map(quantization)
+    allow_bf16 = not geometry.strict_frontend_hashes or compressed
     fused_bf16_mtp = (
         mtp and allow_bf16 and quantization is not None and f"{prefix}.experts" not in quantization
     )
@@ -204,8 +240,20 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     if quantization is not None and not fused_bf16_mtp:
         from ignition.preparation.quantization import expert_format
 
+        entry = quantization[f"{prefix}.experts"]
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
-        expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
+        if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
+            expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
+        else:
+            expert_quant = (
+                ("CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF")
+                if fmt == "nvfp4_csf"
+                else "MXFP4"
+                if fmt == "mxfp4"
+                else "W4A16_NVFP4"
+                if mode == "a16"
+                else "NVFP4"
+            )
     for proj, rows, columns in (
         ("gate_proj", shared_intermediate, hidden),
         ("up_proj", shared_intermediate, hidden),
@@ -230,13 +278,17 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
     """Yield every required stored tensor; None marks the CSF exception count."""
     hidden = geometry.hidden_size
     residual = geometry.residual_width
+    compressed = _is_compressed_tensors_map(quantization)
+    allow_bf16 = not geometry.strict_frontend_hashes or compressed
     yield from _linear("lm_head", geometry.vocab_size, hidden)
     yield from _linear(f"{TEXT_PREFIX}.embed_tokens", geometry.vocab_size, hidden)
-    yield from _hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False)
+    yield from _hyperconnection(
+        f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False, allow_bf16_norm=compressed
+    )
     for i in range(geometry.num_hidden_layers):
         prefix = f"{TEXT_PREFIX}.layers.{i}"
         for region in ("attn_hyper_connection", "mlp_hyper_connection"):
-            yield from _hyperconnection(f"{prefix}.{region}", geometry)
+            yield from _hyperconnection(f"{prefix}.{region}", geometry, allow_bf16_norm=compressed)
         yield from _mlp(f"{prefix}.mlp", geometry, quantization=quantization)
         if i % 4 == 3:
             yield from _sparse_attention(f"{prefix}.self_attn", "MXFP8", geometry, quantization=quantization)
@@ -250,14 +302,16 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
                 ("out_proj", hidden, geometry.gdn_v_dim),
             ):
                 yield from _linear(f"{prefix}.{proj}", rows, columns, "MXFP8", quantization=quantization,
-                                   allow_unquantized=not geometry.strict_frontend_hashes)
+                                   allow_unquantized=allow_bf16)
             for name in ("A_log", "dt_bias"):
                 yield f"{prefix}.{name}", "BF16", (geometry.linear_num_value_heads,)
             yield f"{prefix}.conv1d.weight", "BF16", (geometry.gdn_conv_dim, 1, 4)
             yield f"{prefix}.norm.weight", "BF16", (128,)
 
     ple = f"{TEXT_PREFIX}.layers.1.ple"
-    ple_norm = geometry.norm_weight_dtypes[0] if len(geometry.norm_weight_dtypes) == 1 else geometry.norm_weight_dtypes
+    ple_norm = ("F32", "BF16") if compressed else (
+        geometry.norm_weight_dtypes[0] if len(geometry.norm_weight_dtypes) == 1 else geometry.norm_weight_dtypes
+    )
     yield f"{ple}.conv1d.weight", "BF16", (residual, 1, 4)
     yield from _linear(f"{ple}.key_proj", residual, geometry.ple_embed_dim)
     yield from _linear(f"{ple}.value_proj", hidden, geometry.ple_embed_dim)
@@ -281,7 +335,6 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
             yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
             yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
 
-    allow_bf16 = not geometry.strict_frontend_hashes
     for i in range(27):
         prefix = f"model.visual.blocks.{i}"
         for name, rows, columns, quant in (

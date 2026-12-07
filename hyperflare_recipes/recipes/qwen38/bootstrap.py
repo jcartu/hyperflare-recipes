@@ -1146,10 +1146,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)
         tokenizer_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
-        tokenizer_sha256 = (
-            FRONTEND_SHA256["tokenizer.json"] if g.strict_frontend_hashes
-            else manifest.metadata_sha256["tokenizer.json"]
-        )
+        tokenizer_sha256 = manifest.metadata_sha256["tokenizer.json"]
         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
             tokens_per_record=4 if name == "compressed_k_cache" else 1)
             for layer, value in (final_cache or cache).items()
@@ -1165,7 +1162,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
-        if g.strict_frontend_hashes:
+        if (
+            g.strict_frontend_hashes
+            and manifest.metadata_sha256.get("chat_template.jinja") == FRONTEND_SHA256["chat_template.jinja"]
+        ):
             server_config["assets"]["chat_template"] = annotated_template_asset(
                 template_bytes, Path(__file__).with_name("assets") / "chat_template.patch.json"
             )

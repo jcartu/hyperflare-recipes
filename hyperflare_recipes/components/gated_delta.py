@@ -471,14 +471,15 @@ class PreparedGDN:
                 )
             self.parallel_projections = None
             if (self.fused_qkvz and mode == "decode" and self.tokens <= 16
-                    and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap
-                    and all(isinstance(self.projections[key], QuantizedProjection)
-                            for key in ("in_proj_qkvz", "in_proj_ba"))):
+                    and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap):
                 from hyperflare_recipes.components.linear import ParallelProjections
 
-                self.parallel_projections = ParallelProjections(
-                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
-                    session=session, workspace=projection_workspace)
+                if ParallelProjections.supports(
+                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"]
+                ):
+                    self.parallel_projections = ParallelProjections(
+                        self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
+                        session=session, workspace=projection_workspace)
         self.partitions = partitions
         if partitions is not None:
             self.sequences_by_role = tuple(

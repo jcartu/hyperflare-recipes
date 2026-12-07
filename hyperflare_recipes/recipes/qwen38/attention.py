@@ -537,8 +537,9 @@ class PreparedAttention:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
-                      and all(isinstance(self.projections[key], QuantizedProjection)
-                              for key in ("qkv_proj", "indexer.index_qk_proj")))
+                      and ParallelProjections.supports(
+                          self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
+                      ))
         # SM103 attends QSA's selection with Triton kernels: prefill chunks in one pass and
         # decode-sized rows split across programs. Rows between, and rows whose selection
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows

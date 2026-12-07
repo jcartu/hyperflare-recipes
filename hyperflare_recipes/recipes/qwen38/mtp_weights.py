@@ -21,7 +21,7 @@ from ignition.preparation.persistent import persistent_cat, allocated_tensor_byt
 
 from .moe import QwenMoeWeights, SharedExpertWeights
 from .hyperconnection import packed_down_projection, hyperconnection_extents
-from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors
+from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors, _require_equal_fc1_global_scales
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -86,12 +86,30 @@ class MTPWeightLoader(QwenWeightLoader):
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
+        compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
+        if compressed and mode == "a16":
+            _require_equal_fc1_global_scales(self._sources, prefix, ids)
+        storage_options = (
+            {
+                "weight_name": "weight_packed",
+                "global_scale_name": "weight_global_scale",
+                "global_scale_kind": "reciprocal",
+                "input_scale_name": "input_global_scale" if mode == "a4" else None,
+            }
+            if compressed
+            else {}
+        )
         return self.load_fp4_experts(
             tuple(f"{prefix}.{expert}" for expert in ids),
             hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
             format=fmt, activation_mode=mode,
             intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
-            scale_vectors=_expert_scale_vectors(self._sources, 0, ids, prefix=prefix) if mode == "a4" else None)
+            scale_vectors=(
+                _expert_scale_vectors(self._sources, 0, ids, prefix=prefix, compressed=compressed)
+                if mode == "a4"
+                else None
+            ),
+            **storage_options)
 
     def load_shared(self):
         prefix = "mtp.layers.0.mlp"

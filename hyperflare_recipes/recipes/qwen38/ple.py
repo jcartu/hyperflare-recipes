@@ -607,11 +607,13 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
     )
 
 
-def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
+def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1, raw_config=None):
     """Validate exact checkpoint geometry without allocating its table."""
     g = manifest.geometry
     fp8 = _ple_is_fp8(manifest)
-    config = json.loads((manifest.snapshot / "config.json").read_text())["text_config"]
+    if raw_config is None:
+        raw_config = json.loads((manifest.snapshot / "config.json").read_text())
+    config = raw_config["text_config"]
     caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
                  quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
     geometry = ple_embedding.compute_geometry(
@@ -654,21 +656,26 @@ class PLETable:
     sequence: torch.Tensor | None = None
     timings: object = None
     prefetch_mailbox: object = None
+    allow_bf16_norms: bool = False
 
     @classmethod
     def load(cls, manifest, device, *, tokens, progress=None, host_allocator=None):
         from b12x.sequence import MappedHostAllocation
         from ignition.preparation.runtime_core import FileSource
         from ignition.preparation.persistent import persistent_empty
+        from .checkpoint import is_compressed_tensors_quantization
 
         device = torch.device(device)
         g = manifest.geometry
         fp8 = _ple_is_fp8(manifest)
-        config, layout = table_layout(manifest, device)
+        raw_config = json.loads((manifest.snapshot / "config.json").read_text())
+        allow_bf16_norms = fp8 or is_compressed_tensors_quantization(raw_config)
+        config, layout = table_layout(manifest, device, raw_config=raw_config)
         if fp8:
             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
-            if scale.dtype != torch.bfloat16 or scale.shape != (1,) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
+            if scale.dtype != torch.bfloat16 or scale.shape not in ((), (1,)) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
                 raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
+            scale = scale.reshape(1)
             plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
             weight_cols = g.ple_embedding_width
             table_bytes = g.ple_fp8_bytes
@@ -717,7 +724,8 @@ class PLETable:
                     torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
                     scales_buf,
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
-                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox)
+                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox,
+                    allow_bf16_norms=allow_bf16_norms)
             except BaseException:
                 if prefetch_mailbox is not None:
                     prefetch_mailbox.close()
@@ -851,7 +859,7 @@ def allocate_convolution_state(
     )
 
 
-def _validate_geometry(module: torch.nn.Module) -> None:
+def _validate_geometry(module: torch.nn.Module, *, allow_bf16_norms: bool = False) -> None:
     if (
         module.hidden_size not in (2048, 2560)
         or (module.hc_count, module.short_conv_state_len) != (4, 9)
@@ -864,7 +872,9 @@ def _validate_geometry(module: torch.nn.Module) -> None:
         or module.conv1d.bias is not None
     ):
         raise ValueError(f"PLE requires unbiased width-{residual} kernel-4 convolution")
-    allowed_dtypes = (torch.float32,) if hidden == 2560 else (torch.float32, torch.bfloat16)
+    allowed_dtypes = (
+        (torch.float32, torch.bfloat16) if (allow_bf16_norms or hidden != 2560) else (torch.float32,)
+    )
     for name in ("norm_key", "norm_query", "norm_conv"):
         norm = getattr(module, name)
         if (
@@ -904,7 +914,7 @@ class PreparedPLE:
         lookahead_inputs=None,
         allow_fused_triton: bool = False,
     ):
-        _validate_geometry(module)
+        _validate_geometry(module, allow_bf16_norms=getattr(table, "allow_bf16_norms", False))
         self.hidden_size = module.hidden_size
         self.residual_width = 4 * self.hidden_size
         if mode not in ("decode", "prefill"):
