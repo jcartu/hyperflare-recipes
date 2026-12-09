@@ -1153,6 +1153,7 @@ def _decoder_can_stage(decoder) -> bool:
         and getattr(decoder.state, "ple_partitions", None) is None
         and getattr(decoder.state, "inputs", None) is not None
         and decoder.weights.steering is None
+        and getattr(decoder, "_lora", None) is None
         and len(decoder.layers) >= 4
     )
 

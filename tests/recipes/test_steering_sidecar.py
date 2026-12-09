@@ -1330,10 +1330,10 @@ def _make_qwen38_decoder_stub(
         def __init__(self, row_gather: bool):
             self.sharded = SimpleNamespace(mode="row") if row_gather else None
 
-        def __call__(self, mixed, qsa_meta, *, input_encoded_bases=None):
+        def __call__(self, mixed, qsa_meta, *, input_encoded_bases=None, lora_ctx=None):
             return torch.ones((mixed.shape[0], hidden_size), dtype=torch.bfloat16)
 
-        def pre_gather_runtime(self, mixed, qsa_meta, *, input_encoded_bases=None):
+        def pre_gather_runtime(self, mixed, qsa_meta, *, input_encoded_bases=None, lora_ctx=None):
             return SimpleNamespace(send=mixed.clone(), rows=mixed.shape[0])
 
         def gather_row_runtime(self, stage, *, gather_dependencies=()):
@@ -1342,13 +1342,13 @@ def _make_qwen38_decoder_stub(
         def attend_project_runtime(self, stage, gathered):
             return torch.ones((stage.rows, hidden_size), dtype=torch.bfloat16)
 
-        def post_gather_runtime(self, stage, *, gather_dependencies=()):
+        def post_gather_runtime(self, stage, *, gather_dependencies=(), lora_ctx=None):
             return torch.ones((stage.rows, hidden_size), dtype=torch.bfloat16)
 
     class _FakeMoE:
         experts = SimpleNamespace(reduces_into_shared=False)
 
-        def __call__(self, mixed, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None):
+        def __call__(self, mixed, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None, lora_ctx=None):
             out = torch.zeros((mixed.shape[0], hidden_size), dtype=torch.bfloat16)
             return out if combine_output else (out, out)
 
@@ -1390,6 +1390,7 @@ def _make_qwen38_decoder_stub(
         num_experts_per_tok=2,
     )
     dec.weights = SimpleNamespace(steering=sidecar)
+    dec._lora = None
     dec.tokens = tokens
     dec.half_tokens = half
     dec.shard_tokens = shard_tokens

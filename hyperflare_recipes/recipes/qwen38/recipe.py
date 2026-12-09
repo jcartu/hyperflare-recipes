@@ -33,6 +33,7 @@ from ignition.parameters import (
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
+from hyperflare_recipes.components.lora import LoRAParameters
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
@@ -142,6 +143,7 @@ class Qwen38Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    lora: LoRAParameters = LoRAParameters()
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -177,6 +179,16 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.lora.enabled and self.shard_hyperconnections:
+            raise UsageError("--lora cannot accompany --shard-hyperconnections")
+        if self.lora.enabled and self.lora.device_slots > 0:
+            min_required_slots = min(self.max_concurrency, len(self.lora.adapters))
+            if self.lora.device_slots < min_required_slots:
+                raise UsageError(
+                    f"--lora-device-slots ({self.lora.device_slots}) must be >= "
+                    f"min(--max-concurrency={self.max_concurrency}, len(--lora)={len(self.lora.adapters)}) "
+                    f"(= {min_required_slots}) so a worst-case mixed-adapter batch never overflows VRAM slots"
+                )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():

@@ -69,6 +69,24 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 - **RoCE overlap note:** Single-host PCIe paths overlap QSA index
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
+- **Multi-LoRA serving (`--lora`, `--lora-device-slots`):** Opt-in repeatable
+  `--lora PATH` bundles one or more PEFT adapter directories
+  (`adapter_config.json` + `adapter_model.safetensors`, heterogeneous ranks
+  padded to multiples of 16) targeting full-attention `q/k/v/o_proj` and
+  shared-expert `gate/up/down_proj`. Exposes per-request `CoreParameter`s
+  `lora_adapter` (`[0, N]`, default `0.0` = base weights) and `lora_scale`
+  (`[0, 2]`, default `1.0`), giving native Helios `PrefixHistory` prefix-cache
+  isolation per `(lora_adapter, lora_scale)` with zero engine changes.
+  `--lora-device-slots N` controls VRAM slot capacity (`0` or `>= len(adapters)`
+  keeps all adapters resident in VRAM; `min(max_concurrency, len(adapters)) <= N < len(adapters)`
+  enables 3-tier Disk -> Host RAM -> VRAM LRU swapping over Helios
+  `AsyncTransfer`, where host RAM slot capacity is sized by the serving engine's
+  host-pool budget up to `len(adapters) * slab_bytes`). Enabling `--lora` is
+  incompatible with `--shard-hyperconnections` and disables replicated
+  row-shard weights, `row_shard_dma` prefill (falling back to `_run_pipelined`),
+  staged per-layer compilation, `ConcurrentSharedExpert`, and fused
+  `PreparedFusedSwiGLUDown` when `shared_expert.down_proj` is targeted; when
+  `--lora` is omitted, no parameters, buffers, or graph changes are emitted.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`

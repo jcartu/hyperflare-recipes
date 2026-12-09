@@ -402,8 +402,9 @@ class PreparedAttention:
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None, input_encoded=None) -> None:
+                 coordinator=None, input_encoded=None, lora_layer: int | None = None) -> None:
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
+        self._lora_layer = lora_layer
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
         self.metadata, self.rotary = metadata, rotary
@@ -817,12 +818,36 @@ class PreparedAttention:
             return proj(source, encoded_bases=input_encoded_bases)
         return proj(source)
 
-    def pre_gather_runtime(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> RowGatherStage:
+    def _apply_qkv_lora(self, source: torch.Tensor, projected_qkv: torch.Tensor, lora_ctx) -> None:
+        if lora_ctx is None or self._lora_layer is None:
+            return
+        q_width = self.q_heads * 512
+        kv_width = self.kv_heads * 256
+        if self._kv_only_proj:
+            lora_ctx.runtime.apply_projection(
+                lora_ctx, self._lora_layer, "self_attn.k_proj", source, projected_qkv, out_col_offset=0
+            )
+            lora_ctx.runtime.apply_projection(
+                lora_ctx, self._lora_layer, "self_attn.v_proj", source, projected_qkv, out_col_offset=kv_width
+            )
+            return
+        lora_ctx.runtime.apply_projection(
+            lora_ctx, self._lora_layer, "self_attn.q_proj", source, projected_qkv, out_col_offset=0
+        )
+        lora_ctx.runtime.apply_projection(
+            lora_ctx, self._lora_layer, "self_attn.k_proj", source, projected_qkv, out_col_offset=q_width
+        )
+        lora_ctx.runtime.apply_projection(
+            lora_ctx, self._lora_layer, "self_attn.v_proj", source, projected_qkv, out_col_offset=q_width + kv_width
+        )
+
+    def pre_gather_runtime(self, source: torch.Tensor, metadata, *, input_encoded_bases=None, lora_ctx=None) -> RowGatherStage:
         """Run local QKV/index projections, KV/compressed cache updates, and row-split selection."""
         if self.cache_only or self.sharded is None or self.sharded.mode != "row":
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
         projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
         projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
+        self._apply_qkv_lora(source, projected_qkv, lora_ctx)
         query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
         selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
@@ -841,7 +866,7 @@ class PreparedAttention:
         """Complete only the cross-rank row-split group-ID gather."""
         return self.sharded.gather_row_runtime(stage.send, gather_dependencies=gather_dependencies)
 
-    def attend_project_runtime(self, stage: RowGatherStage, gathered: torch.Tensor) -> torch.Tensor:
+    def attend_project_runtime(self, stage: RowGatherStage, gathered: torch.Tensor, *, lora_ctx=None) -> torch.Tensor:
         """Expand gathered group IDs, run sparse attention, output gate, and output projection."""
         self.sharded.attend_row_runtime(
             stage.bindings, stage.dynamic, stage.common_constants, gathered, self.workspace_bytes,
@@ -851,13 +876,15 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=stage.query,
                 selected=stage.bindings["selected_positions"], block_table=stage.metadata.main_block_table,
                 requests=stage.metadata.request_ids, positions=stage.metadata.query_positions)
-        return self._project_output_runtime(attended, stage.projected_qkv, stage.metadata)
+        return self._project_output_runtime(attended, stage.projected_qkv, stage.metadata, lora_ctx=lora_ctx)
 
     def _project_output_runtime(
         self,
         attended: torch.Tensor,
         projected_qkv: torch.Tensor,
         metadata,
+        *,
+        lora_ctx=None,
     ) -> torch.Tensor:
         o_proj = self.projections["o_proj"]
         req_ids = metadata.request_ids
@@ -870,23 +897,34 @@ class PreparedAttention:
             q_heads=self.q_heads,
         ):
             gated = qsa_gate_mask(attended, projected_qkv, req_ids, q_heads=self.q_heads)
-            return o_proj(gated)
+            output = o_proj(gated)
+            if lora_ctx is not None and self._lora_layer is not None:
+                # Row-parallel LoRA partial sum: reduced across TP ranks by PreparedDecoder.reductions[layer][0].
+                lora_ctx.runtime.apply_projection(
+                    lora_ctx, self._lora_layer, "self_attn.o_proj", gated, output, out_col_offset=0
+                )
+            return output
         q_width = self.q_heads * 512
         gate = projected_qkv[:, :q_width].view(self.tokens, self.q_heads, 512)[..., 256:]
         gated = attended.flatten(1) * torch.sigmoid(gate.reshape(self.tokens, self.q_heads * 256))
         output = o_proj(gated)
+        if lora_ctx is not None and self._lora_layer is not None:
+            lora_ctx.runtime.apply_projection(
+                lora_ctx, self._lora_layer, "self_attn.o_proj", gated, output, out_col_offset=0
+            )
         output.masked_fill_((req_ids < 0)[:, None], 0)
         return output
 
-    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
+    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=(), lora_ctx=None) -> torch.Tensor:
         """Complete row-split group gather, sparse attention, gating, and output projection."""
         gathered = self.gather_row_runtime(stage, gather_dependencies=gather_dependencies)
-        return self.attend_project_runtime(stage, gathered)
+        return self.attend_project_runtime(stage, gathered, lora_ctx=lora_ctx)
 
-    def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> torch.Tensor | None:
+    def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None, lora_ctx=None) -> torch.Tensor | None:
         if self.cache_only:
             projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
             projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
+            self._apply_qkv_lora(source, projected_qkv, lora_ctx)
             if self._kv_only_mrope:
                 projected_kv = (
                     projected_qkv if self._kv_only_proj
@@ -919,7 +957,8 @@ class PreparedAttention:
             return None
         if self.sharded is not None and self.sharded.mode == "row":
             return self.post_gather_runtime(
-                self.pre_gather_runtime(source, metadata, input_encoded_bases=input_encoded_bases)
+                self.pre_gather_runtime(source, metadata, input_encoded_bases=input_encoded_bases, lora_ctx=lora_ctx),
+                lora_ctx=lora_ctx,
             )
         pending_sharded = None
         if self.sharded is not None and self.sharded.overlap:
@@ -941,6 +980,7 @@ class PreparedAttention:
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
+        self._apply_qkv_lora(source, projected_qkv, lora_ctx)
         query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         if pending_sharded is not None:
             attended, selected = self.sharded.finish_group_selection(
@@ -968,4 +1008,4 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
-        return self._project_output_runtime(attended, projected_qkv, metadata)
+        return self._project_output_runtime(attended, projected_qkv, metadata, lora_ctx=lora_ctx)
