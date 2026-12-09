@@ -80,10 +80,30 @@ class DecoderInputs:
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
     lora_adapters: torch.Tensor | None = field(default=None, kw_only=True)
     lora_scales: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_adapters_2: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_scales_2: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_adapters_3: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_scales_3: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_adapters_4: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_scales_4: torch.Tensor | None = field(default=None, kw_only=True)
+
+    def lora_adapter_buffers(self) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            buf
+            for buf in (self.lora_adapters, self.lora_adapters_2, self.lora_adapters_3, self.lora_adapters_4)
+            if buf is not None
+        )
+
+    def lora_scale_buffers(self) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            buf
+            for buf in (self.lora_scales, self.lora_scales_2, self.lora_scales_3, self.lora_scales_4)
+            if buf is not None
+        )
 
     @classmethod
     def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4, steering: bool = False,
-                 lora: bool = False):
+                 lora: bool = False, lora_blend_slots: int = 1):
         if capacity not in BATCH_CAPACITIES:
             raise ValueError("decoder request capacity must be a power of two through 64")
         if (type(context) is not int or type(tokens) is not int
@@ -104,6 +124,12 @@ class DecoderInputs:
             steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
             lora_adapters=torch.zeros(capacity, dtype=torch.float32, device=device) if lora else None,
             lora_scales=torch.ones(capacity, dtype=torch.float32, device=device) if lora else None,
+            lora_adapters_2=torch.zeros(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 2 else None,
+            lora_scales_2=torch.ones(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 2 else None,
+            lora_adapters_3=torch.zeros(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 3 else None,
+            lora_scales_3=torch.ones(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 3 else None,
+            lora_adapters_4=torch.zeros(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 4 else None,
+            lora_scales_4=torch.ones(capacity, dtype=torch.float32, device=device) if lora and lora_blend_slots >= 4 else None,
         )
 
     def buffers(self):

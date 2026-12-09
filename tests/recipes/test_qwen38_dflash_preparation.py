@@ -41,6 +41,19 @@ def test_dflash_rings_belong_to_complete_continuation_rows(world):
     assert mtp.region("draft_raw_anchor").shape == (1,)
 
 
+def test_lora_scratch_covers_whole_proposal_blocks_at_narrow_verification_width():
+    from dataclasses import replace
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+
+    config = PreparationConfig(parameters=replace(PreparationConfig().parameters,
+        prefill_chunk=64, max_concurrency=32,
+        speculation=replace(RECIPE.speculation, method="dflash2", draft_tokens=1)), draft_snapshot=Path("draft"))
+    assert (32, 2, 64) in config.speculative_round_shapes
+    assert config.lora_token_capacity() == 64
+    assert config.lora_token_capacity(draft_block_size=DFlash2Config(EXPECTED).block_size) == 256
+
+
 def test_dflash_preparation_options_validate_before_weight_loading():
     from dataclasses import replace
     from ignition.parameters import MixedPrefillParameters

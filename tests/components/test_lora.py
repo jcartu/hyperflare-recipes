@@ -590,7 +590,7 @@ def test_lora_step_context_disjoint_token_offsets():
 def test_qwen38_preparation_config_enforces_lora_slot_capacity_invariant():
     from hyperflare_recipes.components.lora import LoRAParameters
     from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
-    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE, Qwen38Parameters
 
     # 4 adapters with max_active=4 and lora_device_slots=2 must be rejected so no concurrent batch can overflow.
     params_bad = Qwen38Parameters(max_concurrency=4, lora=LoRAParameters(adapters=("a1", "a2", "a3", "a4"), device_slots=2))
@@ -613,9 +613,10 @@ def test_qwen38_lora_placement_separates_core_and_forward_cache(tmp_path, monkey
     bank_hash = "af" * 32
     adapters = ("a", "b", "c", "d")
 
-    def config(slots, paths=adapters):
+    def config(slots, paths=adapters, *, lanes=1, signed=False):
         return bootstrap.PreparationConfig(parameters=Qwen38Parameters(
-            max_concurrency=2, lora=LoRAParameters(adapters=paths, device_slots=slots),
+            max_concurrency=1, lora=LoRAParameters(adapters=paths, device_slots=slots,
+                                                   blend_slots=lanes, allow_negative_scale=signed),
         ))
 
     placements = [config(n) for n in (0, 4, 8, 2, 3)]
@@ -634,8 +635,30 @@ def test_qwen38_lora_placement_separates_core_and_forward_cache(tmp_path, monkey
     def cache_root(fields):
         return ForwardCache(namespace=fields, device="cuda:0", root=tmp_path).root
 
-    check_placements([cache_root(bootstrap._lora_identity_fields(c, bank_hash)) for c in placements])
-    assert cache_root(bootstrap._lora_identity_fields(config(0, ()), None)) == cache_root({})
+    check_placements([cache_root(bootstrap._graph_identity_fields(c, bank_hash)) for c in placements])
+    assert cache_root(bootstrap._graph_identity_fields(config(0, ()), None)) == cache_root({})
+
+    from dataclasses import replace
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+    from hyperflare_recipes.recipes.qwen38.recipe import RECIPE
+
+    draft = DFlash2Config(EXPECTED)
+    other_taps = DFlash2Config({**EXPECTED, "dflash_config": {
+        **EXPECTED["dflash_config"], "target_layer_ids": [4, 14, 24, 34, 44],
+    }})
+    for slots in (0, 2):
+        variants = []
+        for lanes, signed in ((1, False), (2, False), (2, True)):
+            cfg = config(slots, lanes=lanes, signed=signed)
+            cfg = replace(cfg, parameters=replace(cfg.parameters, speculation=replace(
+                RECIPE.speculation, method="dflash2")), draft_snapshot=tmp_path)
+            variants.append((cfg, draft))
+        variants.append((cfg, other_taps))
+        assert len({bootstrap._identity(manifest, config=c, lora_bank_sha256=bank_hash, draft_config=d)
+                    for c, d in variants}) == len(variants)
+        assert len({cache_root(bootstrap._graph_identity_fields(c, bank_hash, d))
+                    for c, d in variants}) == len(variants)
 
 
 def test_bank_sha256_is_rank_invariant_across_tp_ranks_and_rejects_nan(tmp_path):
@@ -1013,6 +1036,13 @@ def test_lora_runtime_enforces_capture_handoff_and_refuses_busy_worker_close(tmp
     assert cap_ctx.step_epoch is rt._active_step_epoch
     assert cap_ctx.step_epoch is not ctx.step_epoch
     assert cap_ctx.capture_id == 777
+    rt.blend_slots = 2
+    blend_ctx = rt.prepare_step_blend((torch.ones(1), torch.ones(1)), (torch.ones(1), torch.ones(1)),
+                                      torch.zeros(1, dtype=torch.int32), torch.ones(1, dtype=torch.bool))
+    assert blend_ctx.step_epoch is rt._active_step_epoch
+    with pytest.raises(RuntimeError, match="stale LoRAStepContext"):
+        cap_ctx.index_select(torch.tensor([0]))
+    cap_ctx = blend_ctx
 
     # Switch back to eager (capture_id=None): eager calls must now be rejected in BOTH resident and tiered modes.
     monkeypatch.setattr(lora_rt_mod, "_current_capture_id", lambda _dev: None)
@@ -1331,7 +1361,10 @@ def test_qwen38_parameters_validate_and_runtime_enforce_slot_capacity_and_packag
 
 
 def _selected_lora_step(rt, req_ids, live, adapters, scales, x, y):
-    ctx = rt.prepare_step(adapters, scales, req_ids, live)
+    if rt.blend_slots == 1:
+        ctx = rt.prepare_step(adapters, scales, req_ids, live)
+    else:
+        ctx = rt.prepare_step_blend((adapters, adapters), (scales, -scales), req_ids, live)
     sub = ctx.index_select(req_ids.to(torch.int64))
     return rt.apply_projection(sub, 0, "self_attn.q_proj", x, y), sub
 
@@ -1348,6 +1381,8 @@ def lora_trace_runtime():
     rt._has_step_event = False
     rt._step_stream = None
     rt._active_step_epoch = rt_mod._StepEpoch()
+    rt.blend_slots = 1
+    rt.allow_negative_scale = True
     rt.num_adapters = 4
     rt.device_slots = 2
     rt.tiered = True
@@ -1461,7 +1496,39 @@ def test_lora_make_fx_apply_projection(proxy_runtime):
         trace(*args)
 
 
-def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecycle_guards(lora_trace_runtime, monkeypatch):
+def test_lora_make_fx_blend_pins_both_selectors_before_projection(proxy_runtime):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    rt = proxy_runtime
+    rt.blend_slots = 2
+    req_ids = torch.tensor([1, 0], dtype=torch.int32)
+    live = torch.tensor([True, False])
+
+    def project(a1, s1, a2, s2, x, y):
+        ctx = rt.prepare_step_blend((a1, a2), (s1, s2), req_ids, live)
+        return rt.apply_projection(ctx, 0, "self_attn.q_proj", x, y)
+
+    args = (torch.tensor([0., 1.]), torch.tensor([0., 0.5]),
+            torch.tensor([0., 2.]), torch.tensor([0., -1.5]),
+            torch.ones(2, 8, dtype=torch.bfloat16), torch.zeros(2, 8, dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="cannot execute eager steps once CUDA graph capture has begun"):
+        make_fx(project, tracing_mode="real")(*args)
+    trace = make_fx(project, tracing_mode="fake", _allow_non_fake_inputs=True)
+    graph = trace(*args).graph
+    resident, = graph.find_nodes(op="call_function", target=torch.ops.flare_lora.ensure_resident.default)
+    assert resident.args[13].meta["val"].shape == (4,)  # Both lanes in one pinning step.
+    first, second = graph.find_nodes(op="call_function", target=torch.ops.flare_lora.apply_add.default)
+    assert resident < first < second
+    assert first.args[:2] == second.args[:2] == tuple(graph.find_nodes(op="placeholder"))[-2:]
+    output, = graph.find_nodes(op="output")
+    assert output.args == (first.args[1],)
+    rt._export_sealed = True
+    with pytest.raises(RuntimeError, match="sealed"):
+        trace(*args)
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecycle_guards(lora_trace_runtime, monkeypatch, lanes):
     from ignition.preparation.aot import aot_forward
     from ignition.preparation.source_identity import source_roots
     from hyperflare_recipes.components.lora import runtime as rt_mod
@@ -1470,6 +1537,7 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
     monkeypatch.setattr(rt_mod, "ensure_resident_op", lambda *args, **kwargs: None)
     monkeypatch.setattr(rt_mod, "apply_add_op", lambda *args, **kwargs: None)
     rt = lora_trace_runtime
+    rt.blend_slots = lanes
 
     req_ids = torch.tensor([0, 1], dtype=torch.int32)
     live = torch.tensor([True, True])
@@ -1487,6 +1555,8 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
         scales[0] = scale
         out, ctx = compiled(_selected_lora_step, args)
         torch.testing.assert_close(ctx.token_scales, torch.tensor([scale, 0.0]))
+        if lanes == 2:
+            torch.testing.assert_close(ctx.blend_scales[1], torch.tensor([-scale, 0.0]))
         assert out is y
         assert ctx.step_epoch is rt._active_step_epoch
         _, next_ctx = single(_selected_lora_step, single_args)
@@ -1527,3 +1597,457 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
     assert not compiled.guard_check(_selected_lora_step, args)
     with pytest.raises(RuntimeError, match="closed"):
         closed_step(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 1.0]), x, y)
+
+
+
+
+def test_phase2_multi_lora_blend_contract_and_negative_scale():
+    from hyperflare_recipes.components.lora import (
+        bind_lora_contract,
+        lora_adapter_buffer_name,
+        lora_adapter_param_name,
+        lora_scale_buffer_name,
+        lora_scale_param_name,
+        resolve_token_lora,
+        resolve_token_lora_blend,
+    )
+
+    inputs_1 = {"prefill": {}, "decode": {}, "init": {}}
+    params_1 = bind_lora_contract(inputs_1, num_adapters=4, blend_slots=1, allow_negative_scale=False)
+    assert len(params_1) == 2
+    assert params_1[0]["name"] == "lora_adapter"
+    assert params_1[1]["name"] == "lora_scale"
+    assert params_1[1]["range"]["min"] == 0.0
+    assert "lora_adapters" in inputs_1["prefill"] and "lora_scales" in inputs_1["decode"]
+    assert "lora_adapters" not in inputs_1["init"]
+
+    inputs_3 = {"prefill": {}, "decode": {}, "speculative": {}}
+    params_3 = bind_lora_contract(inputs_3, num_adapters=5, blend_slots=3, allow_negative_scale=True)
+    assert len(params_3) == 6
+    for k in range(3):
+        assert params_3[2 * k]["name"] == lora_adapter_param_name(k)
+        assert params_3[2 * k + 1]["name"] == lora_scale_param_name(k)
+        assert params_3[2 * k + 1]["range"]["min"] == -2.0
+        assert params_3[2 * k + 1]["range"]["max"] == 2.0
+        for kind in ("prefill", "decode", "speculative"):
+            assert lora_adapter_buffer_name(k) in inputs_3[kind]
+            assert lora_scale_buffer_name(k) in inputs_3[kind]
+
+    a0 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    s0 = torch.tensor([0.8, -0.5, 2.5], dtype=torch.float32)
+    a1 = torch.tensor([2.0, 1.5, 1.0], dtype=torch.float32)
+    s1 = torch.tensor([-0.4, 1.0, -1.2], dtype=torch.float32)
+    req_ids = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+    live = torch.tensor([True, True, True, False], dtype=torch.bool)
+
+    tok_a_pos, tok_s_pos = resolve_token_lora(a0, s0, req_ids, live, num_adapters=4, allow_negative_scale=False)
+    assert tok_a_pos.tolist() == [1, 0, 3, 0]
+    assert tok_s_pos.tolist() == pytest.approx([0.8, 0.0, 2.5, 0.0])
+
+    blend_a, blend_s = resolve_token_lora_blend(
+        [a0, a1], [s0, s1], req_ids, live, num_adapters=4, allow_negative_scale=True
+    )
+    assert blend_a.shape == (2, 4) and blend_a.is_contiguous()
+    assert blend_s.shape == (2, 4) and blend_s.is_contiguous()
+    assert blend_a[0].is_contiguous() and blend_a[1].is_contiguous()
+    assert blend_a.tolist() == [[1, 2, 3, 0], [2, 0, 1, 0]]
+    assert blend_s[0].tolist() == pytest.approx([0.8, -0.5, 2.5, 0.0])
+    assert blend_s[1].tolist() == pytest.approx([-0.4, 0.0, -1.2, 0.0])
+
+
+def test_phase2_lora_parameters_and_qwen38_concurrency_blend_validation(tmp_path: Path):
+    from types import SimpleNamespace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.components.lora import LoRAParameters
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE, Qwen38Parameters
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
+
+    ctx = ParameterContext(command="prepare", recipe=QWEN4_35B_RECIPE)
+    dirs = []
+    for idx in range(4):
+        d = tmp_path / f"a{idx}"
+        d.mkdir()
+        (d / "adapter_config.json").write_text("{}")
+        (d / "adapter_model.safetensors").write_bytes(b"")
+        dirs.append(str(d))
+
+    with pytest.raises(UsageError, match="--lora-blend-slots > 1"):
+        LoRAParameters(blend_slots=2).validate(ctx)
+    with pytest.raises(UsageError, match="--lora-allow-negative-scale"):
+        LoRAParameters(allow_negative_scale=True).validate(ctx)
+    with pytest.raises(UsageError, match="blend_slots=2"):
+        LoRAParameters(adapters=tuple(dirs[:3]), device_slots=1, blend_slots=2).validate(ctx)
+
+    q_bad = Qwen38Parameters(
+        max_concurrency=2,
+        lora=LoRAParameters(adapters=tuple(dirs), device_slots=2, blend_slots=2),
+    )
+    with pytest.raises(UsageError, match=r"--max-concurrency=2 \* --lora-blend-slots=2"):
+        q_bad.validate(ctx)
+
+    q_ok = Qwen38Parameters(
+        max_concurrency=2,
+        lora=LoRAParameters(adapters=tuple(dirs), device_slots=4, blend_slots=2, allow_negative_scale=True),
+    )
+    q_ok.validate(ctx)
+
+    di = DecoderInputs.allocate(torch.device("cpu"), context=256, tokens=64, capacity=4, lora=True, lora_blend_slots=2)
+    assert len(di.lora_adapter_buffers()) == 2
+    assert len(di.lora_scale_buffers()) == 2
+    bufs = di.buffers()
+    assert "lora_adapters" in bufs and "lora_adapters_2" in bufs and "lora_adapters_3" not in bufs
+    assert "lora_scales" in bufs and "lora_scales_2" in bufs
+
+
+def test_lora_manifest_distinguishes_optional_draft_config_and_weights(tmp_path):
+    target = {"layers.0.self_attn.q_proj.lora_A.weight": torch.ones(1, 128),
+              "layers.0.self_attn.q_proj.lora_B.weight": torch.ones(256, 1)}
+    path = _write_peft_adapter(tmp_path / "adapter", rank=1, alpha=1, tensors=target)
+    config = path / "draft_adapter_config.json"
+    weights = path / "draft_adapter_model.safetensors"
+    sites = (*_demo_sites(), LoRASiteSpec(-1, "draft.fc", 8, 4, 8, 4, "column"))
+
+    def membership():
+        params = LoRAParameters((str(path),))
+        params.load_bank(sites, shard=TensorParallelShard(0, 1))
+        return next(v for k, s, v in params.manifest_parameters(ParameterContext()) if k == "lora.member_sha256")
+
+    target_only = membership()
+    config.write_text('{"r": 1}')
+    with pytest.raises(ValueError, match="must provide both"):
+        membership()
+    factors = {"fc.lora_A.weight": torch.ones(1, 8), "fc.lora_B.weight": torch.ones(4, 1)}
+    save_file(factors, weights)
+    with_draft = membership()
+    config.write_text('{"r": 1, "lora_alpha": 2}')
+    changed_config = membership()
+    factors["fc.lora_B.weight"].zero_()
+    save_file(factors, weights)
+    assert len({target_only, with_draft, changed_config, membership()}) == 4
+    config.unlink()
+    with pytest.raises(ValueError, match="must provide both"):
+        membership()
+    weights.unlink()
+    assert membership() == target_only
+
+
+def test_phase2_dflash2_draft_lora_sites_sibling_pack_and_tp_equivalence(tmp_path: Path):
+    from types import SimpleNamespace
+    from safetensors.torch import save_file
+    from hyperflare_recipes.components.lora import (
+        DRAFT_FC_LAYER,
+        LoRASiteSpec,
+        LoRASlabLayout,
+        build_dflash2_lora_sites,
+        load_lora_bank,
+        pack_adapter_slab,
+    )
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    class _DraftAttn:
+        heads = 4
+        kv_heads = 2
+        key_dim = 32
+
+    draft_cfg = SimpleNamespace(
+        text={"hidden_size": 128, "intermediate_size": 256, "dflash_config": {"target_layer_ids": [1, 2]}},
+        attention=_DraftAttn(),
+        layers=2,
+    )
+    shard_tp1 = TensorParallelShard(rank=0, world_size=1)
+    shard_r0 = TensorParallelShard(rank=0, world_size=2)
+    shard_r1 = TensorParallelShard(rank=1, world_size=2)
+
+    draft_sites_tp1 = build_dflash2_lora_sites(draft_cfg, shard_tp1)
+    assert any(s.key == (DRAFT_FC_LAYER, "draft.fc") and s.full_in_features == 256 and s.full_out_features == 128 for s in draft_sites_tp1)
+    assert len(draft_sites_tp1) == 1 + 2 * 7
+
+    target_site_tp1 = LoRASiteSpec(0, "self_attn.q_proj", 128, 128, 128, 128, "column", (0, 128))
+    all_sites_tp1 = (target_site_tp1, *draft_sites_tp1)
+
+    ad1 = tmp_path / "ad1"
+    ad1.mkdir()
+    (ad1 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    torch.manual_seed(42)
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn((8, 128), dtype=torch.bfloat16),
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn((128, 8), dtype=torch.bfloat16),
+        },
+        str(ad1 / "adapter_model.safetensors"),
+    )
+    (ad1 / "draft_adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+    save_file(
+        {
+            "fc.lora_A.weight": torch.randn((4, 256), dtype=torch.bfloat16),
+            "fc.lora_B.weight": torch.randn((128, 4), dtype=torch.bfloat16),
+            "layers.0.self_attn.q_proj.lora_A.weight": torch.randn((4, 128), dtype=torch.bfloat16),
+            "layers.0.self_attn.q_proj.lora_B.weight": torch.randn((128, 4), dtype=torch.bfloat16),
+            "layers.0.self_attn.o_proj.lora_A.weight": torch.randn((4, 128), dtype=torch.bfloat16),
+            "layers.0.self_attn.o_proj.lora_B.weight": torch.randn((128, 4), dtype=torch.bfloat16),
+        },
+        str(ad1 / "draft_adapter_model.safetensors"),
+    )
+
+    ad2 = tmp_path / "ad2"
+    ad2.mkdir()
+    (ad2 / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 8}))
+    save_file(
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn((8, 128), dtype=torch.bfloat16),
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn((128, 8), dtype=torch.bfloat16),
+            "draft.fc.lora_A.weight": torch.randn((8, 256), dtype=torch.bfloat16),
+            "draft.fc.lora_B.weight": torch.randn((128, 8), dtype=torch.bfloat16),
+        },
+        str(ad2 / "adapter_model.safetensors"),
+    )
+
+    bank_tp1 = load_lora_bank([ad1, ad2], all_sites_tp1, shard=shard_tp1)
+    assert bank_tp1.has_draft_sites
+    assert bank_tp1.pad_rank == 16
+    layout = LoRASlabLayout.build(bank_tp1.sites, pad_rank=bank_tp1.pad_rank)
+    assert (DRAFT_FC_LAYER, "draft.fc") in layout.sites
+    assert (0, "draft.self_attn.q_proj") in layout.sites
+    assert (0, "draft.self_attn.o_proj") in layout.sites
+    slab1 = pack_adapter_slab(bank_tp1.adapters[0], layout)
+    assert slab1.numel() == layout.slab_bytes
+
+    target_r0 = LoRASiteSpec(0, "self_attn.q_proj", 128, 64, 128, 128, "column", (0, 64))
+    target_r1 = LoRASiteSpec(0, "self_attn.q_proj", 128, 64, 128, 128, "column", (64, 128))
+    bank_r0 = load_lora_bank([ad1, ad2], (target_r0, *build_dflash2_lora_sites(draft_cfg, shard_r0)), shard=shard_r0)
+    bank_r1 = load_lora_bank([ad1, ad2], (target_r1, *build_dflash2_lora_sites(draft_cfg, shard_r1)), shard=shard_r1)
+    assert bank_r0.bank_sha256 == bank_r1.bank_sha256
+
+    x_fc = torch.randn((5, 256), dtype=torch.bfloat16)
+    a_full, b_full = bank_tp1.adapters[0].weights[(DRAFT_FC_LAYER, "draft.fc")]
+    y_ref = (x_fc.float() @ a_full.float().t()) @ b_full.float()
+    a0, b0 = bank_r0.adapters[0].weights[(DRAFT_FC_LAYER, "draft.fc")]
+    a1, b1 = bank_r1.adapters[0].weights[(DRAFT_FC_LAYER, "draft.fc")]
+    y_tp = torch.cat(((x_fc.float() @ a0.float().t()) @ b0.float(), (x_fc.float() @ a1.float().t()) @ b1.float()), dim=-1)
+    torch.testing.assert_close(y_tp, y_ref, atol=1e-4, rtol=1e-4)
+
+    x_o = torch.randn((5, 128), dtype=torch.bfloat16)
+    oa_full, ob_full = bank_tp1.adapters[0].weights[(0, "draft.self_attn.o_proj")]
+    yo_ref = (x_o.float() @ oa_full.float().t()) @ ob_full.float()
+    oa0, ob0 = bank_r0.adapters[0].weights[(0, "draft.self_attn.o_proj")]
+    oa1, ob1 = bank_r1.adapters[0].weights[(0, "draft.self_attn.o_proj")]
+    yo_tp = ((x_o[:, :64].float() @ oa0.float().t()) @ ob0.float()) + ((x_o[:, 64:].float() @ oa1.float().t()) @ ob1.float())
+    torch.testing.assert_close(yo_tp, yo_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_phase2_step_context_blend_slice_and_index_select():
+    from hyperflare_recipes.components.lora import LoRAStepContext
+
+    slots_kt = torch.tensor([[0, 1, -1, 0], [1, -1, 0, 0]], dtype=torch.int32)
+    scales_kt = torch.tensor([[0.8, 1.0, 0.0, 0.4], [-0.3, 0.0, 0.5, 0.6]], dtype=torch.float32)
+    ctx = LoRAStepContext(
+        runtime=None,
+        token_slots=slots_kt[0],
+        token_scales=scales_kt[0],
+        blend_slots=slots_kt,
+        blend_scales=scales_kt,
+    )
+    assert ctx.num_blend_slots == 2
+    sliced = ctx.slice(1, 3)
+    assert sliced.token_offset == 1
+    assert sliced.blend_slots[0].is_contiguous() and sliced.blend_slots[1].is_contiguous()
+    assert sliced.blend_slots.tolist() == [[1, -1], [-1, 0]]
+    torch.testing.assert_close(sliced.blend_scales, torch.tensor([[1.0, 0.0], [0.0, 0.5]]))
+
+    idx = torch.tensor([3, 0], dtype=torch.int64)
+    selected = ctx.index_select(idx)
+    assert selected.blend_slots[0].is_contiguous() and selected.blend_slots[1].is_contiguous()
+    assert selected.blend_slots.tolist() == [[0, 0], [0, 1]]
+    torch.testing.assert_close(selected.blend_scales, torch.tensor([[0.4, 0.8], [0.6, -0.3]]))
+
+
+def test_phase2_runtime_apply_lanes_zero_copy_blends_k_adapters_with_negative_scale(monkeypatch):
+    import threading
+    from hyperflare_recipes.components.lora import LoRASiteSpec, LoRASlabLayout, LoRAStepContext
+    from hyperflare_recipes.components.lora import runtime as lora_runtime_mod
+
+    rt = lora_runtime_mod.LoRARuntime.__new__(lora_runtime_mod.LoRARuntime)
+    rt._state_lock = threading.RLock()
+    rt._closed = False
+    rt._export_sealed = False
+    rt._graph_captured = False
+    rt._active_step_epoch = 7
+    rt._step_stream = None
+    rt.device = torch.device("cpu")
+    rt.device_pool = torch.empty((1,), dtype=torch.uint8)
+    rt.dir_meta = torch.empty((16,), dtype=torch.int64)
+    rt.mid_scratch = torch.zeros((8, 16), dtype=torch.float32)
+    rt.slab_bytes = 4096
+    rt.pad_rank = 16
+    rt.cache_dir = "/nonexistent"
+    rt.blend_slots = 3
+    rt.allow_negative_scale = True
+    site = LoRASiteSpec(0, "draft.self_attn.q_proj", 32, 32, 32, 32, "column", (0, 32))
+    rt.layout = LoRASlabLayout.build((site,), pad_rank=16)
+    assert rt.has_any_draft_site()
+
+    calls = []
+    def _fake_apply_add_op(x, y, mid, pool, meta, slots, scales, off_a, off_b, slab_bytes, pad_rank, in_f, out_f, col_off, cache_dir):
+        assert slots.is_contiguous() and scales.is_contiguous()
+        calls.append((slots.data_ptr(), scales.data_ptr(), slots.tolist(), scales.tolist(), col_off))
+        for t in range(x.shape[0]):
+            s = int(slots[t].item())
+            sc = float(scales[t].item())
+            if s >= 0 and sc != 0.0:
+                y[t, col_off : col_off + out_f] += sc * (s + 1)
+
+    monkeypatch.setattr(lora_runtime_mod, "apply_add_op", _fake_apply_add_op)
+
+    slots_kt = torch.tensor([[0, 2], [1, -1], [0, 1]], dtype=torch.int32)
+    scales_kt = torch.tensor([[0.5, 1.0], [-0.25, 0.0], [0.5, -0.5]], dtype=torch.float32)
+    ctx = LoRAStepContext(
+        runtime=rt,
+        token_slots=slots_kt[0],
+        token_scales=scales_kt[0],
+        step_epoch=7,
+        blend_slots=slots_kt,
+        blend_scales=scales_kt,
+    )
+    x = torch.zeros((2, 32), dtype=torch.bfloat16)
+    y = torch.zeros((2, 64), dtype=torch.bfloat16)
+    rt.apply_projection(ctx, 0, "draft.self_attn.q_proj", x, y, out_col_offset=16)
+
+    assert len(calls) == 3
+    for lane in range(3):
+        assert calls[lane][0] == slots_kt[lane].data_ptr()
+        assert calls[lane][1] == scales_kt[lane].data_ptr()
+    torch.testing.assert_close(y[0, 16:48].float(), torch.full((32,), 0.5))
+    torch.testing.assert_close(y[1, 16:48].float(), torch.full((32,), 2.0))
+    assert y[:, :16].abs().max().item() == 0.0
+    assert y[:, 48:].abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("projection", ["down_proj", "gate_proj"])
+def test_qwen_draft_mlp_fusion_with_rank_one_adapter(tmp_path, monkeypatch, projection):
+    from types import SimpleNamespace as NS
+    from b12x.gemm import blockscaled
+    from hyperflare_recipes.components import dflash2, mlp
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.components.lora import LoRAStepContext, build_dflash2_lora_sites
+    from hyperflare_recipes.components.lora import runtime as lora
+    from hyperflare_recipes.recipes.qwen38.dflash import SpeculativePreparation
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+
+    # At 32 rows the MXFP8 down weight qualifies for fusion in auto activation mode.
+    rows, width = 32, 128
+    dtype = torch.bfloat16
+    shard = TensorParallelShard(0, 1)
+    cfg = DFlash2Config(dict(EXPECTED, num_hidden_layers=1, hidden_size=width,
+                             intermediate_size=width, vocab_size=64))
+    unit = torch.zeros((1, width), dtype=dtype)
+    unit[0, 0] = 1
+    prefix = f"draft.layers.0.mlp.{projection}"
+    adapter = _write_peft_adapter(tmp_path, rank=1, alpha=1, tensors={
+        prefix + ".lora_A.weight": unit, prefix + ".lora_B.weight": unit.T.clone()})
+    bank = load_lora_bank([adapter], build_dflash2_lora_sites(cfg, shard), shard=shard)
+
+    def cpu_storage(rt, *, bank, **kwargs):
+        rt.device_pool = pack_adapter_slab(bank.adapters[0], rt.layout)
+        rt.mid_scratch = torch.empty(rows, rt.pad_rank)
+        rt.dir_meta = None
+
+    def cpu_apply(x, y, mid, pool, meta, slots, scales, off_a, off_b, slab, rank, n, m, col, cache):
+        a = pool[off_a:off_a + 2 * rank * n].view(dtype).view(rank, n)
+        b = pool[off_b:off_b + 2 * rank * m].view(dtype).view(rank, m)
+        y[:, col:col + m] += (x @ a.T @ b) * torch.where(slots == 0, scales, 0)[:, None]
+
+    monkeypatch.setattr(lora.LoRARuntime, "_initialize_storage", cpu_storage)
+    monkeypatch.setattr(lora, "init_lora_kernel", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(lora, "apply_add_op", cpu_apply)
+    rt = lora.LoRARuntime(bank, device=torch.device("cuda:0"), device_slots=1,
+                          max_tokens=rows, kernel_cache=tmp_path)
+
+    # CPU operator bodies; PreparedDraft and PreparedMLP own selection and execution order.
+    class Operator:
+        def __init__(self, run):
+            self.run = run
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, *args, **kwargs):
+            return self.run(*args, **kwargs)
+
+    class Convolution:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+        def prepare(self, x):
+            return x, None
+
+        def finish(self, x, coefficients):
+            self.result = x
+            return x
+
+        def can_fuse_residual_norm(self, *args, **kwargs):
+            return False
+
+    def swiglu(gu):
+        gate, up = gu.chunk(2, -1)
+        return torch.nn.functional.silu(gate) * up
+
+    def embedding(table, *args, **kwargs):
+        return Operator(lambda *, token_ids, num_rows: table[token_ids])
+
+    def linear(source, weight, *args, **kwargs):
+        return Operator(lambda x: x @ weight.T)
+
+    monkeypatch.setattr(dflash2, "PreparedShardedEmbedding", embedding)
+    monkeypatch.setattr(dflash2, "PreparedGroupedConvolution", Convolution)
+    monkeypatch.setattr(dflash2, "PreparedVocabularyProjection", linear)
+    selector = NS(prepare_features=lambda x: x)
+    monkeypatch.setattr(dflash2, "PreparedCandidateSelector",
+                        lambda *a, **kw: NS(functional=lambda **kw: selector))
+    monkeypatch.setattr(mlp, "UnquantizedProjection", linear)
+    # The base down matrix is identity; only its MXFP8 descriptor is needed for planning.
+    down = blockscaled.MXFP8LinearWeight(None, width, width, width)
+    monkeypatch.setattr(mlp, "QuantizedProjection", lambda *a, **kw: Operator(lambda x: x))
+    monkeypatch.setattr(mlp, "PreparedFusedSwiGLUDown", lambda *a, **kw: Operator(swiglu))
+    monkeypatch.setattr(mlp.hyperconnection, "run_swiglu",
+                        lambda gu, *, out, **kw: out.copy_(swiglu(gu)))
+    monkeypatch.setattr(mlp, "declare", lambda *a, **kw: None)
+
+    table = torch.ones(64, width, dtype=dtype)
+    gate_up = torch.zeros(2 * width, width, dtype=dtype)
+    gate_up[0, 0] = gate_up[width, 0] = 1
+    layer = NS(input_norm=table[0], post_attention_norm=table[0], attention_conv=None,
+               mlp_conv=None, mlp=mlp.MLPWeights(gate_up, down))
+    draft_weights = NS(layers=[layer], norm=table[0], selector=None)
+    weights = NS(geometry=NS(hidden_size=width, vocab_size=64, linear_num_key_heads=1),
+                 shard=shard, lora=rt, target_lm_head=table)
+    batch = rows // cfg.block_size
+    owner = SpeculativePreparation(weights=weights, draft_weights=draft_weights, draft_embedding=table,
+        draft_config=cfg, pool=NS(backing=table, gdn={0: NS(recurrent=unit.T)}),
+        requests=NS(capacity=batch, generation=torch.zeros(batch, dtype=torch.int64)), inputs=None,
+        scratch=None, workspaces=None, rotary=None, cache=None, table=None, session=None,
+        completion=None, frame=None, sequence=None, context=64, prefill_capacity=64, max_cache_pages=1)
+    metadata = NS(starts=torch.zeros(batch), token_ids=torch.zeros(rows, dtype=torch.long),
+                  live_counts=torch.tensor([rows]), sample_indices=torch.arange(rows))
+    draft = owner.forwards.draft(owner.weights, owner.draft_scratch, metadata, owner.pool,
+        **owner.collectives, session=None, name="draft", workspace=None,
+        attention_factory=lambda *a, **kw: lambda x, **kw: torch.zeros_like(x))
+    conv, prepared, _ = draft.layers[0][-3:]
+    assert isinstance(prepared, mlp.PreparedMLP)
+    assert (prepared.fused_swiglu_down is not None) == (projection == "gate_proj")
+    assert owner.weights.lora is rt
+    slots = torch.full((rows,), -1, dtype=torch.int32)
+    slots[0] = 0
+    scales = (slots == 0).float()
+    ctx = LoRAStepContext(owner.weights.lora, slots, scales, step_epoch=rt._active_step_epoch)
+    draft.forward(metadata, lora_ctx=ctx)
+    # Observe after LoRA and reduction, before the residual addition and final RMSNorm.
+    ones = torch.ones(rows, dtype=dtype)
+    expected = torch.zeros(rows, width, dtype=dtype)
+    expected[:, 0] = (torch.nn.functional.silu(ones) * (1 + scales) if projection == "down_proj"
+                      else torch.nn.functional.silu(ones + scales)).to(dtype)
+    torch.testing.assert_close(conv.result, expected, rtol=0, atol=0)

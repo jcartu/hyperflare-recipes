@@ -252,7 +252,7 @@ class PreparedContext:
     def functional(self):
         return self
 
-    def __call__(self, auxiliary, counts, metadata):
+    def __call__(self, auxiliary, counts, metadata, *, lora_ctx=None):
         m = metadata
         if not self.compact:
             positions = m.positions
@@ -275,12 +275,24 @@ class PreparedContext:
             # Metadata of a pool with a rotary offset region carries per-axis positions.
             rope = axes[indices] if self.compact else axes
         slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
-        gathered = self.gather(self.project(auxiliary))
+        local_proj = self.project(auxiliary)
+        if lora_ctx is not None:
+            local_proj = lora_ctx.runtime.apply_projection(lora_ctx, -1, "draft.fc", auxiliary, local_proj)
+        gathered = self.gather(local_proj)
         if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
             projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
         else:
             projected = self.norm(gathered)
         kv = self.project_kv(projected)
+        if lora_ctx is not None:
+            rt = lora_ctx.runtime
+            k_width = self.kv_heads * self.key_dim
+            v_width = self.kv_heads * self.value_dim
+            layer_stride = k_width + v_width
+            for layer_idx in range(len(self.layers)):
+                base_col = layer_idx * layer_stride
+                kv = rt.apply_projection(lora_ctx, layer_idx, "draft.self_attn.k_proj", projected, kv, out_col_offset=base_col)
+                kv = rt.apply_projection(lora_ctx, layer_idx, "draft.self_attn.v_proj", projected, kv, out_col_offset=base_col + k_width)
         if self._try_fused_kv_scatter(kv, rope, slots):
             return
         key_shape = (auxiliary.shape[0], self.kv_heads, self.key_dim)
@@ -375,6 +387,7 @@ class DraftAttention:
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace, inverse=None):
+        self.index = int(index)
         a, self.window = config.attention, config.attention.window
         self.block_size = scratch.block_size
         self.qkv = prepare_projection(source, weights.qkv, scratch.qkv,
@@ -411,13 +424,18 @@ class DraftAttention:
     def functional(self):
         return self
 
-    def project(self, source, metadata, *, rotary_cos_sin=None):
+    def project(self, source, metadata, *, rotary_cos_sin=None, lora_ctx=None):
         m = metadata
         q_heads, key_dim = self.query_shape[1], self.query_shape[2]
         kv_heads, value_dim = self.key_shape[1], self.value_shape[2]
         q_width = q_heads * key_dim
         kv_width = kv_heads * key_dim
         projected = self.qkv(source)
+        if lora_ctx is not None:
+            rt = lora_ctx.runtime
+            projected = rt.apply_projection(lora_ctx, self.index, "draft.self_attn.q_proj", source, projected, out_col_offset=0)
+            projected = rt.apply_projection(lora_ctx, self.index, "draft.self_attn.k_proj", source, projected, out_col_offset=q_width)
+            projected = rt.apply_projection(lora_ctx, self.index, "draft.self_attn.v_proj", source, projected, out_col_offset=q_width + kv_width)
         if (isinstance(self.q_norm, Qwen3RMSNorm) and isinstance(self.k_norm, Qwen3RMSNorm)
                 and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
                 and projected.shape[0] == self.query_shape[0]
@@ -454,10 +472,14 @@ class DraftAttention:
         return self.attention(query, k_cache=staged_key, v_cache=staged_value,
                               cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
 
-    def __call__(self, source, metadata, *, rotary_cos_sin=None):
-        _, query, key, value = self.project(source, metadata, rotary_cos_sin=rotary_cos_sin)
+    def __call__(self, source, metadata, *, rotary_cos_sin=None, lora_ctx=None):
+        _, query, key, value = self.project(source, metadata, rotary_cos_sin=rotary_cos_sin, lora_ctx=lora_ctx)
         attended = self.attend(query, key, value, metadata)
-        return self.reduce(self.output(attended.flatten(1)))
+        flat = attended.flatten(1)
+        out = self.output(flat)
+        if lora_ctx is not None:
+            out = lora_ctx.runtime.apply_projection(lora_ctx, self.index, "draft.self_attn.o_proj", flat, out)
+        return self.reduce(out)
 
 
 class PreparedDraft:
@@ -473,7 +495,7 @@ class PreparedDraft:
                  shortlist_only=False, shortlist_runtime=None,
                  logit_slice: tuple[int, int] | None = None,
                  selector_softcap_mode="before_correction", valid_vocabulary=None,
-                 embedding_norm_weight=None):
+                 embedding_norm_weight=None, lora_runtime=None):
         if selector_softcap_mode not in ("before_correction", "after_correction"):
             raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
         rows = metadata.starts.numel()
@@ -524,8 +546,12 @@ class PreparedDraft:
             attention = attention_factory(index, layer, attention_source, c, weights.shard, s, metadata, pool,
                 runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
                 workspace=workspace, **attention_kwargs)
+            has_draft_mlp_down = (
+                lora_runtime is not None and lora_runtime.has_site(index, "draft.mlp.down_proj")
+            )
             mlp = PreparedMLP(mlp_source, layer.mlp, s.mlp.gate_up, s.mlp.intermediate, s.mlp.output,
-                session=session, name=prefix + ".mlp", workspace=workspace).functional(session=session)
+                session=session, name=prefix + ".mlp", workspace=workspace,
+                allow_fused_swiglu_down=not has_draft_mlp_down).functional(session=session)
             reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".mlp.reduce").functional(session=session)
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
@@ -651,7 +677,7 @@ class PreparedDraft:
         positions = self._output_positions
         return unary.view(-1, positions, self.top_k), ids.long().view(-1, positions, self.top_k)
 
-    def forward(self, metadata):
+    def forward(self, metadata, *, lora_ctx=None):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         if self.embedding_norm is not None:
@@ -698,9 +724,17 @@ class PreparedDraft:
                                 cos_sin = _rotary_cos_sin(rope_pos, inv, attention_input.dtype)
                                 cached_inverse = inv
                                 cached_cos_sin = cos_sin
-                    attention_output = attention(attention_input, metadata=m, rotary_cos_sin=cos_sin)
+                    attention_output = (
+                        attention(attention_input, metadata=m, rotary_cos_sin=cos_sin)
+                        if lora_ctx is None
+                        else attention(attention_input, metadata=m, rotary_cos_sin=cos_sin, lora_ctx=lora_ctx)
+                    )
                 else:
-                    attention_output = attention(attention_input, metadata=m)
+                    attention_output = (
+                        attention(attention_input, metadata=m)
+                        if lora_ctx is None
+                        else attention(attention_input, metadata=m, lora_ctx=lora_ctx)
+                    )
                 if (isinstance(conv, PreparedGroupedConvolution) and isinstance(post_norm, Qwen3RMSNorm)
                         and conv.can_fuse_residual_norm(
                             attention_output, attention_coefficients, embedding, post_norm.weight
@@ -713,7 +747,24 @@ class PreparedDraft:
                     embedding = embedding + conv.finish(attention_output, attention_coefficients)
                     normalized = post_norm(embedding)
                 mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
-                mlp_output = reduce(mlp(mlp_input))
+                if lora_ctx is not None and lora_ctx.runtime.has_any_site(
+                    layer_index,
+                    ("draft.mlp.gate_proj", "draft.mlp.up_proj", "draft.mlp.down_proj"),
+                ):
+                    rt = lora_ctx.runtime
+                    gate_up = mlp.up_projection(mlp_input)
+                    half = gate_up.shape[-1] // 2
+                    gate_up = rt.apply_projection(lora_ctx, layer_index, "draft.mlp.gate_proj", mlp_input, gate_up, out_col_offset=0)
+                    gate_up = rt.apply_projection(lora_ctx, layer_index, "draft.mlp.up_proj", mlp_input, gate_up, out_col_offset=half)
+                    if mlp.fused_swiglu_down is not None:
+                        down = mlp.fused_swiglu_down(gate_up)
+                    else:
+                        inter = mlp.run_swiglu_functional(gate_up)
+                        down = mlp.down_projection(inter)
+                        down = rt.apply_projection(lora_ctx, layer_index, "draft.mlp.down_proj", inter, down)
+                    mlp_output = reduce(down)
+                else:
+                    mlp_output = reduce(mlp(mlp_input))
                 if layer_index + 1 < num_layers:
                     next_norm = self.layers[layer_index + 1][0]
                     if (isinstance(mlp_conv, PreparedGroupedConvolution) and isinstance(next_norm, Qwen3RMSNorm)
@@ -751,8 +802,8 @@ class PreparedDraft:
         selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
         return hidden, logits, selector_features
 
-    def __call__(self, metadata):
-        hidden, logits, selector_features = self.forward(metadata)
+    def __call__(self, metadata, *, lora_ctx=None):
+        hidden, logits, selector_features = self.forward(metadata, lora_ctx=lora_ctx)
         return logits, selector_features, {"head_hidden": hidden.view(-1, self._output_positions, self.hidden_size)}
 
     def scratch_tensors(self):

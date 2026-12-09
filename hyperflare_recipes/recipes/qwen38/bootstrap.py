@@ -76,7 +76,7 @@ from ignition.progress import phase
 from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
-from hyperflare_recipes.components.lora import LoRARuntime
+from hyperflare_recipes.components.lora import LoRARuntime, build_dflash2_lora_sites
 from .decoder import (
     qwen38_lora_sites,
     _PIPELINED_PREFILL_MIN_TOKENS,
@@ -179,6 +179,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.lora.device_slots
 
     @property
+    def lora_blend_slots(self) -> int:
+        return self.parameters.lora.blend_slots
+
+    @property
+    def lora_allow_negative_scale(self) -> bool:
+        return self.parameters.lora.allow_negative_scale
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -244,12 +252,13 @@ class PreparationConfig(BasePreparationConfig):
         if self.lora_adapters and self.shard_hyperconnections:
             raise ValueError("--lora cannot accompany --shard-hyperconnections")
         if self.lora_adapters and self.lora_device_slots > 0:
-            min_required = min(self.max_active, len(self.lora_adapters))
+            min_required = min(self.max_active * self.lora_blend_slots, len(self.lora_adapters))
             if self.lora_device_slots < min_required:
                 raise ValueError(
                     f"--lora-device-slots ({self.lora_device_slots}) must be >= "
-                    f"min(max_concurrency={self.max_active}, adapters={len(self.lora_adapters)}) = {min_required} "
-                    "so no valid concurrent batch can exceed VRAM slot capacity"
+                    f"min(max_concurrency={self.max_active} * blend_slots={self.lora_blend_slots}, "
+                    f"adapters={len(self.lora_adapters)}) = {min_required} "
+                    "so no valid concurrent blended batch can exceed VRAM slot capacity"
                 )
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
@@ -317,6 +326,12 @@ class PreparationConfig(BasePreparationConfig):
                    max((p for _, _, p in self.speculative_round_shapes), default=0) if self.mtp else self.request_capacity,
                    max((p + (b - 1) * w for _, b, w, p in self.mixed_shapes), default=0))
 
+    def lora_token_capacity(self, *, draft_block_size=1):
+        return max(self.token_capacity, self.prefill_chunk_size,
+                   *(b * w + p for _, b, w, p in self.mixed_shapes),
+                   *(b * max(w, draft_block_size if w > 1 else 1)
+                     for b, w, _ in self.speculative_round_shapes))
+
     @property
     def mixed_shapes(self):
         from ignition.components.capacity import mixed_shapes
@@ -372,12 +387,17 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
-def _lora_identity_fields(config, bank_sha256):
-    if bank_sha256 is None:
-        return {}
-    lora = config.parameters.lora
-    return {"lora_bank_sha256": bank_sha256, "lora_device_slots": lora.effective_device_slots(),
-            "lora_tiered": lora.tiered}
+def _graph_identity_fields(config, bank_sha256, draft_config=None):
+    fields = {}
+    if bank_sha256 is not None:
+        lora = config.parameters.lora
+        fields.update(lora_bank_sha256=bank_sha256, lora_device_slots=lora.effective_device_slots(),
+                      lora_tiered=lora.tiered, lora_blend_slots=lora.blend_slots,
+                      lora_allow_negative_scale=lora.allow_negative_scale)
+    if draft_config is not None:
+        encoded = json.dumps(draft_config.text, sort_keys=True, separators=(",", ":")).encode()
+        fields["dflash_config_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return fields
 
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
@@ -393,7 +413,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
-    value.update(_lora_identity_fields(config, lora_bank_sha256))
+    value.update(_graph_identity_fields(config, lora_bank_sha256, draft_config))
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -412,7 +432,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
                 value["draft"]["online_mxfp8_scope"] = config.online_mxfp8_scope
             if draft_config is not None:
                 spec = draft_spec(geometry)
-                value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
+                value["draft"].update(repository=spec.repository, revision=spec.revision)
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -735,28 +755,32 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
         has_steering = getattr(weights, "steering", None) is not None
         steering_hex = weights.steering.sha256.hex() if has_steering else None
+        has_dflash = config.mtp and config.speculative_method == "dflash2"
+        draft_config = None
+        if has_dflash:
+            from .draft_config import load as load_draft_config
+
+            draft_config = load_draft_config(config.draft_snapshot, geometry=g)
+            draft_config.validate_context(config.context)
         coordinator = CollectivePreparation(group) if group is not None else None
         if config.lora_adapters:
-            lora_max_tokens = max(
-                config.token_capacity,
-                config.prefill_chunk_size,
-                *(b * w + p for _, b, w, p in config.mixed_shapes),
-                *(b * w for b, w, _ in config.speculative_round_shapes),
-                *(p for _, _, p in config.speculative_round_shapes),
-            )
-            lora_bank = config.parameters.lora.load_bank(
-                qwen38_lora_sites(g, shard), shard=shard, coordinator=coordinator,
-            )
+            lora_sites = qwen38_lora_sites(g, shard)
+            if draft_config is not None:
+                lora_sites = (*lora_sites, *build_dflash2_lora_sites(draft_config, shard))
+            lora_bank = config.parameters.lora.load_bank(lora_sites, shard=shard, coordinator=coordinator)
             lora_runtime = LoRARuntime(
                 lora_bank,
                 device=device,
                 device_slots=config.lora_device_slots,
-                max_tokens=lora_max_tokens,
-                max_batch_adapters=config.max_active,
+                max_tokens=config.lora_token_capacity(
+                    draft_block_size=draft_config.block_size if lora_bank.has_draft_sites else 1),
+                max_batch_adapters=config.max_active * config.lora_blend_slots,
                 kernel_cache=config.kernel_cache,
                 core_storage=core_storage,
                 rank=shard.rank,
                 world_size=shard.world_size,
+                blend_slots=config.lora_blend_slots,
+                allow_negative_scale=config.lora_allow_negative_scale,
             )
             del lora_bank
             weights = replace(weights, lora=lora_runtime)
@@ -768,8 +792,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             release_page_cache(manifest.shard_paths)
         mtp_weights = None
         has_mtp = config.mtp and config.speculative_method == "mtp"
-        has_dflash = config.mtp and config.speculative_method == "dflash2"
-        draft_config = draft_weights = draft_head = draft_embedding = None
+        draft_weights = draft_head = draft_embedding = None
         if has_mtp:
             from .mtp_weights import MTPWeights
 
@@ -779,11 +802,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 shard_hyperconnections=config.shard_hyperconnections,
                 expert_quantization=config.mtp_expert_quantization)
         if has_dflash:
-            from .draft_config import load as load_draft_config
             from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
-            draft_config = load_draft_config(config.draft_snapshot, geometry=g)
-            draft_config.validate_context(config.context)
             draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                               progress=progress, online_mxfp8=config.online_mxfp8)
             from .dflash import draft_embedding as rank_draft_embedding
@@ -877,7 +897,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                        **({"expert_scale_compression": config.expert_scale_compression}
                           if config.expert_scale_compression is not None else {}),
                        **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {})},
-            forward_namespace={**tiered.identity_fields(), **_lora_identity_fields(config, lora_hex)},
+            forward_namespace={**tiered.identity_fields(), **_graph_identity_fields(config, lora_hex, draft_config)},
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
     except BaseException:
@@ -910,7 +930,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering, lora=has_lora)
+            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering, lora=has_lora, lora_blend_slots=config.lora_blend_slots)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
@@ -1157,7 +1177,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
                         snapshot_fields = tuple(
-                            f for f in forward_fields if f not in ("steering_scales", "lora_adapters", "lora_scales")
+                            f for f in forward_fields if f != "steering_scales" and not f.startswith("lora_")
                         )
                         fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
@@ -1298,7 +1318,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering, lora_adapters=0 if lora_runtime is None else lora_runtime.num_adapters),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering, lora_adapters=0 if lora_runtime is None else lora_runtime.num_adapters, lora_blend_slots=config.lora_blend_slots, lora_allow_negative_scale=config.lora_allow_negative_scale),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if (

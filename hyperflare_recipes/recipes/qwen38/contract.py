@@ -41,11 +41,16 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False, lora_adapters=0):
+            regions=(), steering=False, lora_adapters=0, lora_blend_slots=1, lora_allow_negative_scale=False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = [
         *bind_steering_contract(inputs, enabled=steering),
-        *bind_lora_contract(inputs, num_adapters=lora_adapters),
+        *bind_lora_contract(
+            inputs,
+            num_adapters=lora_adapters,
+            blend_slots=lora_blend_slots,
+            allow_negative_scale=lora_allow_negative_scale,
+        ),
     ]
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)

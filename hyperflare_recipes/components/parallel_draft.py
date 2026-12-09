@@ -971,7 +971,30 @@ class PreparedParallelDraftRound:
             draft_metadata = Metadata.pack(before, draft_lengths, states,
                 o.inputs.page_tables[safe], draft_inputs, o.inputs.live_rows,
                 token_capacity=b * block, sample_count=b * block, rotary_offset=offsets)
-            result = self.draft(draft_metadata)
+            draft_lora_ctx = None
+            lora_rt = getattr(o.weights, "lora", None)
+            if lora_rt is not None and lora_rt.has_any_draft_site():
+                draft_req_ids = draft_metadata.requests.to(torch.int32)
+                draft_live = draft_metadata.positions >= 0
+                if getattr(lora_rt, "blend_slots", 1) > 1:
+                    draft_lora_ctx = lora_rt.prepare_step_blend(
+                        o.inputs.lora_adapter_buffers(),
+                        o.inputs.lora_scale_buffers(),
+                        draft_req_ids,
+                        draft_live,
+                    )
+                else:
+                    draft_lora_ctx = lora_rt.prepare_step(
+                        o.inputs.lora_adapters,
+                        o.inputs.lora_scales,
+                        draft_req_ids,
+                        draft_live,
+                    )
+            result = (
+                self.draft(draft_metadata)
+                if draft_lora_ctx is None
+                else self.draft(draft_metadata, lora_ctx=draft_lora_ctx)
+            )
             draft_output, selector_features = result[:2]
             features = result[2] if len(result) == 3 else None
             unary = shortlist_ids = draft_logits = None
@@ -1247,9 +1270,10 @@ class PreparedParallelDraftRound:
             hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
-        if getattr(self, "overlap_context", False):
+        has_draft_lora = getattr(o.weights, "lora", None) is not None and o.weights.lora.has_any_draft_site()
+        if not has_draft_lora and getattr(self, "overlap_context", False):
             pending_context = self.context.start_prepare(auxiliary, metadata)
-        elif getattr(self, "overlap_context_main", False):
+        elif not has_draft_lora and getattr(self, "overlap_context_main", False):
             pending_context = self.context.start_prepare_main(auxiliary)
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
@@ -1349,5 +1373,27 @@ class PreparedParallelDraftRound:
             else:
                 self.context.commit_prepared(pending_context, counts, metadata)
         elif self.context is not None:
-            self.context(auxiliary, counts, metadata)
+            ctx_lora = None
+            lora_rt = getattr(o.weights, "lora", None)
+            if lora_rt is not None and lora_rt.has_any_draft_site():
+                ctx_req_ids = metadata.requests.to(torch.int32)
+                ctx_live = metadata.positions >= 0
+                if getattr(lora_rt, "blend_slots", 1) > 1:
+                    ctx_lora = lora_rt.prepare_step_blend(
+                        o.inputs.lora_adapter_buffers(),
+                        o.inputs.lora_scale_buffers(),
+                        ctx_req_ids,
+                        ctx_live,
+                    )
+                else:
+                    ctx_lora = lora_rt.prepare_step(
+                        o.inputs.lora_adapters,
+                        o.inputs.lora_scales,
+                        ctx_req_ids,
+                        ctx_live,
+                    )
+            if ctx_lora is None:
+                self.context(auxiliary, counts, metadata)
+            else:
+                self.context(auxiliary, counts, metadata, lora_ctx=ctx_lora)
         return metadata, acceptance, committed

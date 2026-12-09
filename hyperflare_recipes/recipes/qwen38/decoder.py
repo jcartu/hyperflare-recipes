@@ -2415,12 +2415,20 @@ class PreparedDecoder:
                     or getattr(runtime.inputs, "lora_adapters", None) is None
                     or getattr(runtime.inputs, "lora_scales", None) is None):
                 raise ValueError("LoRA-enabled Qwen decoder requires submission-row lora_adapters and lora_scales")
-            lora_ctx = self._lora.prepare_step(
-                runtime.inputs.lora_adapters,
-                runtime.inputs.lora_scales,
-                runtime.qsa.request_ids,
-                runtime.qsa.query_positions >= 0,
-            )
+            if getattr(self._lora, "blend_slots", 1) > 1:
+                lora_ctx = self._lora.prepare_step_blend(
+                    runtime.inputs.lora_adapter_buffers(),
+                    runtime.inputs.lora_scale_buffers(),
+                    runtime.qsa.request_ids,
+                    runtime.qsa.query_positions >= 0,
+                )
+            else:
+                lora_ctx = self._lora.prepare_step(
+                    runtime.inputs.lora_adapters,
+                    runtime.inputs.lora_scales,
+                    runtime.qsa.request_ids,
+                    runtime.qsa.query_positions >= 0,
+                )
         hidden = None
         if self.row_shard_dma:
             if self._lora is not None:

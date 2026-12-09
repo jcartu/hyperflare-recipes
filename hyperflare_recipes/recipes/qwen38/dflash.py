@@ -219,7 +219,36 @@ class PreparedQwenContextAbsorption:
             rotary_positions=runtime.qsa.rope_positions)
         runtime.capture_metadata = metadata
         _, _, auxiliary, _ = decoder(runtime)
-        self.context(auxiliary.draft_features, metadata.lengths, metadata)
+        ctx_lora = None
+        lora_rt = getattr(decoder, "_lora", None)
+        if lora_rt is not None and lora_rt.has_any_draft_site():
+            aux_rows = auxiliary.draft_features.shape[0]
+            if getattr(self.context, "compact", False):
+                if metadata.starts.numel() != 1:
+                    raise RuntimeError("compact DFlash2 context with LoRA requires single-request prefill")
+                ctx_req_ids = metadata.requests[0:1].to(torch.int32).expand(aux_rows).contiguous()
+                ctx_live = (metadata.positions[0:1] >= 0).expand(aux_rows).contiguous()
+            else:
+                ctx_req_ids = metadata.requests.to(torch.int32)
+                ctx_live = metadata.positions >= 0
+            if getattr(lora_rt, "blend_slots", 1) > 1:
+                ctx_lora = lora_rt.prepare_step_blend(
+                    runtime.inputs.lora_adapter_buffers(),
+                    runtime.inputs.lora_scale_buffers(),
+                    ctx_req_ids,
+                    ctx_live,
+                )
+            else:
+                ctx_lora = lora_rt.prepare_step(
+                    runtime.inputs.lora_adapters,
+                    runtime.inputs.lora_scales,
+                    ctx_req_ids,
+                    ctx_live,
+                )
+        if ctx_lora is None:
+            self.context(auxiliary.draft_features, metadata.lengths, metadata)
+        else:
+            self.context(auxiliary.draft_features, metadata.lengths, metadata, lora_ctx=ctx_lora)
 
 
 class SpeculativePreparation(DFlash2Preparation):
@@ -245,7 +274,7 @@ class SpeculativePreparation(DFlash2Preparation):
             key_heads=key_heads, value_heads=heads, width=verification_width)
         facade = SimpleNamespace(config=SimpleNamespace(
             text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
-            draft=draft_weights, shard=weights.shard)
+            draft=draft_weights, shard=weights.shard, lora=weights.lora)
 
         def decoder(weights, tables, scratch, metadata, pool, **kwargs):
             return PreparedTarget(self, scratch, metadata, **kwargs)

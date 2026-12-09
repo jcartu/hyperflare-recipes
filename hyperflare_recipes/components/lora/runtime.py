@@ -24,7 +24,8 @@ from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .contract import resolve_token_lora
+from collections.abc import Sequence
+from .contract import MAX_LORA_BLEND_SLOTS, resolve_token_lora, resolve_token_lora_blend
 from .kernel_ext import (
     _validate_trusted_ancestors,
     apply_add_op,
@@ -86,6 +87,12 @@ class LoRAStepContext:
     token_offset: int = 0          # disjoint row offset into runtime.mid_scratch
     step_epoch: _StepEpoch | None = None
     capture_id: int | None = None  # CUDA graph capture ID (None for eager contexts)
+    blend_slots: torch.Tensor | None = None   # optional int32[K, T] when K > 1 (each lane [T] is contiguous)
+    blend_scales: torch.Tensor | None = None  # optional float32[K, T] when K > 1 (each lane [T] is contiguous)
+
+    @property
+    def num_blend_slots(self) -> int:
+        return 1 if self.blend_slots is None else int(self.blend_slots.shape[0])
 
     def slice(self, start: int, end: int) -> LoRAStepContext:
         return LoRAStepContext(
@@ -95,6 +102,8 @@ class LoRAStepContext:
             token_offset=self.token_offset + int(start),
             step_epoch=self.step_epoch,
             capture_id=self.capture_id,
+            blend_slots=None if self.blend_slots is None else self.blend_slots[:, start:end],
+            blend_scales=None if self.blend_scales is None else self.blend_scales[:, start:end],
         )
 
     def index_select(self, indices: torch.Tensor) -> LoRAStepContext:
@@ -115,6 +124,8 @@ class LoRAStepContext:
                 token_offset=self.token_offset,
                 step_epoch=self.step_epoch,
                 capture_id=self.capture_id,
+                blend_slots=None if self.blend_slots is None else torch.index_select(self.blend_slots, 1, indices),
+                blend_scales=None if self.blend_scales is None else torch.index_select(self.blend_scales, 1, indices),
             )
         lock = getattr(self.runtime, "_state_lock", None) if self.runtime is not None else None
         with lock if lock is not None else nullcontext():
@@ -157,6 +168,8 @@ class LoRAStepContext:
                 token_offset=self.token_offset,
                 step_epoch=self.step_epoch,
                 capture_id=self.capture_id,
+                blend_slots=None if self.blend_slots is None else torch.index_select(self.blend_slots, 1, indices),
+                blend_scales=None if self.blend_scales is None else torch.index_select(self.blend_scales, 1, indices),
             )
             if is_cuda and not capturing and self.runtime is not None and cur_stream is not None:
                 self.runtime._step_event.record(cur_stream)
@@ -166,6 +179,9 @@ class LoRAStepContext:
 
 class LoRARuntime:
     """Owns resident or tiered AsyncTransfer LoRA pools, directory state, and projection hooks."""
+
+    blend_slots: int = 1
+    allow_negative_scale: bool = False
 
     def __init__(
         self,
@@ -183,12 +199,18 @@ class LoRARuntime:
         channel_name: str = "lora",
         ring_capacity: int = DEFAULT_RING_CAPACITY,
         completion_slots: int = DEFAULT_COMPLETION_SLOTS,
+        blend_slots: int = 1,
+        allow_negative_scale: bool = False,
     ) -> None:
         if bank.num_adapters < 1:
             raise ValueError("LoRARuntime requires at least one LoRA adapter")
         if max_tokens < 1:
             raise ValueError("LoRARuntime requires positive max_tokens")
+        if type(blend_slots) is not int or not (1 <= blend_slots <= MAX_LORA_BLEND_SLOTS):
+            raise ValueError(f"blend_slots must be in 1..{MAX_LORA_BLEND_SLOTS}, got {blend_slots!r}")
 
+        self.blend_slots = blend_slots
+        self.allow_negative_scale = bool(allow_negative_scale)
         self._bank_sha256 = bank.bank_sha256
         dev = torch.device(device)
         if dev.type != "cuda":
@@ -418,6 +440,9 @@ class LoRARuntime:
     def has_any_site(self, layer: int, modules: tuple[str, ...]) -> bool:
         return any((layer, m) in self.layout.sites for m in modules)
 
+    def has_any_draft_site(self) -> bool:
+        return any(module.startswith("draft.") for _, module in self.layout.sites)
+
     def register_buffers(self, buffers: dict[str, torch.Tensor]) -> None:
         if not self.tiered:
             return
@@ -591,6 +616,7 @@ class LoRARuntime:
                 request_ids,
                 live_mask,
                 num_adapters=self.num_adapters,
+                allow_negative_scale=self.allow_negative_scale,
             )
             num_tokens = int(token_adapters.numel())
             if num_tokens > self.max_tokens:
@@ -647,6 +673,7 @@ class LoRARuntime:
                 request_ids,
                 live_mask,
                 num_adapters=self.num_adapters,
+                allow_negative_scale=self.allow_negative_scale,
             )
             num_tokens = int(token_adapters.numel())
             if num_tokens > self.max_tokens:
@@ -691,6 +718,193 @@ class LoRARuntime:
                 capture_id=cur_capture_id,
             )
 
+    def prepare_step_blend(
+        self,
+        lora_adapters_seq: Sequence[torch.Tensor],
+        lora_scales_seq: Sequence[torch.Tensor],
+        request_ids: torch.Tensor,
+        live_mask: torch.Tensor,
+    ) -> LoRAStepContext:
+        """Resolve K per-request blended LoRA lanes and atomically pin all active adapters in VRAM."""
+        k_blend = len(lora_adapters_seq)
+        if k_blend == 1:
+            return self.prepare_step(lora_adapters_seq[0], lora_scales_seq[0], request_ids, live_mask)
+        if k_blend != self.blend_slots:
+            raise ValueError(
+                f"prepare_step_blend received {k_blend} blend slots, expected configured blend_slots={self.blend_slots}"
+            )
+        if _is_metadata_trace(lora_adapters_seq[0]):
+            if self._closed:
+                raise RuntimeError("LoRARuntime is closed")
+            if self._export_sealed:
+                raise RuntimeError("LoRARuntime is sealed for exported graph execution")
+            adapters_2d, scales_2d = resolve_token_lora_blend(
+                lora_adapters_seq,
+                lora_scales_seq,
+                request_ids,
+                live_mask,
+                num_adapters=self.num_adapters,
+                allow_negative_scale=self.allow_negative_scale,
+            )
+            num_tokens = int(adapters_2d.shape[1])
+            if num_tokens > self.max_tokens:
+                raise ValueError(
+                    f"LoRA step token count {num_tokens} exceeds configured max_tokens {self.max_tokens}"
+                )
+            flat_adapters = adapters_2d.view(-1)
+            flat_scales = scales_2d.view(-1)
+            flat_slots = torch.empty_like(flat_adapters, dtype=torch.int32)
+            ensure_resident_op(
+                self.control_tensor,
+                self.device_completions,
+                self.dir_meta,
+                self.device_pool,
+                self.vram_slot,
+                self.vram_owner,
+                self.vram_last_use,
+                self.vram_pin_step,
+                self.ram_slot,
+                self.ram_owner,
+                self.ram_last_use,
+                self.ram_pin_step,
+                self.comp_expected,
+                flat_adapters,
+                flat_scales,
+                flat_slots,
+                self.num_adapters,
+                self.slab_bytes,
+                0 if self.tiered else 1,
+                self.cache_dir,
+            )
+            slots_2d = flat_slots.view(k_blend, num_tokens)
+            self._active_step_epoch = _StepEpoch()
+            return LoRAStepContext(
+                runtime=self,
+                token_slots=slots_2d[0],
+                token_scales=scales_2d[0],
+                step_epoch=self._active_step_epoch,
+                blend_slots=slots_2d,
+                blend_scales=scales_2d,
+            )
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("LoRARuntime is closed")
+            if self._export_sealed:
+                raise RuntimeError("LoRARuntime is sealed for exported graph execution")
+            cur_capture_id = _current_capture_id(self.device)
+            capturing = cur_capture_id is not None
+            if self._graph_captured and not capturing:
+                raise RuntimeError(
+                    "LoRARuntime cannot execute eager steps once CUDA graph capture has begun"
+                )
+            cur_stream = torch.cuda.current_stream(self.device)
+            if not capturing and self._has_step_event:
+                cur_stream.wait_event(self._step_event)
+            adapters_2d, scales_2d = resolve_token_lora_blend(
+                lora_adapters_seq,
+                lora_scales_seq,
+                request_ids,
+                live_mask,
+                num_adapters=self.num_adapters,
+                allow_negative_scale=self.allow_negative_scale,
+            )
+            num_tokens = int(adapters_2d.shape[1])
+            if num_tokens > self.max_tokens:
+                raise ValueError(
+                    f"LoRA step token count {num_tokens} exceeds configured max_tokens {self.max_tokens}"
+                )
+            flat_adapters = adapters_2d.view(-1)
+            flat_scales = scales_2d.view(-1)
+            flat_slots = torch.empty_like(flat_adapters, dtype=torch.int32)
+            ensure_resident_op(
+                self.control_tensor,
+                self.device_completions,
+                self.dir_meta,
+                self.device_pool,
+                self.vram_slot,
+                self.vram_owner,
+                self.vram_last_use,
+                self.vram_pin_step,
+                self.ram_slot,
+                self.ram_owner,
+                self.ram_last_use,
+                self.ram_pin_step,
+                self.comp_expected,
+                flat_adapters,
+                flat_scales,
+                flat_slots,
+                self.num_adapters,
+                self.slab_bytes,
+                0 if self.tiered else 1,
+                self.cache_dir,
+            )
+            slots_2d = flat_slots.view(k_blend, num_tokens)
+            self._step_stream = cur_stream
+            if capturing:
+                self._graph_captured = True
+            else:
+                self._step_event.record(cur_stream)
+                self._has_step_event = True
+            self._active_step_epoch = _StepEpoch()
+            return LoRAStepContext(
+                runtime=self,
+                token_slots=slots_2d[0],
+                token_scales=scales_2d[0],
+                step_epoch=self._active_step_epoch,
+                capture_id=cur_capture_id,
+                blend_slots=slots_2d,
+                blend_scales=scales_2d,
+            )
+
+    def _apply_lanes(
+        self,
+        step_ctx: LoRAStepContext,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        mid_slice: torch.Tensor,
+        entry: Any,
+        out_col_offset: int,
+    ) -> None:
+        if step_ctx.blend_slots is None:
+            apply_add_op(
+                x,
+                y,
+                mid_slice,
+                self.device_pool,
+                self.dir_meta,
+                step_ctx.token_slots,
+                step_ctx.token_scales,
+                entry.off_a,
+                entry.off_b,
+                self.slab_bytes,
+                self.pad_rank,
+                entry.site.in_features,
+                entry.site.out_features,
+                int(out_col_offset),
+                self.cache_dir,
+            )
+            return
+        k_blend = int(step_ctx.blend_slots.shape[0])
+        assert step_ctx.blend_scales is not None
+        for lane in range(k_blend):
+            apply_add_op(
+                x,
+                y,
+                mid_slice,
+                self.device_pool,
+                self.dir_meta,
+                step_ctx.blend_slots[lane],
+                step_ctx.blend_scales[lane],
+                entry.off_a,
+                entry.off_b,
+                self.slab_bytes,
+                self.pad_rank,
+                entry.site.in_features,
+                entry.site.out_features,
+                int(out_col_offset),
+                self.cache_dir,
+            )
+
     def apply_projection(
         self,
         step_ctx: LoRAStepContext | None,
@@ -722,23 +936,7 @@ class LoRARuntime:
                     f"exceeds mid_scratch capacity {self.mid_scratch.shape[0]}"
                 )
             mid_slice = self.mid_scratch[step_ctx.token_offset : step_ctx.token_offset + x.shape[0]]
-            apply_add_op(
-                x,
-                y,
-                mid_slice,
-                self.device_pool,
-                self.dir_meta,
-                step_ctx.token_slots,
-                step_ctx.token_scales,
-                entry.off_a,
-                entry.off_b,
-                self.slab_bytes,
-                self.pad_rank,
-                entry.site.in_features,
-                entry.site.out_features,
-                int(out_col_offset),
-                self.cache_dir,
-            )
+            self._apply_lanes(step_ctx, x, y, mid_slice, entry, int(out_col_offset))
             return y
         with self._state_lock:
             if self._closed:
@@ -773,23 +971,7 @@ class LoRARuntime:
                         "LoRARuntime.apply_projection() must execute on the same CUDA stream as prepare_step()"
                     )
             mid_slice = self.mid_scratch[step_ctx.token_offset : step_ctx.token_offset + x.shape[0]]
-            apply_add_op(
-                x,
-                y,
-                mid_slice,
-                self.device_pool,
-                self.dir_meta,
-                step_ctx.token_slots,
-                step_ctx.token_scales,
-                entry.off_a,
-                entry.off_b,
-                self.slab_bytes,
-                self.pad_rank,
-                entry.site.in_features,
-                entry.site.out_features,
-                int(out_col_offset),
-                self.cache_dir,
-            )
+            self._apply_lanes(step_ctx, x, y, mid_slice, entry, int(out_col_offset))
             if is_cuda and not capturing and cur_stream is not None:
                 self._step_event.record(cur_stream)
                 self._has_step_event = True

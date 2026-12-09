@@ -41,6 +41,7 @@ class DFlash2Preparation:
         self.logprob_runtime = logprob_runtime
         self.markov_runtime = None
         self.owners = []
+        lora_runtime = getattr(weights, "lora", None)
         self.forwards = SimpleNamespace(decoder=decoder,
             context=partial(PreparedContext, runtime=gather_runtime, coordinator=coordinator, examples=self.examples),
             draft=partial(PreparedDraft, embedding=embedding, head=head,
@@ -48,7 +49,8 @@ class DFlash2Preparation:
                 selector_softcap_mode=selector_softcap_mode, valid_vocabulary=valid_vocabulary,
                 embedding_norm_weight=embedding_norm_weight,
                 embedding_runtime=gather_runtime, examples=self.examples,
-                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime), markov=None)
+                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime,
+                lora_runtime=lora_runtime), markov=None)
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
         block_size = width if block_size is None else block_size

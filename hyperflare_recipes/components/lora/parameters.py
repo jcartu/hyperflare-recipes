@@ -65,7 +65,22 @@ class LoRAParameters(ParameterGroup):
         metavar="N",
         min_value=0,
         scope=ParameterScope.DEPLOYMENT,
-        help="hot VRAM LoRA adapter slots (0 or >= len(adapters) keeps all resident; min(max_concurrency, len(adapters)) <= N < len(adapters) enables tiered AsyncTransfer swapping)",
+        help="hot VRAM LoRA adapter slots (0 or >= len(adapters) keeps all resident; min(max_concurrency * blend_slots, len(adapters)) <= N < len(adapters) enables tiered AsyncTransfer swapping)",
+    )
+    blend_slots: int = param(
+        1,
+        flag="--lora-blend-slots",
+        metavar="K",
+        min_value=1,
+        max_value=4,
+        scope=ParameterScope.DEPLOYMENT,
+        help="simultaneous LoRA blend slots per request (1 = single lora_adapter/lora_scale; 2..4 adds lora_adapter_2..K and lora_scale_2..K)",
+    )
+    allow_negative_scale: bool = param(
+        False,
+        flag="--lora-allow-negative-scale",
+        scope=ParameterScope.DEPLOYMENT,
+        help="allow negative per-request lora_scale values in [-2, 2] for task-arithmetic adapter subtraction",
     )
 
     @property
@@ -131,8 +146,19 @@ class LoRAParameters(ParameterGroup):
         super().validate(context)
         if type(self.device_slots) is not int or self.device_slots < 0:
             raise UsageError("--lora-device-slots must be a non-negative integer")
+        if type(self.blend_slots) is not int or not (1 <= self.blend_slots <= 4):
+            raise UsageError("--lora-blend-slots must be an integer between 1 and 4")
         if self.device_slots > 0 and not self.adapters:
             raise UsageError("--lora-device-slots requires at least one --lora adapter path")
+        if self.blend_slots > 1 and not self.adapters:
+            raise UsageError("--lora-blend-slots > 1 requires at least one --lora adapter path")
+        if self.allow_negative_scale and not self.adapters:
+            raise UsageError("--lora-allow-negative-scale requires at least one --lora adapter path")
+        if self.tiered and self.effective_device_slots() < min(len(self.adapters), self.blend_slots):
+            raise UsageError(
+                f"--lora-device-slots ({self.device_slots}) must be >= min(len(adapters)={len(self.adapters)}, "
+                f"blend_slots={self.blend_slots}) so a single blended request can fit in VRAM"
+            )
         if len(self.adapters) > 256:
             raise UsageError("at most 256 --lora adapters are supported per prepared core")
         for raw_path in self.adapters:
@@ -166,6 +192,8 @@ class LoRAParameters(ParameterGroup):
             ("lora.member_sha256", ParameterScope.COMBINE, tuple(self._loaded_members)),
             ("lora.device_slots", ParameterScope.DEPLOYMENT, self.effective_device_slots()),
             ("lora.tiered", ParameterScope.DEPLOYMENT, self.tiered),
+            ("lora.blend_slots", ParameterScope.DEPLOYMENT, int(self.blend_slots)),
+            ("lora.allow_negative_scale", ParameterScope.DEPLOYMENT, bool(self.allow_negative_scale)),
         ]
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
@@ -176,6 +204,10 @@ class LoRAParameters(ParameterGroup):
             args.extend(("--lora", path))
         if self.device_slots > 0:
             args.extend(("--lora-device-slots", str(self.device_slots)))
+        if self.blend_slots > 1:
+            args.extend(("--lora-blend-slots", str(self.blend_slots)))
+        if self.allow_negative_scale:
+            args.append("--lora-allow-negative-scale")
         return args
 
     def status_parts(self, context: ParameterContext) -> list[str]:
@@ -191,7 +223,12 @@ class LoRAParameters(ParameterGroup):
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         if not self.adapters:
             return {}
-        return {
+        out = {
             "lora_adapters": list(self.adapters),
             "lora_device_slots": int(self.device_slots),
         }
+        if self.blend_slots > 1:
+            out["lora_blend_slots"] = int(self.blend_slots)
+        if self.allow_negative_scale:
+            out["lora_allow_negative_scale"] = True
+        return out

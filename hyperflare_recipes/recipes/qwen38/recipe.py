@@ -182,11 +182,12 @@ class Qwen38Parameters(RecipeParameters):
         if self.lora.enabled and self.shard_hyperconnections:
             raise UsageError("--lora cannot accompany --shard-hyperconnections")
         if self.lora.enabled and self.lora.device_slots > 0:
-            min_required_slots = min(self.max_concurrency, len(self.lora.adapters))
+            min_required_slots = min(self.max_concurrency * self.lora.blend_slots, len(self.lora.adapters))
             if self.lora.device_slots < min_required_slots:
                 raise UsageError(
                     f"--lora-device-slots ({self.lora.device_slots}) must be >= "
-                    f"min(--max-concurrency={self.max_concurrency}, len(--lora)={len(self.lora.adapters)}) "
+                    f"min(--max-concurrency={self.max_concurrency} * --lora-blend-slots={self.lora.blend_slots}, "
+                    f"len(--lora)={len(self.lora.adapters)}) "
                     f"(= {min_required_slots}) so a worst-case mixed-adapter batch never overflows VRAM slots"
                 )
         if self.steering_sidecar is not None:

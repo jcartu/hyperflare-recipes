@@ -199,7 +199,7 @@ __global__ void lora_ensure_resident_kernel(
         for (int t = tid; t < num_tokens; t += blockDim.x) {
             const int32_t a = token_adapter_ids[t];
             const float sc = token_scales[t];
-            out_token_slots[t] = (a >= 1 && a <= num_adapters && sc > 0.0f) ? (a - 1) : -1;
+            out_token_slots[t] = (a >= 1 && a <= num_adapters && sc != 0.0f && isfinite(sc)) ? (a - 1) : -1;
         }
         return;
     }
@@ -218,7 +218,7 @@ __global__ void lora_ensure_resident_kernel(
     for (int t = tid; t < num_tokens; t += blockDim.x) {
         const int32_t a = token_adapter_ids[t];
         const float sc = token_scales[t];
-        if (a >= 1 && a <= num_adapters && sc > 0.0f) {
+        if (a >= 1 && a <= num_adapters && sc != 0.0f && isfinite(sc)) {
             const uint32_t idx = static_cast<uint32_t>(a - 1);
             atomicOr(&s_needed_mask[idx >> 5], 1u << (idx & 31u));
         }
@@ -511,7 +511,7 @@ __global__ void lora_ensure_resident_kernel(
     for (int t = tid; t < num_tokens; t += blockDim.x) {
         const int32_t a = token_adapter_ids[t];
         const float sc = token_scales[t];
-        if (a < 1 || a > num_adapters || sc <= 0.0f) {
+        if (a < 1 || a > num_adapters || sc == 0.0f || !isfinite(sc)) {
             out_token_slots[t] = -1;
         } else if (async_active == 0 || vram_cap <= 0) {
             out_token_slots[t] = -1;

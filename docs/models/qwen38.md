@@ -73,20 +73,25 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `--lora PATH` bundles one or more PEFT adapter directories
   (`adapter_config.json` + `adapter_model.safetensors`, heterogeneous ranks
   padded to multiples of 16) targeting full-attention `q/k/v/o_proj` and
-  shared-expert `gate/up/down_proj`. Exposes per-request `CoreParameter`s
-  `lora_adapter` (`[0, N]`, default `0.0` = base weights) and `lora_scale`
-  (`[0, 2]`, default `1.0`), giving native Helios `PrefixHistory` prefix-cache
-  isolation per `(lora_adapter, lora_scale)` with zero engine changes.
+  shared-expert `gate/up/down_proj`. With DFlash2, adapters can also target
+  the draft context projection and draft attention and MLP projections.
+  `--lora-blend-slots K` sets the number of adapter/scale pairs per request
+  (1–4, default 1). The first pair uses `lora_adapter` (`0` = base, `1..N`
+  select from the bank of `N` adapters) and `lora_scale` (default `1.0`).
+  With two selectors the second pair uses `lora_adapter_2` and `lora_scale_2`.
+  Each selector defaults to `0`; scales range from `0` to `2`, or from `-2`
+  to `2` with `--lora-allow-negative-scale`. Helios keys prefix history on
+  all declared adapter and scale parameters.
   Combining deployments requires the same adapter count and file-content digests
-  in selector order. Moving identical files or changing tensor-parallel width does
-  not change this membership. A bank without recorded member digests cannot be
-  combined with one that declares them. Membership does not identify base weights.
-  A device slot count of zero or at least the bank size keeps every adapter
-  resident. Tiering requires `--max-concurrency <= --lora-device-slots` and
-  fewer device slots than adapters, so concurrency must be below the bank size.
-  Helios enforces the serving host-pool budget. The recipe rounds the bank's
-  byte ceiling up to a 2 MiB allocation boundary; only complete slabs count
-  as slots, up to the number of adapters. Enabling `--lora` is
+  in selector order, including any sibling draft config and weights. Moving the
+  same files or changing tensor-parallel width does not change membership. A bank
+  without recorded member digests cannot be combined with one that declares them.
+  A `--lora-device-slots` value of zero or at least `N` keeps the bank in
+  VRAM. At maximum concurrency `C`, a step can need `min(C * K, N)` distinct
+  adapters. Disk → host RAM → VRAM tiering therefore requires at least `C * K`
+  device slots and fewer than `N`. Helios enforces the serving host-pool budget.
+  The recipe rounds the bank's byte ceiling up to a 2 MiB allocation boundary;
+  only complete slabs count as slots, up to the number of adapters. Enabling `--lora` is
   incompatible with `--shard-hyperconnections` and disables replicated
   row-shard weights, row-sharded prefill,
   staged per-layer compilation, `ConcurrentSharedExpert`, and fused
@@ -98,12 +103,14 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   Expert offload also omits the weight replicas used only by row-sharded prefill.
   A fully resident bank without expert offload keeps the copy-engine prefill
   path for eligible chunk sizes.
-  The core identity and compiled-forward cache distinguish the adapter weights
-  and effective VRAM slot count. Equivalent all-resident slot settings share
-  the same identity. On SM120, Flare v0.7.2 served Qwen4-35B-A3B at TP1
-  with four adapters, two device slots and a 128 MiB host budget; reloads
+  Core identities and compiled-forward cache keys distinguish adapter weights,
+  effective VRAM slot count, blend width, scale policy and DFlash2 draft
+  configuration. Equivalent all-resident slot settings share the same identity.
+  On SM120, Flare v0.7.2 served Qwen4-35B-A3B at TP1 with one selector per request,
+  four adapters, two device slots and a 128 MiB host budget; reloads
   used host RAM. These exports used the [Qwen preparation fix](https://github.com/local-inference-lab/hyperflare-recipes/pull/202).
-  This qualifies the transfer path, not cross-export prediction parity.
+  This qualifies the single-selector transfer path, not cross-export prediction
+  parity, multi-selector blending or negative scales.
   LoRA serving has not been qualified at TP2 or TP4, or with mixed prefill,
   MTP or DFlash2.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
