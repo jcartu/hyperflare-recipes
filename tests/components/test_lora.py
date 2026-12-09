@@ -38,6 +38,22 @@ from hyperflare_recipes.components.lora import (
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 
+@pytest.mark.parametrize(("slab_bytes", "expected_max"), [
+    (2 << 20, 8 << 20),         # Four slabs already end on a host page.
+    (33_423_360, 128 << 20),    # Four complete Qwen slabs need part of the final page.
+    (4096, 2 << 20),            # A sub-page bank still needs one mapped page.
+])
+def test_async_transfer_host_ceiling(tmp_path, slab_bytes, expected_max):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.lora.runtime import LoRARuntime
+
+    fields = SimpleNamespace(tiered=True, num_adapters=4, slab_bytes=slab_bytes,
+                             dir_path=tmp_path / "directory.bin", seg_paths=(tmp_path / "slabs",),
+                             seg_names=(), channel_name="lora", control_bytes=4864,
+                             completion_slots=64, ring_capacity=64)
+    assert LoRARuntime.async_transfer_channel(fields).max_host_pool_bytes == expected_max
+
+
 def _write_peft_adapter(
     root: Path,
     *,

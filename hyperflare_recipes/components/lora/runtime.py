@@ -441,7 +441,10 @@ class LoRARuntime:
         if not self.tiered:
             raise RuntimeError("resident LoRARuntime does not register an AsyncTransferChannel")
         assert self.dir_path is not None
-        max_ram = self.num_adapters * self.slab_bytes
+        # Helios rounds host pools down to 2 MiB; leave room for the final complete slab.
+        host_page = 2 << 20
+        bank_bytes = self.num_adapters * self.slab_bytes
+        max_ram = ((bank_bytes + host_page - 1) // host_page) * host_page
         extra: dict[str, Any] = {}
         if self.seg_names:
             extra["extent_segment_names"] = self.seg_names

@@ -295,7 +295,9 @@ def test_tiered_async_transfer_lru_eviction_and_3tier_ram_promotion(tmp_path: Pa
         extents_dir=tmp_path / "extents",
     )
     assert rt.tiered and rt.device_slots == 2
-    worker = _MockHeliosAsyncWorker(rt, host_pool_slots=4)
+    host_page = 2 << 20
+    host_bytes = rt.async_transfer_channel().max_host_pool_bytes // host_page * host_page
+    worker = _MockHeliosAsyncWorker(rt, host_pool_slots=min(rt.num_adapters, host_bytes // rt.slab_bytes))
     compute_stream = torch.cuda.Stream(device=device)
     try:
         worker.start()

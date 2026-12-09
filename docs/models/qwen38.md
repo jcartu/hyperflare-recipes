@@ -77,11 +77,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `lora_adapter` (`[0, N]`, default `0.0` = base weights) and `lora_scale`
   (`[0, 2]`, default `1.0`), giving native Helios `PrefixHistory` prefix-cache
   isolation per `(lora_adapter, lora_scale)` with zero engine changes.
-  `--lora-device-slots N` controls VRAM slot capacity (`0` or `>= len(adapters)`
-  keeps all adapters resident in VRAM; `min(max_concurrency, len(adapters)) <= N < len(adapters)`
-  enables 3-tier Disk -> Host RAM -> VRAM LRU swapping over Helios
-  `AsyncTransfer`, where host RAM slot capacity is sized by the serving engine's
-  host-pool budget up to `len(adapters) * slab_bytes`). Enabling `--lora` is
+  A device slot count of zero or at least the bank size keeps every adapter
+  resident. Tiering requires `--max-concurrency <= --lora-device-slots` and
+  fewer device slots than adapters, so concurrency must be below the bank size.
+  Helios enforces the serving host-pool budget. The recipe rounds the bank's
+  byte ceiling up to a 2 MiB allocation boundary; only complete slabs count
+  as slots, up to the number of adapters. Enabling `--lora` is
   incompatible with `--shard-hyperconnections` and disables replicated
   row-shard weights, `row_shard_dma` prefill (falling back to `_run_pipelined`),
   staged per-layer compilation, `ConcurrentSharedExpert`, and fused
@@ -89,8 +90,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `--lora` is omitted, no parameters, buffers, or graph changes are emitted.
   The core identity and compiled-forward cache distinguish the adapter weights
   and effective VRAM slot count. Equivalent all-resident slot settings share
-  the same identity. Native host RAM promotion and LoRA with mixed prefill,
-  MTP, or DFlash2 are not qualified.
+  the same identity. On SM120, Flare v0.7.2 served Qwen4-35B-A3B at TP1
+  with four adapters, two device slots and a 128 MiB host budget; reloads
+  used host RAM. These exports used the [Qwen preparation fix](https://github.com/local-inference-lab/hyperflare-recipes/pull/202).
+  This qualifies the transfer path, not cross-export prediction parity.
+  LoRA with mixed prefill, MTP or DFlash2 remains unqualified.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
