@@ -40,6 +40,7 @@ from .contract import prepare as prepare_contract
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
@@ -67,7 +68,6 @@ from .weights import ModelWeights
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 PATCH_CAPACITIES = (576, 1152, 2304, 3456)
-_DMA_PREFILL_TOKENS = 1024
 
 
 def _default_parameters() -> DeepSeek4Parameters:
@@ -188,7 +188,6 @@ class PreparationConfig(BasePreparationConfig):
         return one_shot_all_reduce_tokens(
             decode_tokens=self.decode_tokens,
             prefill_capacities=self.prefill_capacities,
-            dma_threshold=_DMA_PREFILL_TOKENS,
             draft_tokens=self.request_capacity * self.draft_tokens,
             prompt_logprobs=self.prompt_logprobs,
             extra_tokens=self.request_capacity,
@@ -239,7 +238,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage):
     prefill = (
         create_dma_all_reduce_runtime(group, device, max_tokens=config.prefill_chunk_size,
                                       hidden_size=4096, ipc=ipc)
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS else collective
+        if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=129280, ipc=ipc)
     markov = (create_all_gather_runtime(group, device, max_rows=slots, columns=2 * 129280, ipc=ipc)
@@ -429,7 +428,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS else collective,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
                             session=session,

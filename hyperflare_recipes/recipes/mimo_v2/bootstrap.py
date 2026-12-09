@@ -39,6 +39,7 @@ from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
@@ -68,9 +69,6 @@ from .vision_state import PreparedVisionGeneration
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from .weights import ModelWeights
 from ignition.preparation.bootstrap import BasePreparationConfig
-
-
-_DMA_PREFILL_TOKENS = 1024
 
 
 def _default_parameters() -> MiMoV2Parameters:
@@ -171,21 +169,19 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1)
 
 
-def _collective_runtimes(config, group, device, *, coordinator, core_storage, hidden, draft_block_size, world_size=None):
+def _collective_runtimes(config, group, device, *, coordinator, core_storage, hidden, draft_block_size):
     """Allocate MiMo V2 reduction and gather channels from actual caller bounds.
 
-    Prefill chunks at or above ``_DMA_PREFILL_TOKENS`` reduce over the separate
+    Prefill chunks at or above ``DMA_PREFILL_TOKENS`` reduce over the separate
     DMA channel, so the one-shot all-reduce channel only covers decode, draft,
     and small-prefill callers. DFlash context gathers still span full prefill
     chunks and keep their full-prefill row bound.
     """
     slots = config.request_capacity
-    world = len(config.devices) if world_size is None else world_size
     draft_rows = slots * draft_block_size if config.dflash else 0
     all_reduce_tokens = one_shot_all_reduce_tokens(
         decode_tokens=config.decode_tokens,
         prefill_capacities=config.prefill_capacities,
-        dma_threshold=_DMA_PREFILL_TOKENS,
         draft_tokens=draft_rows,
         prompt_logprobs=config.prompt_logprobs,
         extra_tokens=slots,
@@ -200,6 +196,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
         # rank-serial order: decode rows reduce one-shot, prefill chunks and image features through
         # the pipelined two-shot path. Gathers carry vocabulary partitions, DFlash context
         # projections, and packed speculative acceptance results over the same channel.
+        world = len(config.devices)
         gather_bytes = max(gather_rows * (152576 // world) * 2,
                            context_tokens * (hidden // world) * 2)
         if config.dflash:
@@ -219,7 +216,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
         create_dma_all_reduce_runtime(
             group, device, max_tokens=config.prefill_chunk_size, hidden_size=hidden, ipc=ipc
         )
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS else collective
+        if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
     )
     vocabulary_collective = create_all_gather_runtime(
         group, device, max_rows=gather_rows, columns=152576, ipc=ipc
@@ -289,7 +286,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 core_storage=core_storage,
                 hidden=hidden,
                 draft_block_size=draft_block_size,
-                world_size=shard.world_size,
             )
         )
         identity = hashlib.sha256(
@@ -406,7 +402,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         metadata[name],
                         pool,
                         mode=mode, scoring=scoring if kind == "scored_prefill" else None,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS else collective,
+                        runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
                         session=session,

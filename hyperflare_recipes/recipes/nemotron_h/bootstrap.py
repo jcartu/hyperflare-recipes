@@ -34,6 +34,7 @@ from ignition.components.state_transfer import StateCommands
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
@@ -69,8 +70,6 @@ from .recipe import NemotronHParameters, RECIPE
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
 
-_DMA_PREFILL_TOKENS = 1024
-
 
 def _default_parameters() -> NemotronHParameters:
     return replace(RECIPE.parameters, speculation=None)
@@ -94,6 +93,12 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
+
+    @property
+    def prefill_capacities(self):
+        if self.benchmark_selection is not None:
+            return self.benchmark_selection.prefill_capacities(self.prefill_chunk_size)
+        return prefill_capacities(self.prefill_chunk_size)
 
     @property
     def speculative_round_shapes(self):
@@ -206,18 +211,16 @@ def _collective_runtimes(
     vocabulary,
     draft_block_size,
     drafting,
-    world_size=None,
+    prefill_sizes,
 ):
     """Allocate Nemotron H reduction, gather, and result channels from actual callers."""
     if group is None:
         return None, None, None, None
     slots = request_capacity(config.max_active)
-    world = len(config.devices) if world_size is None else world_size
     draft_rows = slots * draft_block_size if drafting else 0
     all_reduce_tokens = one_shot_all_reduce_tokens(
         decode_tokens=config.decode_tokens,
-        prefill_capacities=prefill_capacities(config.prefill_chunk_size),
-        dma_threshold=_DMA_PREFILL_TOKENS,
+        prefill_capacities=prefill_sizes,
         draft_tokens=draft_rows,
         prompt_logprobs=config.prompt_logprobs,
         extra_tokens=slots,
@@ -244,6 +247,7 @@ def _collective_runtimes(
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
 
         result_bytes = max((packed_broadcast_layout(item.values())[1] for item in result_layouts), default=0)
+        world = len(config.devices)
         gather_bytes = max(gather_rows * (vocabulary // world) * 2,
                            (result_bytes + 15) // 16 * 16)
         runtime = create_roce_runtime(
@@ -257,7 +261,7 @@ def _collective_runtimes(
     prefill_collective = (
         create_dma_all_reduce_runtime(group, device, max_tokens=config.prefill_chunk_size,
                                       hidden_size=hidden, ipc=ipc)
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS else collective
+        if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
     )
     vocabulary_collective = create_all_gather_runtime(group, device, max_rows=gather_rows,
                                                       columns=vocabulary, ipc=ipc)
@@ -331,6 +335,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = core_storage.peer_storage
         draft_block_size = weights.config.draft.block_size if drafting else 0
+        prefill_sizes = config.prefill_capacities
         collective, prefill_collective, vocabulary_collective, result_collective = _collective_runtimes(
             config,
             group,
@@ -341,7 +346,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             vocabulary=vocabulary,
             draft_block_size=draft_block_size,
             drafting=drafting,
-            world_size=shard.world_size,
+            prefill_sizes=prefill_sizes,
         )
         identity = hashlib.sha256(json.dumps({
             "config": weights.config.text, "draft": weights.config.draft.text if drafting else None,
@@ -373,10 +378,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
                                      runtime=collective, coordinator=coordinator)
     forwards, signatures, metadata = {}, {}, {}
-    prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
-    if config.benchmark_selection is not None:
-        prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
-        batch_sizes = config.benchmark_selection.batches
+    batch_sizes = (batch_capacities(config.max_active) if config.benchmark_selection is None
+                   else config.benchmark_selection.batches)
     patches = PATCH_CAPACITIES if config.benchmark_selection is None else ()
     speculation = None
     if drafting:
@@ -421,7 +424,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
                         scratch = Scratch.allocate(capacity, rows, weights.config, device, shard=shard, examples=examples)
-                        decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
+                        decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS
                                            else collective)
                         decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,

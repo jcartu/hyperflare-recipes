@@ -88,13 +88,14 @@ def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
 VARLEN_BANK_BYTES = 4 << 20
+DMA_PREFILL_TOKENS = 1024
 
 
 def one_shot_all_reduce_tokens(
     *,
     decode_tokens: int,
     prefill_capacities,
-    dma_threshold: int = 1024,
+    dma_threshold: int = DMA_PREFILL_TOKENS,
     draft_tokens: int = 0,
     prompt_logprobs: bool = False,
     extra_tokens: int = 0,

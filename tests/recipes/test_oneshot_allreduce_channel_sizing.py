@@ -18,6 +18,7 @@ from hyperflare_recipes.recipes.nemotron_h import bootstrap as nem_bootstrap
 from hyperflare_recipes.recipes.nemotron_h import recipe as nem_recipe
 from ignition.components.capacity import prefill_capacities
 from ignition.parameters import PromptLogprobsParameters
+from ignition.preparation.selection import BenchmarkSelection
 
 
 def test_one_shot_all_reduce_tokens_excludes_dma_prefills_and_keeps_small_callers():
@@ -29,19 +30,10 @@ def test_one_shot_all_reduce_tokens_excludes_dma_prefills_and_keeps_small_caller
         )
         == 512
     )
-    # Scored prefill adds 512 (<1024) even when ordinary prefill capacities skip 512.
-    assert (
-        one_shot_all_reduce_tokens(
-            decode_tokens=64, prefill_capacities=(64, 256, 2048), prompt_logprobs=False
-        )
-        == 256
-    )
-    assert (
-        one_shot_all_reduce_tokens(
-            decode_tokens=64, prefill_capacities=(64, 256, 2048), prompt_logprobs=True
-        )
-        == 512
-    )
+    # With a later DMA cutover, scoring adds a 2048-row one-shot caller.
+    sparse = dict(decode_tokens=64, prefill_capacities=(256, 4096), dma_threshold=4096)
+    assert one_shot_all_reduce_tokens(**sparse) == 256
+    assert one_shot_all_reduce_tokens(**sparse, prompt_logprobs=True) == 2048
     # Non-power-of-two chunk below 1024 still rides the one-shot channel.
     assert (
         one_shot_all_reduce_tokens(
@@ -225,10 +217,14 @@ def test_mimo_v2_remote_roce_separates_oneshot_and_keeps_full_context_gather(
     assert call["gather_bytes"] == 16384 * (hidden // 4) * 2
 
 
-@pytest.mark.parametrize("prefill_chunk", [512, 4096, 16384])
+@pytest.mark.parametrize(("prefill_chunk", "contexts", "expected"), [
+    (512, None, 512), (4096, None, 512), (16384, None, 512),
+    (4096, (0, 4864), 768),  # The prefix needs a 768-row remainder graph.
+    (4096, (0, 4096), 128),  # All prefills use DMA; the draft block sets the bound.
+])
 @pytest.mark.parametrize("spans_hosts", [False, True])
 def test_nemotron_h_channels_size_oneshot_from_actual_callers(
-    monkeypatch, prefill_chunk, spans_hosts
+    monkeypatch, prefill_chunk, contexts, expected, spans_hosts
 ):
     spec = nem_recipe.RECIPE.parameters.speculation
     params = replace(
@@ -241,6 +237,8 @@ def test_nemotron_h_channels_size_oneshot_from_actual_callers(
         devices=(0, 0) if spans_hosts else (0, 1),
         hosts=("a", "b") if spans_hosts else None,
         parameters=params,
+        benchmark_selection=(BenchmarkSelection(batches=(1,), contexts=contexts, prefill_chunk=prefill_chunk)
+                             if contexts is not None else None),
     )
     reductions, dma_calls, roce_calls = [], [], []
     monkeypatch.setattr(
@@ -279,16 +277,34 @@ def test_nemotron_h_channels_size_oneshot_from_actual_callers(
         vocabulary=131072,
         draft_block_size=4,
         drafting=True,
+        prefill_sizes=config.prefill_capacities,
     )
     assert collective is not None and vocab is not None and result is not None
     if spans_hosts:
-        assert roce_calls[0]["max_tokens"] == 512
+        assert roce_calls[0]["max_tokens"] == expected
         assert roce_calls[0]["pipe_tokens"] == prefill_chunk
+        assert roce_calls[0]["gather_bytes"] == 128 * (131072 // 2) * 2
     else:
-        assert reductions == [{"max_tokens": 512, "hidden_size": 4096, "ipc": ipc}]
+        assert reductions == [{"max_tokens": expected, "hidden_size": 4096, "ipc": ipc}]
         if prefill_chunk >= 1024:
             assert prefill is not None
             assert dma_calls == [{"max_tokens": prefill_chunk, "hidden_size": 4096, "ipc": ipc}]
         else:
             assert prefill is collective
             assert dma_calls == []
+
+
+@pytest.mark.parametrize(("scoring", "expected"), [(False, 256), (True, 512)])
+def test_nemotron_h_scored_prefill_channel_with_sparse_catalog(monkeypatch, scoring, expected):
+    config = nem_bootstrap.PreparationConfig(
+        devices=(0, 0), hosts=("a", "b"),
+        parameters=replace(nem_recipe.RECIPE.parameters, prefill_chunk=4096, speculation=None,
+                           prompt_logprobs=PromptLogprobsParameters(enabled=scoring)),
+    )
+    monkeypatch.setattr(nem_bootstrap, "create_roce_runtime", lambda group, device, **kwargs: kwargs)
+    reduction, *_ = nem_bootstrap._collective_runtimes(
+        config, object(), None, coordinator=SimpleNamespace(spans_hosts=True), core_storage=object(),
+        hidden=4096, vocabulary=131072, draft_block_size=0, drafting=False, prefill_sizes=(256, 4096),
+    )
+    assert reduction["max_tokens"] == expected
+    assert reduction["pipe_tokens"] == 4096

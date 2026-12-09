@@ -73,7 +73,6 @@ def _rank(rank: int, rendezvous: str, oversized_ipc_bytes: int):
         sized_tokens = one_shot_all_reduce_tokens(
             decode_tokens=128,
             prefill_capacities=prefill_capacities(prefill_chunk),
-            dma_threshold=1024,
             draft_tokens=160,
         )
         assert sized_tokens == 512
