@@ -264,6 +264,11 @@ __global__ void lora_ensure_resident_kernel(
                     vram_last_use[slot] = step;
                 } else {
                     missing_list[missing_count++] = a;
+                    // Reserve valid H2D sources before any disk fill can choose a host victim.
+                    const int32_t r = ram_cap > 0 ? ram_slot[a] : -1;
+                    if (r >= 0 && r < ram_cap && ram_owner[r] == a) {
+                        ram_pin_step[r] = step;
+                    }
                 }
             }
 
@@ -403,7 +408,6 @@ __global__ void lora_ensure_resident_kernel(
                         cmd.opcode = OPCODE_HOST_TO_DEV;
                         cmd.host_offset = static_cast<uint64_t>(rslot) * static_cast<uint64_t>(slab_bytes);
                         ram_last_use[rslot] = step;
-                        ram_pin_step[rslot] = step;
                         chosen_ram = rslot;
                         ram_is_write = 0u;
                         dir_meta[META_STAT_RAM_HITS] += 1;

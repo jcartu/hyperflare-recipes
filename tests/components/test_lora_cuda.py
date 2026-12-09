@@ -510,6 +510,56 @@ def test_tiered_device_completions_small_ram_and_chunked_drain(tmp_path: Path, l
         rt.close()
 
 
+@pytest.mark.parametrize("selectors", [(1, 2), (2, 1)])
+def test_disk_fill_preserves_same_step_host_source(tmp_path, lora_kernel_cache, selectors):
+    device = torch.device("cuda:0")
+    paths, _, _ = _make_adapters(tmp_path, 4)
+    rt = LoRARuntime(load_lora_bank(paths, _sites()), device=device, device_slots=2, max_tokens=2,
+                     kernel_cache=lora_kernel_cache, extents_dir=tmp_path / "extents")
+    worker = _MockHeliosAsyncWorker(rt, host_pool_slots=3)
+    compute_stream = torch.cuda.Stream(device=device)
+    try:
+        worker.start()
+        rt.mod.lora_init(rt.control_tensor, rt.device_completions, rt.dir_meta, rt.device_pool,
+                         rt.vram_slot, rt.vram_owner, rt.vram_last_use, rt.vram_pin_step,
+                         rt.ram_slot, rt.ram_owner, rt.ram_last_use, rt.ram_pin_step, rt.comp_expected,
+                         rt.init_status, rt.num_adapters, rt.slab_bytes, rt.device_slots, rt.num_adapters)
+        assert rt.init_status.item() == 0
+        req = torch.arange(2, device=device, dtype=torch.int32)
+        live = torch.ones(2, device=device, dtype=torch.bool)
+        scales = torch.ones(2, device=device)
+
+        def step(ids):
+            adapters = torch.tensor(ids, device=device, dtype=torch.float32)
+            compute_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(compute_stream):
+                ctx = rt.prepare_step(adapters, scales, req, live)
+            compute_stream.synchronize()
+            for adapter, slot in zip(ids, ctx.token_slots.tolist(), strict=True):
+                if adapter:
+                    assert 0 <= slot < rt.device_slots
+                    start = (adapter - 1) * rt.slab_bytes
+                    assert rt.device_pool[slot].cpu().numpy().tobytes() == worker.seg_bytes[start:start + rt.slab_bytes]
+                else:
+                    assert slot == -1
+
+        step((2, 0))
+        step((3, 4))
+        assert rt.vram_slot[1].item() == -1 and rt.ram_slot[1].item() >= 0
+        mark = len(worker.cmds_seen)
+        step(selectors)
+        assert [(op, ext) for op, ext, _, _ in worker.cmds_seen[mark:]] == [
+            (OPCODE_DISK_TO_DEV, 0), (OPCODE_HOST_TO_DEV, 1),
+        ]
+        mark = len(worker.cmds_seen)
+        step(selectors[::-1])
+        assert len(worker.cmds_seen) == mark
+        assert not rt.ram_pin_step.any().item()
+    finally:
+        worker.stop()
+        rt.close()
+
+
 def test_lora_custom_ops_torch_compile_aot_exactness(tmp_path: Path, lora_kernel_cache: Path) -> None:
     """Verify flare_lora custom ops trace and execute accurately through torch.compile (Inductor/AOT)."""
     device = torch.device("cuda:0")
