@@ -76,7 +76,7 @@ from ignition.progress import phase
 from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
-from hyperflare_recipes.components.lora import LoRARuntime, load_lora_bank
+from hyperflare_recipes.components.lora import LoRARuntime
 from .decoder import (
     qwen38_lora_sites,
     _PIPELINED_PREFILL_MIN_TOKENS,
@@ -735,6 +735,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
         has_steering = getattr(weights, "steering", None) is not None
         steering_hex = weights.steering.sha256.hex() if has_steering else None
+        coordinator = CollectivePreparation(group) if group is not None else None
         if config.lora_adapters:
             lora_max_tokens = max(
                 config.token_capacity,
@@ -743,10 +744,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 *(b * w for b, w, _ in config.speculative_round_shapes),
                 *(p for _, _, p in config.speculative_round_shapes),
             )
-            lora_bank = load_lora_bank(
-                config.lora_adapters,
-                qwen38_lora_sites(g, shard),
-                shard=shard,
+            lora_bank = config.parameters.lora.load_bank(
+                qwen38_lora_sites(g, shard), shard=shard, coordinator=coordinator,
             )
             lora_runtime = LoRARuntime(
                 lora_bank,
@@ -840,7 +839,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         else:
             sample_rows = config.request_capacity
         sample_rows += bool(config.mixed_shapes)
-        coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         (
             collective,

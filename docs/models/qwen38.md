@@ -77,6 +77,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `lora_adapter` (`[0, N]`, default `0.0` = base weights) and `lora_scale`
   (`[0, 2]`, default `1.0`), giving native Helios `PrefixHistory` prefix-cache
   isolation per `(lora_adapter, lora_scale)` with zero engine changes.
+  Combining deployments requires the same adapter count and file-content digests
+  in selector order. Moving identical files or changing tensor-parallel width does
+  not change this membership. A bank without recorded member digests cannot be
+  combined with one that declares them. Membership does not identify base weights.
   A device slot count of zero or at least the bank size keeps every adapter
   resident. Tiering requires `--max-concurrency <= --lora-device-slots` and
   fewer device slots than adapters, so concurrency must be below the bank size.

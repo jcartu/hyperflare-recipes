@@ -14,7 +14,7 @@ import pytest
 from safetensors.torch import save_file
 import torch
 from ignition.errors import UsageError
-from ignition.parameters import EXPLICIT_FLAGS_ATTR, ParameterContext
+from ignition.parameters import EXPLICIT_FLAGS_ATTR, ParameterContext, ParameterScope
 from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_recipes.components.lora import (
@@ -86,6 +86,129 @@ def _demo_sites(shard: TensorParallelShard = TensorParallelShard(0, 1)) -> tuple
         LoRASiteSpec(0, "mlp.shared_expert.gate_proj", 128, g_hi - g_lo, 128, 64, "column"),
         LoRASiteSpec(0, "mlp.shared_expert.down_proj", d_hi - d_lo, 128, 64, 128, "row"),
     )
+
+
+def test_qwen_lora_manifest_binds_loaded_members_in_selector_order(tmp_path):
+    from dataclasses import replace
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+
+    tensors = {"layers.0.self_attn.q_proj.lora_A.weight": torch.ones(1, 128),
+               "layers.0.self_attn.q_proj.lora_B.weight": torch.ones(256, 1)}
+    a = _write_peft_adapter(tmp_path / "a", rank=1, alpha=1, tensors=tensors)
+    b = _write_peft_adapter(tmp_path / "b", rank=1, alpha=2, tensors=tensors)
+    ctx = ParameterContext()
+
+    def manifest(params):
+        return {k: (s, v) for k, s, v in params.manifest_parameters(ctx) if k.startswith("lora.")}
+
+    def load(paths, rank=0, width=1, slots=0):
+        params = replace(Qwen38Parameters(), lora=LoRAParameters(tuple(map(str, paths)), device_slots=slots))
+        shard = TensorParallelShard(rank, width)
+        params.lora.load_bank(_demo_sites(shard), shard=shard)
+        return params
+
+    assert manifest(Qwen38Parameters()) == {}
+    with pytest.raises(ValueError, match="requires the loaded adapter bank"):
+        manifest(replace(Qwen38Parameters(), lora=LoRAParameters((str(a),))))
+    original = load((a, b))
+    entries = manifest(original)
+    scope, (first, second) = entries["lora.member_sha256"]
+    assert scope == ParameterScope.COMBINE and first != second
+    assert entries["lora.adapter_count"] == (scope, 2)
+    assert not any(s == ParameterScope.TARGET_WEIGHT for s, _ in entries.values())
+    moved = b.rename(tmp_path / "moved")
+    for rank in (0, 1):
+        tiered = manifest(load((a, moved), rank, 2, slots=1))
+        assert tiered["lora.member_sha256"] == (scope, (first, second))
+        assert tiered["lora.device_slots"] == (ParameterScope.DEPLOYMENT, 1)
+        assert tiered["lora.tiered"] == (ParameterScope.DEPLOYMENT, True)
+    assert manifest(load((moved, a)))["lora.member_sha256"] == (scope, (second, first))
+    fewer = manifest(load((a,)))
+    assert fewer["lora.adapter_count"] == (scope, 1)
+    assert fewer["lora.member_sha256"] == (scope, (first,))
+    tensors["layers.0.self_attn.q_proj.lora_B.weight"].zero_()
+    save_file(tensors, moved / "adapter_model.safetensors")
+    _, (unchanged, replacement) = manifest(load((a, moved)))["lora.member_sha256"]
+    assert unchanged == first and replacement not in (first, second)
+    assert manifest(original) == entries  # Serialization does not reopen adapter files.
+    moved.rename(b)
+    with pytest.raises(ValueError, match="contents changed within the same preparation plan"):
+        original.lora.load_bank(_demo_sites(), shard=TensorParallelShard(0, 1))
+
+
+@pytest.mark.parametrize("metadata", ["identical", "missing_manifest", "count_only", "target_count_only", "empty_members", "base", "both_base"])
+def test_native_combine_adapter_membership(tmp_path, metadata, monkeypatch):
+    from dataclasses import replace
+    from google.protobuf.json_format import ParseDict
+    from ignition.planning import Gpu, plan
+    from ignition.preparation.core_file import combine
+    from ignition.preparation.core_snapshot import export_options, payload_combine
+    from ignition.preparation.rebuild_manifest import from_plan
+    from hyperflare_recipes.recipes import ResolvedModel
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE as recipe
+
+    import ignition
+
+    core_tests = Path(ignition.__file__).resolve().parent.parent / "tests" / "preparation"
+    if not (core_tests / "payload_fixture.py").is_file():
+        pytest.skip("requires the NVIDIA/hyperflare-inference host-only rank source fixture")
+    monkeypatch.syspath_prepend(str(core_tests))
+    from payload_fixture import rank_source
+    from helios.tests.signing import publisher
+
+    signer = publisher()
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "membership-test")
+    adapter = _write_peft_adapter(tmp_path / "adapter", rank=1, alpha=2, tensors={
+        "layers.0.self_attn.q_proj.lora_A.weight": torch.ones(1, 8),
+        "layers.0.self_attn.q_proj.lora_B.weight": torch.ones(8, 1),
+    })
+    checkpoint = recipe.checkpoints[0]
+    model = ResolvedModel(recipe, checkpoint)
+
+    def export(width, kind):
+        lora = LoRAParameters(() if kind == "base" else (str(adapter),))
+        params = replace(recipe.parameters, lora=lora, speculation=None, max_concurrency=1)
+        gpus = tuple(Gpu(i, "RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0)) for i in range(width))
+        deployment = plan(recipe, checkpoint, gpus, selected=tuple(range(width)), parameters=params)
+        sources = []
+        for rank in range(width):
+            index = p.ModelIndex(version=4)
+            index.contract.model_id = recipe.served_model_name
+            data = b"base"
+            if lora.enabled:
+                shard = TensorParallelShard(rank, width)
+                site = LoRASiteSpec(0, "self_attn.q_proj", 8, 8 // width, 8, 8, "column")
+                bank = deployment.parameters.lora.load_bank((site,), shard=shard)
+                layout = LoRASlabLayout.build(bank.sites, pad_rank=bank.pad_rank)
+                data = pack_adapter_slab(bank.adapters[0], layout).numpy().tobytes()
+            if kind != "missing_manifest":
+                manifest = from_plan(model, deployment)
+                if kind in ("count_only", "target_count_only"):
+                    manifest["parameters"] = [v for v in manifest["parameters"] if v["key"] != "lora.member_sha256"]
+                    if kind == "target_count_only":
+                        count = next(v for v in manifest["parameters"] if v["key"] == "lora.adapter_count")
+                        count["scope"] = ParameterScope.TARGET_WEIGHT.value
+                elif kind == "empty_members":
+                    member = next(v for v in manifest["parameters"] if v["key"] == "lora.member_sha256")
+                    member["value"] = {"list_value": {"values": []}}
+                ParseDict(manifest, index.preparation)
+            sources.append(rank_source(tmp_path / f"tp{width}-r{rank}", data=data, index=index))
+        core = tmp_path / f"core-tp{width}"
+        with export_options(tmp_path / "cache"):
+            combine(core, sources, [], publisher=signer)
+        return core
+
+    kinds = ("base", "base") if metadata == "both_base" else ("identical", metadata)
+    cores = [export(width, kind) for width, kind in enumerate(kinds, 1)]
+    output = tmp_path / "combined"
+    options = dict(publisher=signer, accepted=signer.namespace, target_accepted=signer.namespace,
+                   profiles=[dict(namespace=signer.namespace, development=False, public_key=list(signer.public_key))])
+    if metadata in ("identical", "both_base"):
+        payload_combine(cores, output, **options)
+        assert (output / "model.safetensors").is_file()
+    else:
+        with pytest.raises(ValueError, match="disagree on checkpoint or preparation semantics"):
+            payload_combine(cores, output, **options)
 
 
 def test_peft_loader_heterogeneous_ranks_and_extent_packing(tmp_path: Path) -> None:

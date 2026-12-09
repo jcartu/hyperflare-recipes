@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +57,8 @@ class LoRAParameters(ParameterGroup):
     manifest_prefix = "lora"
 
     adapters: tuple[str, ...] = ()
+    # Preparation owns the member digests; the manifest outlives the loaded tensors.
+    _loaded_members: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
     device_slots: int = param(
         0,
         flag="--lora-device-slots",
@@ -142,11 +144,26 @@ class LoRAParameters(ParameterGroup):
             if not (path / "adapter_model.safetensors").is_file():
                 raise UsageError(f"--lora adapter directory is missing adapter_model.safetensors: {raw_path}")
 
+    def load_bank(self, sites, *, shard, coordinator=None):
+        from .loader import load_lora_bank
+
+        bank = load_lora_bank(self.adapters, sites, shard=shard)
+        if coordinator is not None and not coordinator.same_on_every_rank(bank.bank_sha256):
+            raise ValueError("LoRA adapter bank differs across preparation ranks")
+        members = [adapter.sha256 for adapter in bank.adapters]
+        if self._loaded_members and self._loaded_members != members:
+            raise ValueError("LoRA adapter contents changed within the same preparation plan")
+        self._loaded_members[:] = members
+        return bank
+
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         if not self.adapters:
             return []
+        if not self._loaded_members:
+            raise ValueError("LoRA preparation manifest requires the loaded adapter bank")
         return [
-            ("lora.adapter_count", ParameterScope.TARGET_WEIGHT, len(self.adapters)),
+            ("lora.adapter_count", ParameterScope.COMBINE, len(self.adapters)),
+            ("lora.member_sha256", ParameterScope.COMBINE, tuple(self._loaded_members)),
             ("lora.device_slots", ParameterScope.DEPLOYMENT, self.effective_device_slots()),
             ("lora.tiered", ParameterScope.DEPLOYMENT, self.tiered),
         ]
