@@ -608,11 +608,13 @@ def _collective_runtimes(
     collective = create_all_reduce_runtime(
         group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
     )
+    # Helios cannot load copy-engine peer graphs alongside an async transfer channel.
+    has_async_transfers = config.parameters.lora.tiered or config.tiered_moe_offload.enabled
     prefill = (
         create_dma_all_reduce_runtime(
             group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
         )
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
+        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS and not has_async_transfers
         else None
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
@@ -716,6 +718,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         include_replicated_row_shard = (
             not config.shard_hyperconnections
             and not config.lora_adapters
+            and not config.tiered_moe_offload.enabled
             and config.stream_overlap
             and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
             and not spans_hosts

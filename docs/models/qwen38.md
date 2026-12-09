@@ -84,17 +84,24 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   byte ceiling up to a 2 MiB allocation boundary; only complete slabs count
   as slots, up to the number of adapters. Enabling `--lora` is
   incompatible with `--shard-hyperconnections` and disables replicated
-  row-shard weights, `row_shard_dma` prefill (falling back to `_run_pipelined`),
+  row-shard weights, row-sharded prefill,
   staged per-layer compilation, `ConcurrentSharedExpert`, and fused
   `PreparedFusedSwiGLUDown` when `shared_expert.down_proj` is targeted; when
-  `--lora` is omitted, no parameters, buffers, or graph changes are emitted.
+  `--lora` is omitted, no LoRA parameters, buffers, or operations are emitted.
+  On a single host, tensor-parallel prefill uses the ordinary PCIe reduction
+  when adapters or routed experts use asynchronous transfers. Helios cannot
+  load a core that combines these channels with copy-engine peer transfers.
+  Expert offload also omits the weight replicas used only by row-sharded prefill.
+  A fully resident bank without expert offload keeps the copy-engine prefill
+  path for eligible chunk sizes.
   The core identity and compiled-forward cache distinguish the adapter weights
   and effective VRAM slot count. Equivalent all-resident slot settings share
   the same identity. On SM120, Flare v0.7.2 served Qwen4-35B-A3B at TP1
   with four adapters, two device slots and a 128 MiB host budget; reloads
   used host RAM. These exports used the [Qwen preparation fix](https://github.com/local-inference-lab/hyperflare-recipes/pull/202).
   This qualifies the transfer path, not cross-export prediction parity.
-  LoRA with mixed prefill, MTP or DFlash2 remains unqualified.
+  LoRA serving has not been qualified at TP2 or TP4, or with mixed prefill,
+  MTP or DFlash2.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
