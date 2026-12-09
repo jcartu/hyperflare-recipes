@@ -82,10 +82,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   Each selector defaults to `0`; scales range from `0` to `2`, or from `-2`
   to `2` with `--lora-allow-negative-scale`. Helios keys prefix history on
   all declared adapter and scale parameters.
-  Combining deployments requires the same adapter count and file-content digests
-  in selector order, including any sibling draft config and weights. Moving the
-  same files or changing tensor-parallel width does not change membership. A bank
-  without recorded member digests cannot be combined with one that declares them.
+  Planning pins the target config and weights digests in selector order,
+  including the draft config and weights when both are present. Each rank verifies
+  the bytes it loaded against the plan before publication. Combining deployments
+  requires this same ordered membership, not the paths or tensor-parallel width.
+  Banks without recorded member digests cannot combine with banks that declare them.
   A `--lora-device-slots` value of zero or at least `N` keeps the bank in
   VRAM. At maximum concurrency `C`, a step can need `min(C * K, N)` distinct
   adapters. Disk → host RAM → VRAM tiering therefore requires at least `C * K`

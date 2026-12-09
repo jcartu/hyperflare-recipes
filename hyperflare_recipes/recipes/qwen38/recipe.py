@@ -33,7 +33,7 @@ from ignition.parameters import (
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
-from hyperflare_recipes.components.lora import LoRAParameters
+from hyperflare_recipes.lora_parameters import LoRAParameters
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,

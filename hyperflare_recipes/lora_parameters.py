@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field, replace
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,60 @@ def _normalize_adapter_paths(raw: Any) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def member_digest(config_sha256: str, weights_sha256: str, draft: tuple[str, str] | None = None) -> str:
+    identity = f"{config_sha256}:{weights_sha256}"
+    if draft is not None:
+        identity += f"|draft:{draft[0]}:{draft[1]}"
+    return hashlib.sha256(identity.encode("ascii")).hexdigest()
+
+
+def draft_files(directory: Path) -> tuple[Path, Path] | None:
+    config = directory / "draft_adapter_config.json"
+    weights = directory / "draft_adapter_model.safetensors"
+    has_config, has_weights = config.is_file(), weights.is_file()
+    if has_config != has_weights:
+        raise ValueError(f"LoRA adapter {directory} must provide both {config.name} and {weights.name} together (or neither)")
+    return (config, weights) if has_weights else None
+
+
+def _file_digest(directory: Path, filename: str) -> str:
+    path = directory / filename
+    if not path.is_file():
+        raise UsageError(f"--lora adapter directory is missing {filename}: {directory}")
+    try:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise UsageError(f"cannot read --lora input {path}: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class _AdapterBank:
+    """Selector-ordered paths and the content identities pinned at resolution."""
+
+    paths: tuple[str, ...]
+    digests: tuple[str, ...] = field(init=False)
+
+    def __post_init__(self):
+        paths = _normalize_adapter_paths(self.paths)
+        if len(paths) > 256:
+            raise UsageError("at most 256 --lora adapters are supported per prepared core")
+        digests = []
+        for raw_path in paths:
+            path = Path(raw_path)
+            if not path.is_dir():
+                raise UsageError(f"--lora adapter directory does not exist: {path}")
+            try:
+                files = draft_files(path)
+            except ValueError as exc:
+                raise UsageError(str(exc)) from exc
+            draft = None if files is None else (_file_digest(path, files[0].name), _file_digest(path, files[1].name))
+            digests.append(member_digest(_file_digest(path, "adapter_config.json"),
+                                         _file_digest(path, "adapter_model.safetensors"), draft))
+        object.__setattr__(self, "paths", paths)
+        object.__setattr__(self, "digests", tuple(digests))
+
+
 @dataclass(frozen=True)
 class LoRAParameters(ParameterGroup):
     """Optional multi-LoRA adapter bank and VRAM swap-slot budget."""
@@ -56,9 +111,7 @@ class LoRAParameters(ParameterGroup):
     default_group = "advanced options"
     manifest_prefix = "lora"
 
-    adapters: tuple[str, ...] = ()
-    # Preparation owns the member digests; the manifest outlives the loaded tensors.
-    _loaded_members: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
+    _bank: _AdapterBank
     device_slots: int = param(
         0,
         flag="--lora-device-slots",
@@ -82,6 +135,23 @@ class LoRAParameters(ParameterGroup):
         scope=ParameterScope.DEPLOYMENT,
         help="allow negative per-request lora_scale values in [-2, 2] for task-arithmetic adapter subtraction",
     )
+
+    def __init__(self, adapters: tuple[str, ...] | None = None, device_slots: int = 0,
+                 blend_slots: int = 1, allow_negative_scale: bool = False, *, _bank: _AdapterBank = _AdapterBank(())):
+        # replace() carries the resolved bank for placement changes. Explicit paths
+        # always start a new resolution, even when they name the same directories.
+        if adapters is not None:
+            _bank = _AdapterBank(adapters)
+        elif type(_bank) is not _AdapterBank:
+            raise TypeError("expected a resolved LoRA adapter bank")
+        object.__setattr__(self, "_bank", _bank)
+        object.__setattr__(self, "device_slots", device_slots)
+        object.__setattr__(self, "blend_slots", blend_slots)
+        object.__setattr__(self, "allow_negative_scale", allow_negative_scale)
+
+    @property
+    def adapters(self) -> tuple[str, ...]:
+        return self._bank.paths
 
     @property
     def enabled(self) -> bool:
@@ -138,8 +208,8 @@ class LoRAParameters(ParameterGroup):
         resolved = super().resolve(args, configuration, alias, context)
         explicit = getattr(args, EXPLICIT_FLAGS_ATTR, set())
         if "lora_adapters" in explicit or getattr(args, "lora_adapters", None) is not None:
-            adapters = _normalize_adapter_paths(getattr(args, "lora_adapters", None))
-            resolved = replace(resolved, adapters=adapters)
+            paths = getattr(args, "lora_adapters", None)
+            resolved = replace(resolved, adapters=() if paths is None else paths)
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
@@ -159,37 +229,24 @@ class LoRAParameters(ParameterGroup):
                 f"--lora-device-slots ({self.device_slots}) must be >= min(len(adapters)={len(self.adapters)}, "
                 f"blend_slots={self.blend_slots}) so a single blended request can fit in VRAM"
             )
-        if len(self.adapters) > 256:
-            raise UsageError("at most 256 --lora adapters are supported per prepared core")
-        for raw_path in self.adapters:
-            path = Path(raw_path)
-            if not path.is_dir():
-                raise UsageError(f"--lora adapter directory does not exist: {raw_path}")
-            if not (path / "adapter_config.json").is_file():
-                raise UsageError(f"--lora adapter directory is missing adapter_config.json: {raw_path}")
-            if not (path / "adapter_model.safetensors").is_file():
-                raise UsageError(f"--lora adapter directory is missing adapter_model.safetensors: {raw_path}")
 
     def load_bank(self, sites, *, shard, coordinator=None):
-        from .loader import load_lora_bank
+        from .components.lora.loader import load_lora_bank
 
         bank = load_lora_bank(self.adapters, sites, shard=shard)
         if coordinator is not None and not coordinator.same_on_every_rank(bank.bank_sha256):
             raise ValueError("LoRA adapter bank differs across preparation ranks")
-        members = [adapter.sha256 for adapter in bank.adapters]
-        if self._loaded_members and self._loaded_members != members:
-            raise ValueError("LoRA adapter contents changed within the same preparation plan")
-        self._loaded_members[:] = members
+        for adapter, pinned in zip(bank.adapters, self._bank.digests, strict=True):
+            if adapter.sha256 != pinned:
+                raise ValueError(f"LoRA adapter {adapter.adapter_id} differs from the preparation plan: {adapter.path}")
         return bank
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         if not self.adapters:
             return []
-        if not self._loaded_members:
-            raise ValueError("LoRA preparation manifest requires the loaded adapter bank")
         return [
             ("lora.adapter_count", ParameterScope.COMBINE, len(self.adapters)),
-            ("lora.member_sha256", ParameterScope.COMBINE, tuple(self._loaded_members)),
+            ("lora.member_sha256", ParameterScope.COMBINE, self._bank.digests),
             ("lora.device_slots", ParameterScope.DEPLOYMENT, self.effective_device_slots()),
             ("lora.tiered", ParameterScope.DEPLOYMENT, self.tiered),
             ("lora.blend_slots", ParameterScope.DEPLOYMENT, int(self.blend_slots)),

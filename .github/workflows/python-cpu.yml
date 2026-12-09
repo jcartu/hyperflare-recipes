@@ -129,11 +129,36 @@ jobs:
             --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
             --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
             -q -ra
+      - name: Resolve the engine revision for signed-core fixtures
+        id: engine-fixtures
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, tomllib
+          with open("uv.lock", "rb") as f:
+              entry, = (p for p in tomllib.load(f)["package"] if p["name"] == "ignition")
+          revision = entry["source"]["git"].rsplit("#", 1)[-1]
+          if not re.fullmatch(r"[0-9a-f]{40}", revision):
+              raise ValueError("the locked ignition source must name an exact Git revision")
+          print(f"revision={revision}")
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: NVIDIA/hyperflare-inference
+          ref: ${{ steps.engine-fixtures.outputs.revision }}
+          path: .ci/engine-fixtures
+          persist-credentials: false
+          sparse-checkout: |
+            ignition
+            helios/tests
+            tests/preparation
       - name: Run CPU component contract tests
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
+          PYTHONPATH: ${{ github.workspace }}/.ci/engine-fixtures
         run: |
+          test -f "$PYTHONPATH/tests/preparation/payload_fixture.py"
+          .venv/bin/python -c 'import ignition, os; from pathlib import Path; assert Path(ignition.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]))'
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_cooperative_sm_contract.py \

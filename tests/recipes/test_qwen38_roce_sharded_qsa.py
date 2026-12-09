@@ -41,6 +41,7 @@ from hyperflare_recipes.recipes.qwen38.qsa_sharded import (
     sharded_prefill_max_rows,
 )
 from ignition.preparation.scratch import ScratchArena
+from tests.lora_adapters import write_q_proj_adapters
 
 
 class _FakeRoceRuntime(roce.AllReduce):
@@ -239,13 +240,14 @@ def test_single_host_pcie_collective_runtimes_preserve_qsa_channels(monkeypatch,
     pytest.param(None, True, "shared", 4096, False, id="tiered-experts"),
     pytest.param(2, True, "shared", 4096, False, id="both-transfer-channels"),
 ])
-def test_single_host_prefill_transport(monkeypatch, world_size, slots, offload, extents, tokens, expect_dma):
+def test_single_host_prefill_transport(tmp_path, monkeypatch, world_size, slots, offload, extents, tokens, expect_dma):
     from b12x.comm import pcie
 
     cfg = _config(world_size=world_size, max_active=2, prefill_chunk=tokens, spans_hosts=False)
+    adapters = () if slots is None else write_q_proj_adapters(tmp_path, 3)
     cfg = replace(cfg, parameters=replace(
         cfg.parameters,
-        lora=replace(cfg.parameters.lora, adapters=() if slots is None else ("a", "b", "c"), device_slots=slots or 0),
+        lora=replace(cfg.parameters.lora, adapters=adapters, device_slots=slots or 0),
         tiered_moe_offload=replace(cfg.tiered_moe_offload, enabled=offload, extents_dir=extents),
     ))
     # Run the recipe's size and layout checks. Only the rank lookup and GPU allocations are replaced.
@@ -263,9 +265,9 @@ def test_single_host_prefill_transport(monkeypatch, world_size, slots, offload, 
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])
-def test_tiered_lora_keeps_single_rank_and_roce_prefill(monkeypatch, world_size):
+def test_tiered_lora_keeps_single_rank_and_roce_prefill(tmp_path, monkeypatch, world_size):
     cfg = _config(world_size=world_size, max_active=2, prefill_chunk=4096)
-    lora = replace(cfg.parameters.lora, adapters=("a", "b", "c"), device_slots=2)
+    lora = replace(cfg.parameters.lora, adapters=write_q_proj_adapters(tmp_path, 3), device_slots=2)
     cfg = replace(cfg, parameters=replace(cfg.parameters, lora=lora))
     channel = _FakeRoceRuntime(world_size)
     monkeypatch.setattr(qwen_bootstrap, "create_roce_runtime", lambda *args, **kwargs: channel)

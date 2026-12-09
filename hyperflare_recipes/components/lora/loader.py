@@ -18,6 +18,7 @@ from safetensors.torch import load as load_safetensors
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.lora_parameters import draft_files, member_digest
 
 MAX_PAD_RANK = 2048
 
@@ -428,7 +429,7 @@ def load_lora_bank(
         r, alpha, scaling, _ = _parse_adapter_config(cfg_bytes, cfg_path)
         cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
         wt_sha = hashlib.sha256(wt_bytes).hexdigest()
-        sha_parts = [f"{cfg_sha}:{wt_sha}"]
+        draft_sha = None
         raw_tensors = load_safetensors(wt_bytes)
 
         site_pairs: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, float, int]] = {}
@@ -458,20 +459,13 @@ def load_lora_bank(
             site_pairs[site_key] = (raw_tensors[pair["lora_A"]], raw_tensors[pair["lora_B"]], scaling, r)
 
         # Optional sibling draft LoRA pack (LoRA-synced DFlash2 / MTP draft weights in the same slab).
-        draft_cfg_path = adapter_dir / "draft_adapter_config.json"
-        draft_wt_path = adapter_dir / "draft_adapter_model.safetensors"
-        if draft_cfg_path.is_file() != draft_wt_path.is_file():
-            raise ValueError(
-                f"LoRA adapter {adapter_dir} must provide both draft_adapter_config.json "
-                "and draft_adapter_model.safetensors together (or neither)"
-            )
-        if draft_wt_path.is_file():
+        files = draft_files(adapter_dir)
+        if files is not None:
+            draft_cfg_path, draft_wt_path = files
             d_cfg_bytes = draft_cfg_path.read_bytes()
             d_wt_bytes = draft_wt_path.read_bytes()
             d_r, _, d_scaling, _ = _parse_adapter_config(d_cfg_bytes, draft_cfg_path)
-            sha_parts.append(
-                f"draft:{hashlib.sha256(d_cfg_bytes).hexdigest()}:{hashlib.sha256(d_wt_bytes).hexdigest()}"
-            )
+            draft_sha = (hashlib.sha256(d_cfg_bytes).hexdigest(), hashlib.sha256(d_wt_bytes).hexdigest())
             d_raw = load_safetensors(d_wt_bytes)
             d_map: dict[tuple[int, str], dict[str, str]] = {}
             for tensor_name in d_raw:
@@ -506,7 +500,7 @@ def load_lora_bank(
         if not site_pairs:
             raise ValueError(f"LoRA adapter {adapter_dir} contains no supported LoRA weights")
 
-        adapter_sha = hashlib.sha256("|".join(sha_parts).encode("ascii")).hexdigest()
+        adapter_sha = member_digest(cfg_sha, wt_sha, draft_sha)
         max_rank = max(max_rank, r)
         parsed_meta.append((adapter_dir, r, alpha, scaling, adapter_sha, site_pairs))
 

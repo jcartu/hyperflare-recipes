@@ -36,7 +36,7 @@ from .packer import (
     pack_adapter_slab,
     write_lora_extents,
 )
-from .parameters import LoRAParameters
+from hyperflare_recipes.lora_parameters import LoRAParameters
 from .runtime import DIR_META_LEN, LoRARuntime, LoRAStepContext
 
 __all__ = [
