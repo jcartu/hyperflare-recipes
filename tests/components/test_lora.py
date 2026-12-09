@@ -254,19 +254,17 @@ def test_lora_step_context_slice_and_index_select():
 
 def test_qwen38_contract_zero_lora_unchanged_and_enabled_binds_both_params():
     from types import SimpleNamespace
+    from dataclasses import replace
+    from ignition.preparation.execution import GraphSignature
     from hyperflare_recipes.recipes.qwen38 import contract as qwen_contract
 
+    fields = ("token_ids", LORA_ADAPTER_BUFFER, LORA_SCALE_BUFFER)
     sigs = {
-        "prefill512": SimpleNamespace(
-            kind="prefill", batch=1, tokens=512, token_capacity=512,
-            inputs=("token_ids", "lora_adapters", "lora_scales"),
-            outputs=(), enabled=True, speculation_enabled=False, prefill_capacity=0, packed_token_capacity=0,
-        ),
-        "decode4": SimpleNamespace(
-            kind="decode", batch=4, tokens=1, token_capacity=4,
-            inputs=("token_ids", "lora_adapters", "lora_scales"),
-            outputs=(), enabled=True, speculation_enabled=False, prefill_capacity=0, packed_token_capacity=0,
-        ),
+        "prefill512": GraphSignature("prefill", 1, 512, fields),
+        "decode4": GraphSignature("decode", 4, 1, fields),
+        "mixed2": GraphSignature("mixed", 2, 1, (*fields, "prefill_row"),
+                                 prefill_capacity=64, speculation_enabled=False),
+        "verify2": GraphSignature("speculative", 2, 3, fields, speculation_enabled=True),
     }
     pool = SimpleNamespace(
         layout=SimpleNamespace(
@@ -276,14 +274,20 @@ def test_qwen38_contract_zero_lora_unchanged_and_enabled_binds_both_params():
     )
     # Without LoRA: zero core parameters emitted
     sigs_nolora = {
-        k: SimpleNamespace(**{**v.__dict__, "inputs": ("token_ids",)})
+        k: replace(v, inputs=tuple(f for f in v.inputs if f not in (LORA_ADAPTER_BUFFER, LORA_SCALE_BUFFER)))
         for k, v in sigs.items()
     }
     res_off = qwen_contract.prepare(sigs_nolora, {}, pool, page_tokens=64, draft_lag=None, lora_adapters=0)
     assert res_off.get("core_parameters", []) == []
 
     # With LoRA: lora_adapter and lora_scale emitted with expected bounds
-    res_on = qwen_contract.prepare(sigs, {}, pool, page_tokens=64, draft_lag=None, lora_adapters=4)
+    res_on = qwen_contract.prepare(sigs, {}, pool, page_tokens=64, draft_lag=1, lora_adapters=4)
+    for graph in res_on["graphs"]:
+        assert {(i["buffer"], i["parameter"], i["indexing"])
+                for i in graph["inputs"] if i["source"] == p.CORE_PARAMETER} == {
+            (LORA_ADAPTER_BUFFER, LORA_ADAPTER_PARAM, p.SUBMISSION_ROW),
+            (LORA_SCALE_BUFFER, LORA_SCALE_PARAM, p.SUBMISSION_ROW),
+        }
     cps = {cp["name"]: cp for cp in res_on["core_parameters"]}
     assert set(cps) == {"lora_adapter", "lora_scale"}
     assert cps["lora_adapter"]["default_value"] == 0.0
@@ -458,6 +462,41 @@ def test_qwen38_preparation_config_enforces_lora_slot_capacity_invariant():
     params_ok = Qwen38Parameters(max_concurrency=2, lora=LoRAParameters(adapters=("a1", "a2", "a3", "a4"), device_slots=2))
     cfg_ok = PreparationConfig(parameters=params_ok)
     assert cfg_ok.lora_device_slots == 2
+
+
+def test_qwen38_lora_placement_separates_core_and_forward_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.aot import ForwardCache
+    from hyperflare_recipes.recipes.qwen38 import bootstrap
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+
+    manifest = SimpleNamespace(headers_sha256="headers", metadata_sha256={"config.json": "config"})
+    bank_hash = "af" * 32
+    adapters = ("a", "b", "c", "d")
+
+    def config(slots, paths=adapters):
+        return bootstrap.PreparationConfig(parameters=Qwen38Parameters(
+            max_concurrency=2, lora=LoRAParameters(adapters=paths, device_slots=slots),
+        ))
+
+    placements = [config(n) for n in (0, 4, 8, 2, 3)]
+
+    def check_placements(keys):
+        resident, exact, oversized, two_slots, three_slots = keys
+        assert resident == exact == oversized
+        assert len({resident, two_slots, three_slots}) == 3
+
+    check_placements([bootstrap._identity(manifest, config=c, lora_bank_sha256=bank_hash)
+                      for c in placements])
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(
+        name="SM120", major=12, minor=0, multi_processor_count=1,
+    ))
+
+    def cache_root(fields):
+        return ForwardCache(namespace=fields, device="cuda:0", root=tmp_path).root
+
+    check_placements([cache_root(bootstrap._lora_identity_fields(c, bank_hash)) for c in placements])
+    assert cache_root(bootstrap._lora_identity_fields(config(0, ()), None)) == cache_root({})
 
 
 def test_bank_sha256_is_rank_invariant_across_tp_ranks_and_rejects_nan(tmp_path):
@@ -832,7 +871,8 @@ def test_lora_runtime_enforces_capture_handoff_and_refuses_busy_worker_close(tmp
 
     cap_ctx = rt.prepare_step(torch.zeros(1), torch.ones(1), torch.zeros(1, dtype=torch.int32), torch.ones(1, dtype=torch.bool))
     assert rt._graph_captured is True
-    assert rt._active_step_epoch == 2
+    assert cap_ctx.step_epoch is rt._active_step_epoch
+    assert cap_ctx.step_epoch is not ctx.step_epoch
     assert cap_ctx.capture_id == 777
 
     # Switch back to eager (capture_id=None): eager calls must now be rejected in BOTH resident and tiered modes.
@@ -1151,8 +1191,16 @@ def test_qwen38_parameters_validate_and_runtime_enforce_slot_capacity_and_packag
     assert pkg_data["hyperflare_recipes.components.lora"] == ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp"]
 
 
+def _selected_lora_step(rt, req_ids, live, adapters, scales, x, y):
+    ctx = rt.prepare_step(adapters, scales, req_ids, live)
+    sub = ctx.index_select(req_ids.to(torch.int64))
+    return rt.apply_projection(sub, 0, "self_attn.q_proj", x, y), sub
+
+
 def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecycle_guards(monkeypatch):
     import threading
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.source_identity import source_roots
     from hyperflare_recipes.components.lora import runtime as rt_mod
     from hyperflare_recipes.components.lora.loader import LoRASiteSpec
 
@@ -1167,7 +1215,7 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
     rt._graph_captured = False
     rt._has_step_event = False
     rt._step_stream = None
-    rt._active_step_epoch = 0
+    rt._active_step_epoch = rt_mod._StepEpoch()
     rt.num_adapters = 4
     rt.device_slots = 2
     rt.tiered = True
@@ -1197,14 +1245,23 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
     x = torch.zeros(2, 8, dtype=torch.bfloat16)
     y = torch.zeros(2, 8, dtype=torch.bfloat16)
 
-    @torch.compile(fullgraph=True)
-    def valid_step(adapters, scales, x_in, y_in):
-        ctx = rt.prepare_step(adapters, scales, req_ids, live)
-        sub = ctx.index_select(torch.tensor([0, 1], dtype=torch.int64))
-        return rt.apply_projection(sub, 0, "self_attn.q_proj", x_in, y_in)
-
-    out = valid_step(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 1.0]), x, y)
-    assert out.shape == (2, 8)
+    adapters = torch.tensor([1.0, 0.0])
+    scales = torch.tensor([0.5, 1.0])
+    args = (rt, req_ids, live, adapters, scales, x, y)
+    single_args = (rt, req_ids[:1], live[:1], adapters, scales, x[:1], y[:1])
+    with source_roots((("hyperflare_recipes", Path(rt_mod.__file__).parents[2]),)):
+        compiled = aot_forward(_selected_lora_step, example_args=args)
+        single = aot_forward(_selected_lora_step, example_args=single_args)
+    for scale in (0.5, 1.5, 2.0):
+        scales[0] = scale
+        out, ctx = compiled(_selected_lora_step, args)
+        torch.testing.assert_close(ctx.token_scales, torch.tensor([scale, 0.0]))
+        assert out is y
+        assert ctx.step_epoch is rt._active_step_epoch
+        _, next_ctx = single(_selected_lora_step, single_args)
+        torch.testing.assert_close(next_ctx.token_scales, torch.tensor([scale]))
+        with pytest.raises(RuntimeError, match="stale LoRAStepContext"):
+            ctx.index_select(req_ids.to(torch.int64))
 
     @torch.compile(fullgraph=True)
     def stale_tiered_step(a1, a2, scales, x_in, y_in):
@@ -1226,6 +1283,7 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
         return rt.prepare_step(adapters, scales, req_ids, live).token_slots
 
     rt._export_sealed = True
+    assert not compiled.guard_check(_selected_lora_step, args)
     with pytest.raises(RuntimeError, match="sealed"):
         sealed_step(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 1.0]), x, y)
 
@@ -1235,5 +1293,6 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
 
     rt._export_sealed = False
     rt._closed = True
+    assert not compiled.guard_check(_selected_lora_step, args)
     with pytest.raises(RuntimeError, match="closed"):
         closed_step(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 1.0]), x, y)

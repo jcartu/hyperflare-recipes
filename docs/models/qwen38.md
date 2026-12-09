@@ -87,6 +87,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   staged per-layer compilation, `ConcurrentSharedExpert`, and fused
   `PreparedFusedSwiGLUDown` when `shared_expert.down_proj` is targeted; when
   `--lora` is omitted, no parameters, buffers, or graph changes are emitted.
+  The core identity and compiled-forward cache distinguish the adapter weights
+  and effective VRAM slot count. Equivalent all-resident slot settings share
+  the same identity. Native host RAM promotion and LoRA with mixed prefill,
+  MTP, or DFlash2 are not qualified.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`

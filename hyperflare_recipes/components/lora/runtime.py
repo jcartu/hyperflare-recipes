@@ -60,6 +60,12 @@ def _current_capture_id(device: torch.device) -> int | None:
     raise RuntimeError(f"CUDA stream is in invalid capture state: {res[1]}")
 
 
+class _StepEpoch:
+    """Identity token: a compiled step installs a fresh token without reading its predecessor."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True)
 class LoRAStepContext:
     """Per-step token-level LoRA routing passed through decoder layers."""
@@ -68,7 +74,7 @@ class LoRAStepContext:
     token_slots: torch.Tensor   # int32[T] (-1 = base/skip, 0..M-1 = VRAM slot)
     token_scales: torch.Tensor  # float32[T]
     token_offset: int = 0          # disjoint row offset into runtime.mid_scratch
-    step_epoch: int = 0            # exclusive active-step token invalidated by newer prepare_step()
+    step_epoch: _StepEpoch | None = None
     capture_id: int | None = None  # CUDA graph capture ID (None for eager contexts)
 
     def slice(self, start: int, end: int) -> LoRAStepContext:
@@ -88,7 +94,7 @@ class LoRAStepContext:
                     raise RuntimeError("LoRARuntime is closed")
                 if self.runtime._export_sealed:
                     raise RuntimeError("LoRARuntime is sealed for exported graph execution")
-                if self.step_epoch != self.runtime._active_step_epoch:
+                if self.step_epoch is not self.runtime._active_step_epoch:
                     raise RuntimeError(
                         "stale LoRAStepContext: a newer prepare_step() has invalidated this step's slot bindings"
                     )
@@ -107,7 +113,7 @@ class LoRAStepContext:
                     raise RuntimeError("LoRARuntime is closed")
                 if getattr(self.runtime, "_export_sealed", False):
                     raise RuntimeError("LoRARuntime is sealed for exported graph execution")
-                if self.step_epoch != self.runtime._active_step_epoch:
+                if self.step_epoch is not self.runtime._active_step_epoch:
                     raise RuntimeError(
                         "stale LoRAStepContext: a newer prepare_step() has invalidated this step's slot bindings"
                     )
@@ -218,7 +224,7 @@ class LoRARuntime:
         self.control_region: Any = None
         self._init_graph: Any = None
         self._ephemeral_extents_dir: Path | None = None
-        self._active_step_epoch: int = 0
+        self._active_step_epoch = _StepEpoch()
         self._step_event: torch.cuda.Event = torch.cuda.Event()
         self._has_step_event: bool = False
         self._step_stream: torch.cuda.Stream | None = None
@@ -476,7 +482,7 @@ class LoRARuntime:
             elif self._has_step_event:
                 self._step_event.synchronize()
             # Invalidate any outstanding step contexts before eager lora_init resets slot state.
-            self._active_step_epoch += 1
+            self._active_step_epoch = _StepEpoch()
             self._step_stream = None
 
             def _launch():
@@ -601,7 +607,7 @@ class LoRARuntime:
                 0 if self.tiered else 1,
                 self.cache_dir,
             )
-            self._active_step_epoch += 1
+            self._active_step_epoch = _StepEpoch()
             return LoRAStepContext(
                 runtime=self,
                 token_slots=token_slots,
@@ -663,7 +669,7 @@ class LoRARuntime:
             else:
                 self._step_event.record(cur_stream)
                 self._has_step_event = True
-            self._active_step_epoch += 1
+            self._active_step_epoch = _StepEpoch()
             return LoRAStepContext(
                 runtime=self,
                 token_slots=token_slots,
@@ -690,7 +696,7 @@ class LoRARuntime:
                 raise RuntimeError("LoRARuntime is sealed for exported graph execution")
             if step_ctx is None:
                 return y
-            if step_ctx.runtime is not self or step_ctx.step_epoch != self._active_step_epoch:
+            if step_ctx.runtime is not self or step_ctx.step_epoch is not self._active_step_epoch:
                 raise RuntimeError(
                     "stale LoRAStepContext: a newer prepare_step() has invalidated this step's slot bindings"
                 )
@@ -728,7 +734,7 @@ class LoRARuntime:
                 raise RuntimeError("LoRARuntime is sealed for exported graph execution")
             if step_ctx is None:
                 return y
-            if step_ctx.runtime is not self or step_ctx.step_epoch != self._active_step_epoch:
+            if step_ctx.runtime is not self or step_ctx.step_epoch is not self._active_step_epoch:
                 raise RuntimeError(
                     "stale LoRAStepContext: a newer prepare_step() has invalidated this step's slot bindings"
                 )
@@ -846,7 +852,7 @@ class LoRARuntime:
             finally:
                 if not worker_busy:
                     self._closed = True
-                    self._active_step_epoch += 1
+                    self._active_step_epoch = _StepEpoch()
                     self._step_stream = None
                     if self._ephemeral_extents_dir is not None:
                         ephemeral = self._ephemeral_extents_dir

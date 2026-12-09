@@ -372,6 +372,14 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
+def _lora_identity_fields(config, bank_sha256):
+    if bank_sha256 is None:
+        return {}
+    lora = config.parameters.lora
+    return {"lora_bank_sha256": bank_sha256, "lora_device_slots": lora.effective_device_slots(),
+            "lora_tiered": lora.tiered}
+
+
 def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
               lora_bank_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -385,8 +393,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
-    if lora_bank_sha256 is not None:
-        value["lora_bank_sha256"] = lora_bank_sha256
+    value.update(_lora_identity_fields(config, lora_bank_sha256))
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -868,9 +875,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                           if config.online_mxfp8_scope != "all" else {}),
                        **({"expert_scale_compression": config.expert_scale_compression}
                           if config.expert_scale_compression is not None else {}),
-                       **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
-                       **({"lora_bank_sha256": lora_hex} if lora_hex is not None else {})},
-            forward_namespace=tiered.identity_fields(),
+                       **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {})},
+            forward_namespace={**tiered.identity_fields(), **_lora_identity_fields(config, lora_hex)},
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
     except BaseException:
