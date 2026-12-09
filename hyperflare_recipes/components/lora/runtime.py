@@ -16,6 +16,9 @@ import threading
 from typing import Any
 
 import torch
+from torch._guards import active_fake_mode
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
@@ -34,6 +37,13 @@ from .packer import ALIGN_4K, LoRASlabLayout, pack_adapter_slab, write_lora_exte
 DIR_META_LEN = 16
 DEFAULT_RING_CAPACITY = 64
 DEFAULT_COMPLETION_SLOTS = 64
+
+
+def _is_metadata_trace(value: torch.Tensor) -> bool:
+    # A real-tensor proxy executes the CUDA operations and still needs eager stream ordering.
+    return torch.compiler.is_compiling() or (
+        get_proxy_mode() is not None and (active_fake_mode() is not None or is_fake(value))
+    )
 
 
 def _current_capture_id(device: torch.device) -> int | None:
@@ -88,7 +98,7 @@ class LoRAStepContext:
         )
 
     def index_select(self, indices: torch.Tensor) -> LoRAStepContext:
-        if torch.compiler.is_compiling():
+        if _is_metadata_trace(indices):
             if self.runtime is not None:
                 if self.runtime._closed:
                     raise RuntimeError("LoRARuntime is closed")
@@ -570,7 +580,7 @@ class LoRARuntime:
         can be reused. Captured graphs execute sequentially on the engine's execution stream (or must
         be externally synchronized across streams between graph launches).
         """
-        if torch.compiler.is_compiling():
+        if _is_metadata_trace(lora_adapters):
             if self._closed:
                 raise RuntimeError("LoRARuntime is closed")
             if self._export_sealed:
@@ -692,7 +702,7 @@ class LoRARuntime:
         out_col_offset: int = 0,
     ) -> torch.Tensor:
         """Add heterogeneous per-token LoRA delta to y[:, out_col_offset : out_col_offset + out] in-place."""
-        if torch.compiler.is_compiling():
+        if _is_metadata_trace(x):
             if self._closed:
                 raise RuntimeError("LoRARuntime is closed")
             if self._export_sealed:

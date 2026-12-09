@@ -1213,17 +1213,10 @@ def _selected_lora_step(rt, req_ids, live, adapters, scales, x, y):
     return rt.apply_projection(sub, 0, "self_attn.q_proj", x, y), sub
 
 
-def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecycle_guards(monkeypatch):
+@pytest.fixture
+def lora_trace_runtime():
     import threading
-    from ignition.preparation.aot import aot_forward
-    from ignition.preparation.source_identity import source_roots
     from hyperflare_recipes.components.lora import runtime as rt_mod
-    from hyperflare_recipes.components.lora.loader import LoRASiteSpec
-
-    # Stub custom ops so this test exercises Dynamo fullgraph=True tracing on CPU without CUDA.
-    monkeypatch.setattr(rt_mod, "ensure_resident_op", lambda *args, **kwargs: None)
-    monkeypatch.setattr(rt_mod, "apply_add_op", lambda *args, **kwargs: None)
-
     rt = object.__new__(rt_mod.LoRARuntime)
     rt._state_lock = threading.RLock()
     rt._closed = False
@@ -1255,6 +1248,105 @@ def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecy
     rt.mid_scratch = torch.zeros(8, 16, dtype=torch.float32)
     site = LoRASiteSpec(0, "self_attn.q_proj", 8, 8, 8, 8, "column")
     rt.layout = LoRASlabLayout.build((site,), pad_rank=16)
+    return rt
+
+
+@pytest.fixture
+def proxy_runtime(lora_trace_runtime):
+    lora_trace_runtime.device = torch.device("cuda:0")
+    lora_trace_runtime._graph_captured = True
+    return lora_trace_runtime
+
+
+@pytest.mark.parametrize("mode", ["fake", "symbolic", "fake-input"])
+def test_lora_make_fx_index_select(proxy_runtime, mode):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from hyperflare_recipes.components.lora.runtime import LoRAStepContext
+
+    rt = proxy_runtime
+    ctx = LoRAStepContext(rt, torch.tensor([1, -1, 0], dtype=torch.int32),
+                          torch.tensor([0.5, 0.0, 2.0]), step_epoch=rt._active_step_epoch)
+
+    def select(indices):
+        sub = ctx.index_select(indices)
+        return sub.token_slots, sub.token_scales
+
+    indices = torch.tensor([1, 0])
+    with pytest.raises(RuntimeError, match="cannot execute eager steps once CUDA graph capture has begun"):
+        make_fx(select, tracing_mode="real")(indices)
+    if mode == "fake-input":
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        fake_indices = FakeTensorMode(allow_non_fake_inputs=True).from_tensor(indices)
+        graph = make_fx(select, tracing_mode="real")(fake_indices)
+    else:
+        graph = make_fx(select, tracing_mode=mode, _allow_non_fake_inputs=True)(indices)
+    slots, scales = graph(torch.tensor([2, 1]))
+    assert slots.tolist() == [0, -1]
+    assert scales.tolist() == [2.0, 0.0]
+
+
+def test_lora_make_fx_prepare_step(proxy_runtime):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    rt = proxy_runtime
+    req_ids = torch.tensor([1, 0], dtype=torch.int32)
+    live = torch.tensor([True, False])
+
+    def prepare(adapters, scales):
+        ctx = rt.prepare_step(adapters, scales, req_ids, live)
+        assert ctx.step_epoch is rt._active_step_epoch
+        return ctx.token_slots, ctx.token_scales
+
+    epoch = rt._active_step_epoch
+    trace = make_fx(prepare, tracing_mode="fake", _allow_non_fake_inputs=True)
+    args = (torch.tensor([1.0, 2.0]), torch.tensor([0.5, 1.5]))
+    with pytest.raises(RuntimeError, match="cannot execute eager steps once CUDA graph capture has begun"):
+        make_fx(prepare, tracing_mode="real")(*args)
+    graph = trace(*args).graph
+    resident, = graph.find_nodes(op="call_function", target=torch.ops.flare_lora.ensure_resident.default)
+    output, = graph.find_nodes(op="output")
+    assert output.args[0] == (resident.args[15], resident.args[14])
+    assert rt._active_step_epoch is not epoch
+    rt._export_sealed = True
+    with pytest.raises(RuntimeError, match="sealed"):
+        trace(*args)
+
+
+def test_lora_make_fx_apply_projection(proxy_runtime):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from hyperflare_recipes.components.lora.runtime import LoRAStepContext
+
+    rt = proxy_runtime
+    ctx = LoRAStepContext(rt, torch.tensor([0, -1], dtype=torch.int32),
+                          torch.tensor([0.5, 0.0]), step_epoch=rt._active_step_epoch)
+
+    def project(x, y):
+        return rt.apply_projection(ctx, 0, "self_attn.q_proj", x, y)
+
+    trace = make_fx(project, tracing_mode="fake", _allow_non_fake_inputs=True)
+    args = (torch.ones(2, 8, dtype=torch.bfloat16), torch.zeros(2, 8, dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="cannot execute eager steps once CUDA graph capture has begun"):
+        make_fx(project, tracing_mode="real")(*args)
+    graph = trace(*args).graph
+    apply, = graph.find_nodes(op="call_function", target=torch.ops.flare_lora.apply_add.default)
+    assert tuple(graph.find_nodes(op="placeholder")) == apply.args[:2]
+    output, = graph.find_nodes(op="output")
+    assert output.args == (apply.args[1],)
+    rt._closed = True
+    with pytest.raises(RuntimeError, match="closed"):
+        trace(*args)
+
+
+def test_lora_runtime_torch_compile_fullgraph_preserves_stale_context_and_lifecycle_guards(lora_trace_runtime, monkeypatch):
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.source_identity import source_roots
+    from hyperflare_recipes.components.lora import runtime as rt_mod
+
+    # Stub custom ops so this test exercises Dynamo fullgraph=True tracing on CPU without CUDA.
+    monkeypatch.setattr(rt_mod, "ensure_resident_op", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rt_mod, "apply_add_op", lambda *args, **kwargs: None)
+    rt = lora_trace_runtime
 
     req_ids = torch.tensor([0, 1], dtype=torch.int32)
     live = torch.tensor([True, True])
