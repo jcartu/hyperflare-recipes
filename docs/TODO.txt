@@ -113,10 +113,6 @@
     advanced FlashInfer pin and matched TP4 SM120 PCIe export and
     serving runs pass parity and performance validation.
 
-[ ] Size DeepSeek V4 and MiMo one-shot all-reduce channels from their actual
-    callers; prefills of at least 1024 rows use separate DMA channels. Preserve
-    MiMo's full-prefill context-gather capacity when separating those bounds.
-
 [ ] Scope TP4 Simple peer-push all-reduce in FlashInfer/b12x: four-rank payload
     ownership, publication ordering, scratch/epoch reuse, and preparation-time
     autotuning against existing collectives. Cover graph replay, concurrent
