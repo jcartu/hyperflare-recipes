@@ -31,25 +31,48 @@ uv sync --locked --extra test
 ```
 
 `pyproject.toml` tracks `main` of `local-inference-lab/flashinfer` and
-`NVIDIA/hyperflare-inference`; `.github/workflows/track-flashinfer-main.yml`
-refreshes `uv.lock` every 15 minutes. To advance `uv.lock` manually:
+`NVIDIA/hyperflare-inference`; `.github/workflows/update-lockfile.yml` runs
+every 6 hours (and on manual dispatch) to open or update the rolling
+`chore/sync-uv-lock` pull request, validating `tools/check_lockfile.py` and the
+`python-cpu.yml` suite before merging. To advance `uv.lock` locally:
 
 ```sh
-uv lock --upgrade-package flashinfer-python
-uv lock --upgrade-package ignition --upgrade-package flare-heliopause
+python3 scripts/dev_env.py upgrade
+# Or selectively:
+python3 scripts/dev_env.py upgrade --flashinfer
+python3 scripts/dev_env.py upgrade --flare
 ```
 
-Both `NVIDIA/hyperflare-inference` packages must be upgraded together so `uv`
-advances their shared Git revision. For local co-development against sibling
-checkouts (without committing local paths):
+`scripts/dev_env.py upgrade --flare` always upgrades `ignition` and
+`flare-heliopause` together so `uv` advances their shared Git revision, then
+runs `tools/check_lockfile.py` (intentional `nvidia-cutlass-dsl` version bumps
+also require updating `EXPECTED_CUTLASS_DSL` in `tools/check_lockfile.py`). For
+local co-development against sibling checkouts or worktrees (without modifying
+`pyproject.toml` or `uv.lock`):
 
 ```sh
-uv pip install --python .venv/bin/python --no-deps -e ../flashinfer
-uv pip install --python .venv/bin/python --no-deps ../flare/heliopause
-uv pip install --python .venv/bin/python --no-deps -e ../flare
+python3 scripts/dev_env.py link --flashinfer ../flashinfer --flare ../flare
+python3 scripts/dev_env.py status
 ```
 
-`uv sync --locked --extra test` restores the pinned Git dependencies.
+Pass `--qualification` to `scripts/dev_env.py link` to build `flare-heliopause`
+with `--features=qualification`. `python3 scripts/dev_env.py sync` (equivalent
+to `uv sync --locked --extra test`) restores the pinned Git dependencies.
+
+For pull requests that require an unmerged `NVIDIA/hyperflare-inference` or
+`local-inference-lab/flashinfer` pull request, list each dependency on its own
+line in the PR body:
+
+```text
+Depends-On: NVIDIA/hyperflare-inference#123
+Depends-On: local-inference-lab/flashinfer#456
+```
+
+`python-cpu.yml` resolves each `Depends-On:` reference via
+`tools/depends_on.py`, overlays the upstream PR head on top of the locked
+environment for test execution, and fails the `depends-on-gate` check until
+every referenced PR is merged and locked into `uv.lock`.
+
 Standalone Python scripts invoking Torch or Triton outside `ignition` must call
 `ignition.runtime_patches.apply()` before compilation or CUDA initialization
 (requires PyTorch `2.14.1+cu132` and Triton `3.8.0`). Preparation requires a
@@ -125,7 +148,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
   auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
   (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
   available), and `--offload-extents-dir DIR`. Incompatible with
-  `--mixed-prefill`, `--row-shard-prefill`, and `--expert-scale-compression csf`.
+  `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
+  W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
+  `--enable-offload` by keeping compressed CSF scales resident in VRAM while
+  offloading 2-tensor FP4 expert slabs (incompatible with
+  `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
+  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs
+  rather than keeping compressed MXFP4 scales resident (pre-encoded `mxfp4_csf`
+  checkpoints cannot be packed into offload slabs).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

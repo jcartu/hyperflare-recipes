@@ -497,7 +497,9 @@ def test_functional_non_sampling_decoders_skip_head_during_forward():
     nem.sample = False
     nem.mode = "prefill"
     nem.replay = None
+    nem.context_capture = None
     nem.vision_state = None
+    nem.attn_token_rows = None
     nem.target_layers = ()
     nem.embedding = lambda *, token_ids, num_rows: token_ids[:, None].expand(-1, 4).to(torch.bfloat16)
     nem.layers = []

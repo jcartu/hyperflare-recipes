@@ -82,6 +82,52 @@ def test_typed_views_share_exact_real_geometry_backing():
     history = pool.layout.region("ple_history")
     assert not pool.backing[1, :history.offset].count_nonzero()
     assert not pool.backing[1, history.offset + history.nbytes:].count_nonzero()
+
+
+def test_hybrid_state_pool_uses_explicit_maximum_rows_when_provided(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    recorded = {}
+
+    class StubStorage:
+        def __init__(self):
+            self.dynamic_regions = []
+
+        def device_allocate(self, name, shape, dtype, *, group, maximum, units):
+            recorded["name"] = name
+            recorded["group"] = group
+            recorded["maximum"] = maximum
+            recorded["units"] = units
+            tensor = torch.zeros(shape, dtype=dtype, device="cpu")
+            self.dynamic_regions.append(
+                SimpleNamespace(address=tensor.data_ptr(), maximum=maximum)
+            )
+            return tensor
+
+    def fail_mem_get_info(device):
+        raise AssertionError("rank-local mem_get_info must not override explicit maximum_rows")
+
+    def fake_tensor_from_pointer(address, *, shape, dtype, device, nbytes):
+        recorded["reserved_shape"] = shape
+        recorded["reserved_nbytes"] = nbytes
+        return torch.empty((0,), dtype=dtype)
+
+    monkeypatch.setattr("torch.cuda.mem_get_info", fail_mem_get_info)
+    monkeypatch.setitem(
+        sys.modules,
+        "ignition.preparation.storage_views",
+        SimpleNamespace(tensor_from_pointer=fake_tensor_from_pointer),
+    )
+
+    storage = StubStorage()
+    pool = HybridStatePool.allocate(2, "cpu", storage=storage, maximum_rows=1824)
+    assert recorded["name"] == "continuations"
+    assert recorded["group"] == "STATE_ROWS"
+    assert recorded["maximum"] == 1824
+    assert recorded["units"] == 2
+    assert recorded["reserved_shape"] == (1824, pool.layout.row_bytes)
+    assert recorded["reserved_nbytes"] == 1824 * pool.layout.row_bytes
     with pytest.raises(ValueError, match="CUDA"):
         PreparedStateTransfers(pool, StateTransferMetadata.allocate(1, "cpu"))
 
@@ -127,13 +173,13 @@ def test_partial_state_backing_initializes_and_resets_only_mapped_rows(monkeypat
             return self.reserved[:4]
 
     storage = Storage()
-    from b12x.sequence._shared import disk_table
+    from ignition.preparation import storage_views
     def tensor_from_pointer(address, *, shape, dtype, device, nbytes):
         assert address == storage.reserved.data_ptr()
         assert shape == storage.reserved.shape and dtype == storage.reserved.dtype
         assert nbytes == storage.reserved.nbytes
         return storage.reserved
-    monkeypatch.setattr(disk_table, "_tensor_from_pointer", tensor_from_pointer)
+    monkeypatch.setattr(storage_views, "tensor_from_pointer", tensor_from_pointer)
     pool = HybridStatePool.allocate(4, "cpu", storage=storage, backed_slots=2)
     assert pool.reserved_backing.data_ptr() == pool.backing.data_ptr()
     assert pool.backing.shape == (4, layout.row_bytes)

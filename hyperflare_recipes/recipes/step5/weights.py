@@ -3,18 +3,23 @@
 
 """Direct Step-5 transfers, packed projections, and load-time weight conversion."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import cached_property
 
 import torch
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_empty, persistent_zeros
+from ignition.preparation.persistent import (
+    allocated_tensor_bytes,
+    persistent_empty,
+    persistent_zeros,
+)
 
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     MLPWeights,
     _aligned_range,
     quantize_bf16_linear_as_mxfp8,
+    retained_storage_context,
+    transient_storage_context,
 )
 
 from .config import ModelConfig
@@ -54,9 +59,8 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
              expert_scale_compression=None, core_storage=None):
         before = allocated_tensor_bytes(device)
-        loading = nullcontext if core_storage is None else partial(core_storage.transient, allow_pinned=expert_scale_compression is not None)
         # Reuse conversion buffers across layers before retiring the loading pool.
-        with loading(), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
+        with transient_storage_context(core_storage), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
                                          expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             scale_scratch = loader.scale_scratch
@@ -91,9 +95,10 @@ class Step5WeightLoader(DirectWeightLoader):
         first, last = self.shard.partition(c["moe_intermediate_size"], alignment=32)
         padded = (last - first + 127) // 128 * 128
         # Routed layers run serially; A4 and padded A16 layouts share these allocations.
-        return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
-            for shape in ((c["moe_num_experts"], 2 * padded, c["hidden_size"] // 16),
-                          (c["moe_num_experts"], c["hidden_size"], padded // 16)))
+        with retained_storage_context():
+            return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
+                for shape in ((c["moe_num_experts"], 2 * padded, c["hidden_size"] // 16),
+                              (c["moe_num_experts"], c["hidden_size"], padded // 16)))
 
     def expert_scale_scratch(self, intermediate):
         if not self.scale_scratch:

@@ -1,0 +1,275 @@
+name: Update uv.lock rolling PR
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-lockfile
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: "0.12.7"
+  LOCK_BRANCH: chore/sync-uv-lock
+
+jobs:
+  prepare-lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      needs_update: ${{ steps.update.outputs.needs_update }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      branch: ${{ env.LOCK_BRANCH }}
+      summary: ${{ steps.update.outputs.summary }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 1
+          token: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Refresh uv.lock against upstream main
+        id: update
+        env:
+          BUILD_NVEP: "0"
+          FLASHINFER_BUILD_NO_PIP: "1"
+        shell: python3 {0}
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          TRACKED = (
+              (
+                  "FlashInfer",
+                  "local-inference-lab/flashinfer",
+                  "https://github.com/local-inference-lab/flashinfer.git",
+                  "flashinfer-python",
+              ),
+              (
+                  "hyperflare-inference",
+                  "NVIDIA/hyperflare-inference",
+                  "https://github.com/NVIDIA/hyperflare-inference.git",
+                  "ignition",
+              ),
+          )
+          BRANCH = os.environ["LOCK_BRANCH"]
+          OUT = Path(os.environ["GITHUB_OUTPUT"])
+
+          def emit(key: str, value: str) -> None:
+              with OUT.open("a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def read_upstream_sha(url: str, repo: str) -> str:
+              ls = subprocess.check_output(["git", "ls-remote", url, "refs/heads/main"], text=True)
+              for line in ls.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[1] == "refs/heads/main":
+                      return parts[0]
+              raise SystemExit(f"failed to resolve refs/heads/main on {repo}")
+
+          def locked_packages_for_repo(lock: dict, url: str, primary_pkg: str) -> dict[str, str]:
+              locked: dict[str, str] = {}
+              for pkg in lock.get("package", []):
+                  git_url = pkg.get("source", {}).get("git", "")
+                  if not git_url or "#" not in git_url:
+                      continue
+                  base = git_url.split("#", 1)[0].split("?", 1)[0]
+                  if base == url:
+                      locked[pkg["name"]] = git_url.rsplit("#", 1)[1]
+              if primary_pkg not in locked:
+                  raise SystemExit(f"{primary_pkg} is not locked to {url} in uv.lock")
+              return locked
+
+          def format_sha_map(locked: dict[str, str]) -> str:
+              unique = set(locked.values())
+              if len(unique) == 1:
+                  return next(iter(unique))
+              return ", ".join(f"{name}={sha}" for name, sha in sorted(locked.items()))
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          sources = pyproject.get("tool", {}).get("uv", {}).get("sources", {})
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+
+          active = []
+          upgrade_packages: list[str] = []
+          for label, repo, url, primary_pkg in TRACKED:
+              source = sources.get(primary_pkg, {})
+              if source.get("git") != url or source.get("branch") != "main":
+                  continue
+              before = locked_packages_for_repo(lock, url, primary_pkg)
+              target_sha = read_upstream_sha(url, repo)
+              needs = set(before.values()) != {target_sha}
+              active.append((label, repo, url, primary_pkg, before, target_sha, needs))
+              if needs:
+                  upgrade_packages.extend(sorted(before))
+
+          if not upgrade_packages:
+              print("uv.lock already matches upstream main.")
+              emit("needs_update", "false")
+              raise SystemExit(0)
+
+          # Upgrade all locked packages sharing a tracked repository together (for example,
+          # ignition and flare-heliopause from NVIDIA/hyperflare-inference).
+          uv_cmd = ["uv", "lock"]
+          for pkg_name in upgrade_packages:
+              uv_cmd.extend(["--upgrade-package", pkg_name])
+          subprocess.run(uv_cmd, check=True)
+          subprocess.run([sys.executable, "tools/check_lockfile.py"], check=True)
+
+          new_lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          updates = []
+          for label, repo, url, primary_pkg, before, target_sha, was_upgraded in active:
+              after = locked_packages_for_repo(new_lock, url, primary_pkg)
+              after_shas = set(after.values())
+              if was_upgraded:
+                  if len(after_shas) == 1 and after_shas != {target_sha}:
+                      target_sha = read_upstream_sha(url, repo)
+                  if after_shas != {target_sha}:
+                      raise SystemExit(
+                          f"ERROR: uv.lock pinned {label} ({format_sha_map(after)}), "
+                          f"expected upstream main {target_sha}."
+                      )
+                  if after != before:
+                      updates.append((label, repo, sorted(after), format_sha_map(before), target_sha))
+              elif after != before:
+                  raise SystemExit(
+                      f"ERROR: uv.lock unexpectedly changed non-upgraded {label} "
+                      f"from {format_sha_map(before)} to {format_sha_map(after)}."
+                  )
+
+          if not updates:
+              print("uv.lock already matches upstream main.")
+              emit("needs_update", "false")
+              raise SystemExit(0)
+
+          summary = "Update uv.lock to " + " and ".join(
+              f"{label} {new_sha[:8]}" for label, _, _, _, new_sha in updates
+          )
+          detail_lines = [
+              f"- `{repo}` ({', '.join(pkgs)}): `{old_desc}` -> `{new_sha}`"
+              for _, repo, pkgs, old_desc, new_sha in updates
+          ]
+          details_path = Path(os.environ["RUNNER_TEMP"]) / "lock-details.md"
+          details_path.write_text("\n".join(detail_lines) + "\n", encoding="utf-8")
+
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+          subprocess.run(
+              ["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"],
+              check=True,
+          )
+          subprocess.run(["git", "checkout", "-B", BRANCH], check=True)
+          subprocess.run(["git", "add", "uv.lock"], check=True)
+          subprocess.run(
+              ["git", "commit", "--no-verify", "-s", "-m", summary, "-m", "\n".join(detail_lines)],
+              check=True,
+          )
+          ls_remote = subprocess.check_output(
+              ["git", "ls-remote", "--heads", "origin", BRANCH], text=True
+          )
+          remote_sha = ""
+          for line in ls_remote.splitlines():
+              parts = line.split()
+              if len(parts) >= 2 and parts[1] == f"refs/heads/{BRANCH}":
+                  remote_sha = parts[0]
+                  break
+          lease = f"--force-with-lease=refs/heads/{BRANCH}:{remote_sha}"
+          subprocess.run(
+              ["git", "push", lease, "origin", f"HEAD:refs/heads/{BRANCH}"],
+              check=True,
+          )
+
+          emit("needs_update", "true")
+          emit("summary", summary)
+
+      - name: Open or update rolling PR
+        id: pr
+        if: steps.update.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ env.LOCK_BRANCH }}
+          TITLE: ${{ steps.update.outputs.summary }}
+        run: |
+          set -euo pipefail
+          details="$(cat "${RUNNER_TEMP}/lock-details.md")"
+          pr_body="$(cat <<EOF
+          Why:
+          Advance tracked upstream pins in \`uv.lock\` without pushing untested commits directly to \`main\`.
+
+          What changed:
+          ${details}
+
+          Claimed result:
+          Keeps locked preparation and CI environments aligned with upstream \`main\` once \`Python CPU tests\` pass on this rolling branch.
+
+          Evidence:
+          - \`python3 tools/check_lockfile.py\` passed.
+          - \`Python CPU tests\` runs via \`workflow_call\` on \`${BRANCH}\` in this workflow run.
+
+          Discord: no username provided
+          EOF
+          )"
+          existing="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$TITLE" --body "$pr_body"
+            echo "pr_number=$existing" >> "$GITHUB_OUTPUT"
+          else
+            url="$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$pr_body")"
+            pr_num="${url##*/}"
+            echo "pr_number=$pr_num" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: prepare-lock
+    if: needs.prepare-lock.outputs.needs_update == 'true'
+    uses: ./.github/workflows/python-cpu.yml
+    with:
+      ref: ${{ needs.prepare-lock.outputs.branch }}
+
+  finalize:
+    needs: [prepare-lock, test]
+    if: ${{ !cancelled() && needs.prepare-lock.result == 'success' && needs.prepare-lock.outputs.needs_update == 'true' && needs.prepare-lock.outputs.pr_number != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Merge rolling PR when CPU tests pass (or leave open on failure)
+        env:
+          GH_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_BOT_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN != '' }}
+          PR_NUMBER: ${{ needs.prepare-lock.outputs.pr_number }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$TEST_RESULT" == "success" ]]; then
+            if merge_out="$(gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --squash --delete-branch=false 2>&1)"; then
+              echo "$merge_out"
+            else
+              rc=$?
+              echo "::warning::gh pr merge failed for rolling PR #$PR_NUMBER (exit $rc): $merge_out"
+              if [[ "$HAS_BOT_TOKEN" == "true" ]]; then
+                exit "$rc"
+              fi
+              echo "Rolling PR #$PR_NUMBER passed Python CPU tests; leaving open for maintainer merge (configure LOCKFILE_BOT_TOKEN or repository merge policy to auto-merge)."
+            fi
+          else
+            echo "Rolling PR #$PR_NUMBER failed Python CPU tests (result=$TEST_RESULT); leaving open for fixes."
+            exit 1
+          fi

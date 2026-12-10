@@ -16,7 +16,10 @@ from ignition.preparation.triton import warmup_triton
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
 _COMBINE_NORM_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _TILED_DOWN_CONFIG = triton.Config({}, num_warps=8, num_stages=3)
+_TILED_DOWN_NO_NORM_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
 _TILED_REDUCE_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
+_EMBED_INIT_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
+_COMBINE_ONLY_MLP_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 
 
 @triton.autotune(configs=[_COMBINE_NORM_CONFIG], key=[])
@@ -393,9 +396,8 @@ def launch_combine_norm(
     return combined, normalized
 
 
-@triton.autotune(configs=[_TILED_DOWN_CONFIG], key=[])
-@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
-def _combine_norm_down_tiled_split4(
+@triton.jit
+def _combine_norm_down_tiled_split4_body(
     STATE,
     BLOCK,
     PROJ_SHARED,
@@ -405,6 +407,7 @@ def _combine_norm_down_tiled_split4(
     DOWN_W,
     COMBINED,
     NORMALIZED,
+    INV_RMS,
     PARTIAL,
     ROWS,
     INJ_STRIDE,
@@ -420,25 +423,16 @@ def _combine_norm_down_tiled_split4(
     BK_P1: tl.constexpr,
     CHECK_M: tl.constexpr,
     BN0: tl.constexpr,
+    WRITE_NORMALIZED: tl.constexpr,
 ):
-    """Fused large-batch combine_norm + hyperconnection down projection over one stream per CTA.
-
-    Each program handles ``BM`` tokens of one residual stream in reverse token-major order
-    (``pid_m = (num_m - 1) - pid // 4``, ``stream = pid % 4``) so ``BLOCK`` stays hot in L2
-    across streams, ``COMBINED`` stays in L2 between Pass 1 and Pass 2, and single-use
-    ``STATE`` and Pass-2 ``COMBINED`` loads use ``evict_first``. ``NORMALIZED``, ``DOWN_W``,
-    and ``PARTIAL`` use normal LRU placement (avoiding ``evict_last`` pinning across
-    downstream gate and MoE kernels) so low-index ``NORMALIZED`` rows written last remain
-    warm in L2 for the following gate. Writes deterministic FP32 stream partials
-    ``[ROWS, 4, OUT_ROWS]`` consumed by ``_reduce_down_partial_silu``.
-    """
+    """Shared tiled combine-norm-down body parameterized by ``WRITE_NORMALIZED``."""
     pid = tl.program_id(0)
     num_m = tl.cdiv(ROWS, BM)
     pid_m = (num_m - 1) - (pid // S)
     stream = pid % S
     m0 = pid_m * BM
     ms = m0 + tl.arange(0, BM)
-    mm = ms < ROWS
+    mm = (ms >= 0) & (ms < ROWS)
     ms64 = ms.to(tl.int64)
 
     logit = tl.load(INJ + ms64 * INJ_STRIDE + stream, mask=mm, other=0.0).to(tl.float32)
@@ -489,52 +483,122 @@ def _combine_norm_down_tiled_split4(
         if FUSE_MLP:
             sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
+    if not WRITE_NORMALIZED:
+        tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
 
     pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
 
-    # Pass 2: normalize from L2-hot COMBINED, write NORMALIZED, and compute columns 0..BN0.
+    # Pass 2: normalize from L2-hot COMBINED and compute columns 0..BN0 (plus optional small tail).
     c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    n_store_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    if WRITE_NORMALIZED:
+        n_store_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
     w0_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, BN0), (0, 1))
     acc0 = tl.zeros((BM, BN0), dtype=tl.float32)
+    FUSE_SMALL_TAIL: tl.constexpr = (not WRITE_NORMALIZED) and (OUT_ROWS > BN0) and (OUT_ROWS - BN0 <= 16)
+    if FUSE_SMALL_TAIL:
+        wt_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, BN0), (BK, 16), (0, 1))
+        acct = tl.zeros((BM, 16), dtype=tl.float32)
     k = tl.arange(0, BK)
     for k0 in range(0, H, BK):
-        if CHECK_M:
-            c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+        if WRITE_NORMALIZED:
+            if CHECK_M:
+                c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            else:
+                c = tl.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
         else:
-            c = tl.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
+            if CHECK_M:
+                c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            else:
+                c = tl.load(c_ptr).to(tl.float32)
         g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
         n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-        if CHECK_M:
-            tl.store(n_store_ptr, n, boundary_check=(0,))
-        else:
-            tl.store(n_store_ptr, n)
+        if WRITE_NORMALIZED:
+            if CHECK_M:
+                tl.store(n_store_ptr, n, boundary_check=(0,))
+            else:
+                tl.store(n_store_ptr, n)
+            n_store_ptr = tl.advance(n_store_ptr, (0, BK))
         acc0 = tl.dot(n, tl.load(w0_ptr), acc0)
+        if FUSE_SMALL_TAIL:
+            acct = tl.dot(n, tl.load(wt_ptr, boundary_check=(1,), padding_option="zero"), acct)
+            wt_ptr = tl.advance(wt_ptr, (BK, 0))
         c_ptr = tl.advance(c_ptr, (0, BK))
-        n_store_ptr = tl.advance(n_store_ptr, (0, BK))
         w0_ptr = tl.advance(w0_ptr, (BK, 0))
     tl.store(PARTIAL + pbase + tl.arange(0, BN0)[None, :], acc0, mask=mm[:, None])
 
-    # Pass 3: read L2-hot NORMALIZED and compute remaining columns BN0..OUT_ROWS in 128-wide tiles.
-    if OUT_ROWS > BN0:
+    if FUSE_SMALL_TAIL:
+        ct = tl.arange(0, 16)
+        tl.store(PARTIAL + pbase + (BN0 + ct)[None, :], acct, mask=mm[:, None] & (ct[None, :] < (OUT_ROWS - BN0)))
+    elif OUT_ROWS > BN0:
         c1 = tl.arange(0, 128)
         for col0 in tl.static_range(BN0, OUT_ROWS, 128):
-            n_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            if WRITE_NORMALIZED:
+                n_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            else:
+                c_ptr2 = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
             w1_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, 128), (0, 1))
             acc1 = tl.zeros((BM, 128), dtype=tl.float32)
-            for _ in range(0, H, BK):
-                if CHECK_M:
-                    n = tl.load(n_ptr, boundary_check=(0,), padding_option="zero")
+            for k0 in range(0, H, BK):
+                if WRITE_NORMALIZED:
+                    if CHECK_M:
+                        n = tl.load(n_ptr, boundary_check=(0,), padding_option="zero")
+                    else:
+                        n = tl.load(n_ptr)
+                    n_ptr = tl.advance(n_ptr, (0, BK))
                 else:
-                    n = tl.load(n_ptr)
+                    if CHECK_M:
+                        c = tl.load(c_ptr2, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                    else:
+                        c = tl.load(c_ptr2).to(tl.float32)
+                    g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
+                    n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
+                    c_ptr2 = tl.advance(c_ptr2, (0, BK))
                 acc1 = tl.dot(n, tl.load(w1_ptr, boundary_check=(1,), padding_option="zero"), acc1)
-                n_ptr = tl.advance(n_ptr, (0, BK))
                 w1_ptr = tl.advance(w1_ptr, (BK, 0))
             tl.store(
                 PARTIAL + pbase + (col0 + c1)[None, :],
                 acc1,
                 mask=mm[:, None] & (c1[None, :] < (OUT_ROWS - col0)),
             )
+
+
+@triton.autotune(configs=[_TILED_DOWN_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+def _combine_norm_down_tiled_split4(
+    STATE,
+    BLOCK,
+    PROJ_SHARED,
+    SHARED_GATE,
+    INJ,
+    GAIN,
+    DOWN_W,
+    COMBINED,
+    NORMALIZED,
+    PARTIAL,
+    ROWS,
+    INJ_STRIDE,
+    SHARED_GATE_STRIDE,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    DOWN_ROWS: tl.constexpr,
+    OUT_ROWS: tl.constexpr,
+    FUSE_MLP: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    BK_P1: tl.constexpr,
+    CHECK_M: tl.constexpr,
+    BN0: tl.constexpr,
+):
+    """Fused large-batch combine_norm + hyperconnection down projection over one stream per CTA."""
+    _combine_norm_down_tiled_split4_body(
+        STATE, BLOCK, PROJ_SHARED, SHARED_GATE, INJ, GAIN, DOWN_W,
+        COMBINED, NORMALIZED, NORMALIZED, PARTIAL,
+        ROWS, INJ_STRIDE, SHARED_GATE_STRIDE,
+        EPS=EPS, H=H, S=S, DOWN_ROWS=DOWN_ROWS, OUT_ROWS=OUT_ROWS,
+        FUSE_MLP=FUSE_MLP, BM=BM, BK=BK, BK_P1=BK_P1, CHECK_M=CHECK_M, BN0=BN0,
+        WRITE_NORMALIZED=True,
+    )
 
 
 @triton.autotune(configs=[_TILED_REDUCE_CONFIG], key=[])
@@ -592,55 +656,57 @@ def _reduce_down_partial_silu(
         tl.store(INJ_OUT + ms64[:, None] * 4 + j[None, :], ai.to(tl.bfloat16), mask=mm[:, None])
 
 
-def supports_tiled_combine_down(
-    tokens: int,
-    following_tokens: int,
-    following_lowrank: int,
-    down_weight: torch.Tensor,
-    device: torch.device,
-    *,
-    has_next_injection: bool = False,
-    hidden: int | None = None,
-    streams: int = 4,
-) -> bool:
-    if streams != 4 or down_weight.ndim != 2:
-        return False
-    if hidden is None:
-        if down_weight.shape[1] <= 0 or down_weight.shape[1] % streams != 0:
-            return False
-        hidden = down_weight.shape[1] // streams
-    residual_width = streams * hidden
-    min_down_rows = following_lowrank + (streams if has_next_injection else 0)
-    return (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
-        and tokens > 4096
-        and following_tokens == tokens
-        and hidden > 0
-        and hidden % 512 == 0
-        and following_lowrank >= 64
-        and following_lowrank % 64 == 0
-        and down_weight.dtype == torch.bfloat16
-        and down_weight.is_contiguous()
-        and down_weight.shape[1] == residual_width
-        and down_weight.shape[0] >= min_down_rows
+@triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"])
+def _combine_norm_down_tiled_split4_no_norm(
+    STATE,
+    BLOCK,
+    PROJ_SHARED,
+    SHARED_GATE,
+    INJ,
+    GAIN,
+    DOWN_W,
+    COMBINED,
+    INV_RMS,
+    PARTIAL,
+    ROWS,
+    INJ_STRIDE,
+    SHARED_GATE_STRIDE,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    DOWN_ROWS: tl.constexpr,
+    OUT_ROWS: tl.constexpr,
+    FUSE_MLP: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    BK_P1: tl.constexpr,
+    CHECK_M: tl.constexpr,
+    BN0: tl.constexpr,
+):
+    """Fused combine_norm + down projection without materializing NORMALIZED."""
+    _combine_norm_down_tiled_split4_body(
+        STATE, BLOCK, PROJ_SHARED, SHARED_GATE, INJ, GAIN, DOWN_W,
+        COMBINED, COMBINED, INV_RMS, PARTIAL,
+        ROWS, INJ_STRIDE, SHARED_GATE_STRIDE,
+        EPS=EPS, H=H, S=S, DOWN_ROWS=DOWN_ROWS, OUT_ROWS=OUT_ROWS,
+        FUSE_MLP=FUSE_MLP, BM=BM, BK=BK, BK_P1=BK_P1, CHECK_M=CHECK_M, BN0=BN0,
+        WRITE_NORMALIZED=False,
     )
 
 
-def warmup_tiled_combine_down(
+def _validate_tiled_combine_down_warmup(
     state: torch.Tensor,
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     combined: torch.Tensor,
-    normalized: torch.Tensor,
     bottleneck: torch.Tensor,
     *,
-    eps: float,
     has_next_injection: bool,
-    fuse_mlp: bool = False,
-) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
+    normalized: torch.Tensor | None = None,
+) -> tuple[int, int, int, int]:
     if state.ndim != 2 or block_output.ndim != 2 or bottleneck.ndim != 2 or down_weight.ndim != 2:
         raise ValueError("tiled combine_down requires 2D state, block_output, bottleneck, and down_weight tensors")
     tokens, residual_width = state.shape
@@ -670,84 +736,27 @@ def warmup_tiled_combine_down(
         raise ValueError(
             f"tiled combine_down requires [{residual_width}] norm_gain, got {tuple(norm_gain.shape)}"
         )
-    if combined.shape != state.shape or normalized.shape != state.shape:
+    if combined.shape != state.shape or (normalized is not None and normalized.shape != state.shape):
         raise ValueError("tiled combine_down outputs must match state shape")
-    if injection_logits.stride(1) != 1:
+    if injection_logits.ndim != 2 or injection_logits.shape != (tokens, 4) or injection_logits.stride(1) != 1:
         raise ValueError("tiled combine_down requires row-contiguous injection logits")
-    bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
-    bm = 64
-    red_bm = 8
-    cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
-    cn_options = {
-        "EPS": float(eps),
-        "H": hidden,
-        "S": 4,
-        "DOWN_ROWS": down_weight.shape[0],
-        "OUT_ROWS": out_rows,
-        "BN0": bn0,
-        "FUSE_MLP": bool(fuse_mlp),
-        "BM": bm,
-        "BK": 64,
-        "BK_P1": 128,
-        "CHECK_M": tokens % bm != 0,
-        "enable_fp_fusion": False,
-    }
-    partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
-    inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
-    shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
-    warmup_triton(
-        _combine_norm_down_tiled_split4.fn,
-        (
-            state,
-            block_output,
-            block_output,
-            shared_gate,
-            injection_logits,
-            norm_gain,
-            down_weight,
-            combined,
-            normalized,
-            partial,
-            tokens,
-            injection_logits.stride(0),
-            shared_gate.stride(0),
-        ),
-        cn_grid,
-        num_warps=_TILED_DOWN_CONFIG.num_warps,
-        num_stages=_TILED_DOWN_CONFIG.num_stages,
-        **cn_options,
-    )
-    red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
-    red_options = {
-        "OUT_ROWS": out_rows,
-        "R": lowrank,
-        "S": 4,
-        "HAS_NEXT_INJ": bool(has_next_injection),
-        "BM": red_bm,
-    }
-    warmup_triton(
-        _reduce_down_partial_silu.fn,
-        (partial, bottleneck, inj_out, tokens),
-        red_grid,
-        num_warps=_TILED_REDUCE_CONFIG.num_warps,
-        num_stages=_TILED_REDUCE_CONFIG.num_stages,
-        **red_options,
-    )
-    return cn_grid, cn_options, red_grid, red_options, out_rows, tokens
+    return tokens, hidden, lowrank, out_rows
 
 
-def launch_tiled_combine_down(
+def _validate_tiled_combine_down_launch(
     state: torch.Tensor,
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     *,
-    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int],
-    shared_projected: torch.Tensor | None = None,
-    shared_gate: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
+    cn_options: dict,
+    red_options: dict,
+    out_rows: int,
+    expected_tokens: int,
+    shared_projected: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
+) -> tuple[int, int, int, int]:
     hidden = cn_options.get("H", 2560)
     streams = cn_options.get("S", 4)
     lowrank = red_options.get("R", 320)
@@ -821,6 +830,258 @@ def launch_tiled_combine_down(
             or shared_gate.stride(1) != 1
         ):
             raise ValueError("fused MLP tiled combine_down requires row-contiguous BF16 [tokens, 1] shared_gate")
+    return tokens, hidden, streams, lowrank
+
+
+def warmup_tiled_combine_down_no_norm(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    combined: torch.Tensor,
+    bottleneck: torch.Tensor,
+    *,
+    eps: float,
+    has_next_injection: bool,
+    fuse_mlp: bool = False,
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
+    return warmup_tiled_combine_down(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        None,
+        bottleneck,
+        eps=eps,
+        has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+        write_normalized=False,
+    )
+
+
+def launch_tiled_combine_down_no_norm(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    *,
+    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int],
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
+    tokens, _hidden, streams, lowrank = _validate_tiled_combine_down_launch(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        cn_options=cn_options,
+        red_options=red_options,
+        out_rows=out_rows,
+        expected_tokens=expected_tokens,
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+    )
+    device = state.device
+    combined = torch.empty_like(state)
+    inv_rms = torch.empty((tokens, streams), dtype=torch.float32, device=device)
+    partial = torch.empty((tokens, streams, out_rows), dtype=torch.float32, device=device)
+    bottleneck = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device)
+    next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
+    proj = block_output if shared_projected is None else shared_projected
+    gate = injection_logits if shared_gate is None else shared_gate
+    torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
+        state,
+        block_output,
+        proj,
+        gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        inv_rms,
+        partial,
+        tokens,
+        injection_logits.stride(0),
+        gate.stride(0),
+        **cn_options,
+    )
+    torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
+        partial,
+        bottleneck,
+        bottleneck if next_injection is None else next_injection,
+        tokens,
+        **red_options,
+    )
+    return combined, inv_rms, bottleneck, next_injection
+
+def supports_tiled_combine_down(
+    tokens: int,
+    following_tokens: int,
+    following_lowrank: int,
+    down_weight: torch.Tensor,
+    device: torch.device,
+    *,
+    has_next_injection: bool = False,
+    hidden: int | None = None,
+    streams: int = 4,
+) -> bool:
+    if streams != 4 or down_weight.ndim != 2 or device.type != "cuda":
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (12, 1):
+        if following_lowrank != 256:
+            return False
+    elif cap != (12, 0):
+        return False
+    if hidden is None:
+        if down_weight.shape[1] <= 0 or down_weight.shape[1] % streams != 0:
+            return False
+        hidden = down_weight.shape[1] // streams
+    residual_width = streams * hidden
+    min_down_rows = following_lowrank + (streams if has_next_injection else 0)
+    return (
+        tokens > 4096
+        and following_tokens == tokens
+        and hidden > 0
+        and hidden % 512 == 0
+        and following_lowrank >= 64
+        and following_lowrank % 64 == 0
+        and down_weight.dtype == torch.bfloat16
+        and down_weight.is_contiguous()
+        and down_weight.shape[1] == residual_width
+        and down_weight.shape[0] >= min_down_rows
+    )
+
+
+def warmup_tiled_combine_down(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor | None,
+    bottleneck: torch.Tensor,
+    *,
+    eps: float,
+    has_next_injection: bool,
+    fuse_mlp: bool = False,
+    write_normalized: bool = True,
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
+    if write_normalized and normalized is None:
+        raise ValueError("tiled combine_down with write_normalized=True requires normalized tensor")
+    tokens, hidden, lowrank, out_rows = _validate_tiled_combine_down_warmup(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        bottleneck,
+        has_next_injection=has_next_injection,
+        normalized=normalized if write_normalized else None,
+    )
+    bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
+    bm = 64 if write_normalized else 32
+    red_bm = 8
+    cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
+    cn_options = {
+        "EPS": float(eps),
+        "H": hidden,
+        "S": 4,
+        "DOWN_ROWS": down_weight.shape[0],
+        "OUT_ROWS": out_rows,
+        "BN0": bn0,
+        "FUSE_MLP": bool(fuse_mlp),
+        "BM": bm,
+        "BK": 64,
+        "BK_P1": 128,
+        "CHECK_M": tokens % bm != 0,
+        "enable_fp_fusion": False,
+    }
+    cn_kernel = _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
+    cn_cfg = _TILED_DOWN_CONFIG if write_normalized else _TILED_DOWN_NO_NORM_CONFIG
+    aux_out = (
+        normalized
+        if write_normalized
+        else torch.empty((tokens, 4), dtype=torch.float32, device=state.device)
+    )
+    partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
+    inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
+    shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
+    warmup_triton(
+        cn_kernel.fn,
+        (
+            state,
+            block_output,
+            block_output,
+            shared_gate,
+            injection_logits,
+            norm_gain,
+            down_weight,
+            combined,
+            aux_out,
+            partial,
+            tokens,
+            injection_logits.stride(0),
+            shared_gate.stride(0),
+        ),
+        cn_grid,
+        num_warps=cn_cfg.num_warps,
+        num_stages=cn_cfg.num_stages,
+        **cn_options,
+    )
+    red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
+    red_options = {
+        "OUT_ROWS": out_rows,
+        "R": lowrank,
+        "S": 4,
+        "HAS_NEXT_INJ": bool(has_next_injection),
+        "BM": red_bm,
+        "enable_fp_fusion": False,
+    }
+    warmup_triton(
+        _reduce_down_partial_silu.fn,
+        (partial, bottleneck, inj_out, tokens),
+        red_grid,
+        num_warps=_TILED_REDUCE_CONFIG.num_warps,
+        num_stages=_TILED_REDUCE_CONFIG.num_stages,
+        **red_options,
+    )
+    return cn_grid, cn_options, red_grid, red_options, out_rows, tokens
+
+
+def launch_tiled_combine_down(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    *,
+    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int],
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
+    tokens, _hidden, streams, lowrank = _validate_tiled_combine_down_launch(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        cn_options=cn_options,
+        red_options=red_options,
+        out_rows=out_rows,
+        expected_tokens=expected_tokens,
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+    )
     device = state.device
     combined = torch.empty_like(state)
     normalized = torch.empty_like(state)
@@ -853,3 +1114,529 @@ def launch_tiled_combine_down(
         **red_options,
     )
     return combined, normalized, bottleneck, next_injection
+
+
+@triton.autotune(configs=[_EMBED_INIT_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _embed_broadcast_down_weff(
+    EMBED,
+    W_EFF,
+    RESIDUAL,
+    INV_RMS,
+    BOTTLENECK,
+    INJ_OUT,
+    ROWS,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    DOWN_ROWS: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    CHECK_M: tl.constexpr,
+):
+    """Single-pass Layer 0 embedding 4-stream broadcast + factored down projection + ScaledSilu."""
+    pid_m = tl.program_id(0)
+    m0 = pid_m * BM
+    ms = m0 + tl.arange(0, BM)
+    mm = ms < ROWS
+    ms64 = ms.to(tl.int64)
+
+    e_ptr = tl.make_block_ptr(EMBED, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
+    r0_ptr = tl.make_block_ptr(RESIDUAL + 0 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r1_ptr = tl.make_block_ptr(RESIDUAL + 1 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r2_ptr = tl.make_block_ptr(RESIDUAL + 2 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r3_ptr = tl.make_block_ptr(RESIDUAL + 3 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    w_ptr = tl.make_block_ptr(W_EFF, (H, DOWN_ROWS), (1, H), (0, 0), (BK, 256), (0, 1))
+
+    acc = tl.zeros((BM, 256), dtype=tl.float32)
+    inj0 = tl.zeros((BM,), dtype=tl.float32)
+    inj1 = tl.zeros((BM,), dtype=tl.float32)
+    inj2 = tl.zeros((BM,), dtype=tl.float32)
+    inj3 = tl.zeros((BM,), dtype=tl.float32)
+    sq = tl.zeros((BM,), dtype=tl.float32)
+    k = tl.arange(0, BK)
+    for k0 in range(0, H, BK):
+        if CHECK_M:
+            e = tl.load(e_ptr, boundary_check=(0,), padding_option="zero")
+            tl.store(r0_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            tl.store(r1_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            tl.store(r2_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            tl.store(r3_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+        else:
+            e = tl.load(e_ptr)
+            tl.store(r0_ptr, e, eviction_policy="evict_first")
+            tl.store(r1_ptr, e, eviction_policy="evict_first")
+            tl.store(r2_ptr, e, eviction_policy="evict_first")
+            tl.store(r3_ptr, e, eviction_policy="evict_first")
+        ef = e.to(tl.float32)
+        sq += tl.sum(ef * ef, axis=1)
+        acc = tl.dot(e, tl.load(w_ptr, eviction_policy="evict_last"), acc)
+        wb = 256 * H + k0 + k
+        inj0 += tl.sum(ef * tl.load(W_EFF + wb + 0 * H).to(tl.float32)[None, :], axis=1)
+        inj1 += tl.sum(ef * tl.load(W_EFF + wb + 1 * H).to(tl.float32)[None, :], axis=1)
+        inj2 += tl.sum(ef * tl.load(W_EFF + wb + 2 * H).to(tl.float32)[None, :], axis=1)
+        inj3 += tl.sum(ef * tl.load(W_EFF + wb + 3 * H).to(tl.float32)[None, :], axis=1)
+        e_ptr = tl.advance(e_ptr, (0, BK))
+        r0_ptr = tl.advance(r0_ptr, (0, BK))
+        r1_ptr = tl.advance(r1_ptr, (0, BK))
+        r2_ptr = tl.advance(r2_ptr, (0, BK))
+        r3_ptr = tl.advance(r3_ptr, (0, BK))
+        w_ptr = tl.advance(w_ptr, (BK, 0))
+
+    inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
+    tl.store(INV_RMS + ms64, inv_rms, mask=mm)
+    c256 = tl.arange(0, 256)
+    a0 = (acc * inv_rms[:, None]).to(tl.bfloat16).to(tl.float32)
+    s0 = (a0 * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
+    tl.store(BOTTLENECK + ms64[:, None] * 256 + c256[None, :], (s0 * tl.sigmoid(s0)).to(tl.bfloat16), mask=mm[:, None])
+    tl.store(INJ_OUT + ms64 * 4 + 0, (inj0 * inv_rms).to(tl.bfloat16), mask=mm)
+    tl.store(INJ_OUT + ms64 * 4 + 1, (inj1 * inv_rms).to(tl.bfloat16), mask=mm)
+    tl.store(INJ_OUT + ms64 * 4 + 2, (inj2 * inv_rms).to(tl.bfloat16), mask=mm)
+    tl.store(INJ_OUT + ms64 * 4 + 3, (inj3 * inv_rms).to(tl.bfloat16), mask=mm)
+
+
+def warmup_embed_broadcast_down_weff(
+    tokens: int,
+    hidden: int,
+    w_eff: torch.Tensor,
+    *,
+    eps: float,
+    device: torch.device,
+) -> tuple[tuple[int, int, int], dict, int]:
+    if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
+        raise ValueError(f"embed_broadcast_down_weff requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
+    if (
+        w_eff.ndim != 2
+        or tuple(w_eff.shape) != (260, hidden)
+        or w_eff.dtype != torch.bfloat16
+        or not w_eff.is_contiguous()
+    ):
+        raise ValueError(f"embed_broadcast_down_weff requires contiguous BF16 [260, {hidden}] w_eff, got {tuple(w_eff.shape)} {w_eff.dtype}")
+    bm, bk = 32, 64
+    grid = (triton.cdiv(tokens, bm), 1, 1)
+    options = {
+        "EPS": float(eps),
+        "H": hidden,
+        "S": 4,
+        "DOWN_ROWS": int(w_eff.shape[0]),
+        "BM": bm,
+        "BK": bk,
+        "CHECK_M": tokens % bm != 0,
+    }
+    emb = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    res = torch.empty((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
+    ir = torch.empty((tokens,), dtype=torch.float32, device=device)
+    bn = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+    inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    warmup_triton(
+        _embed_broadcast_down_weff.fn,
+        (emb, w_eff, res, ir, bn, inj, tokens),
+        grid,
+        num_warps=_EMBED_INIT_CONFIG.num_warps,
+        num_stages=_EMBED_INIT_CONFIG.num_stages,
+        **options,
+    )
+    return grid, options, int(tokens)
+
+
+def launch_embed_broadcast_down_weff(
+    embedding: torch.Tensor,
+    w_eff: torch.Tensor,
+    *,
+    spec: tuple[tuple[int, int, int], dict, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    grid, options, expected_tokens = spec
+    hidden = options["H"]
+    down_rows = options["DOWN_ROWS"]
+    if (
+        embedding.ndim != 2
+        or tuple(embedding.shape) != (expected_tokens, hidden)
+        or embedding.dtype != torch.bfloat16
+        or not embedding.is_contiguous()
+    ):
+        raise ValueError(
+            f"embed_broadcast_down_weff requires contiguous BF16 [{expected_tokens}, {hidden}] embedding, "
+            f"got {tuple(embedding.shape)} {embedding.dtype}"
+        )
+    if (
+        w_eff.ndim != 2
+        or tuple(w_eff.shape) != (down_rows, hidden)
+        or w_eff.dtype != torch.bfloat16
+        or not w_eff.is_contiguous()
+        or w_eff.device != embedding.device
+    ):
+        raise ValueError(
+            f"embed_broadcast_down_weff requires contiguous BF16 [{down_rows}, {hidden}] w_eff on {embedding.device}, "
+            f"got {tuple(w_eff.shape)} {w_eff.dtype} on {w_eff.device}"
+        )
+    dev = embedding.device
+    residual = torch.empty((expected_tokens, 4 * hidden), dtype=embedding.dtype, device=dev)
+    inv_rms = torch.empty((expected_tokens,), dtype=torch.float32, device=dev)
+    bottleneck = torch.empty((expected_tokens, 256), dtype=embedding.dtype, device=dev)
+    injection = torch.empty((expected_tokens, 4), dtype=embedding.dtype, device=dev)
+    torch.library.wrap_triton(_embed_broadcast_down_weff)[grid](
+        embedding, w_eff, residual, inv_rms, bottleneck, injection, expected_tokens, **options,
+    )
+    return residual, inv_rms, bottleneck, injection
+
+
+@triton.autotune(configs=[_COMBINE_ONLY_MLP_CONFIG], key=[])
+@triton.jit(do_not_specialize=["INJ_STRIDE", "SHARED_GATE_STRIDE"])
+def _combine_only_mlp_512(
+    STATE,
+    BLOCK,
+    PROJ_SHARED,
+    SHARED_GATE,
+    INJ,
+    COMBINED,
+    INJ_STRIDE,
+    SHARED_GATE_STRIDE,
+    H: tl.constexpr,
+    S: tl.constexpr,
+):
+    """Fused routed + sigmoid(gate)*shared residual injection without following norm."""
+    pid = tl.program_id(0).to(tl.int64)
+    tok = pid // S
+    stream = pid % S
+    logit = tl.load(INJ + tok * INJ_STRIDE + stream).to(tl.float32)
+    scale = 2.0 * tl.sigmoid(logit * (1.0 / S))
+    sg = tl.sigmoid(tl.load(SHARED_GATE + tok * SHARED_GATE_STRIDE).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    k = tl.arange(0, 512)
+    b_base = tok * H
+    s_base = (tok * S + stream) * H
+    for off in tl.static_range(0, H, 512):
+        b = (
+            tl.load(BLOCK + b_base + off + k).to(tl.float32)
+            + (tl.load(PROJ_SHARED + b_base + off + k).to(tl.float32) * sg).to(tl.bfloat16).to(tl.float32)
+        ).to(tl.bfloat16).to(tl.float32)
+        st = tl.load(STATE + s_base + off + k, eviction_policy="evict_first").to(tl.float32)
+        tl.store(COMBINED + s_base + off + k, tl.fma(scale, b, st).to(tl.bfloat16), eviction_policy="evict_first")
+
+
+def warmup_combine_only_mlp(
+    tokens: int,
+    hidden: int,
+    *,
+    device: torch.device,
+) -> tuple[tuple[int, int, int], dict, int]:
+    if tokens <= 0 or hidden <= 0 or hidden % 512 != 0:
+        raise ValueError(f"combine_only_mlp requires positive tokens and hidden % 512 == 0, got {tokens}, {hidden}")
+    grid = (tokens * 4, 1, 1)
+    options = {"H": hidden, "S": 4, "enable_fp_fusion": False}
+    st = torch.empty((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
+    blk = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    sg = torch.empty((tokens, 1), dtype=torch.bfloat16, device=device)
+    inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(st)
+    warmup_triton(
+        _combine_only_mlp_512.fn,
+        (st, blk, blk, sg, inj, out, 4, 1),
+        grid,
+        num_warps=_COMBINE_ONLY_MLP_CONFIG.num_warps,
+        num_stages=_COMBINE_ONLY_MLP_CONFIG.num_stages,
+        **options,
+    )
+    return grid, options, int(tokens)
+
+
+def launch_combine_only_mlp(
+    state: torch.Tensor,
+    routed: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    *,
+    spec: tuple[tuple[int, int, int], dict, int],
+) -> torch.Tensor:
+    grid, options, expected_tokens = spec
+    hidden = options["H"]
+    if (
+        state.ndim != 2
+        or tuple(state.shape) != (expected_tokens, 4 * hidden)
+        or state.dtype != torch.bfloat16
+        or not state.is_contiguous()
+    ):
+        raise ValueError(
+            f"combine_only_mlp requires contiguous BF16 [{expected_tokens}, {4 * hidden}] state, "
+            f"got {tuple(state.shape)} {state.dtype}"
+        )
+    dev = state.device
+    if (
+        routed.shape != (expected_tokens, hidden)
+        or routed.dtype != torch.bfloat16
+        or not routed.is_contiguous()
+        or routed.device != dev
+        or shared_projected.shape != (expected_tokens, hidden)
+        or shared_projected.dtype != torch.bfloat16
+        or not shared_projected.is_contiguous()
+        or shared_projected.device != dev
+    ):
+        raise ValueError(
+            f"combine_only_mlp requires contiguous BF16 [{expected_tokens}, {hidden}] routed and shared_projected on {dev}"
+        )
+    if shared_gate.shape != (expected_tokens, 1) or shared_gate.dtype != torch.bfloat16 or shared_gate.device != dev:
+        raise ValueError(
+            f"combine_only_mlp requires BF16 [{expected_tokens}, 1] shared_gate on {dev}, "
+            f"got {tuple(shared_gate.shape)} {shared_gate.dtype} on {shared_gate.device}"
+        )
+    if (
+        injection_logits.ndim != 2
+        or tuple(injection_logits.shape) != (expected_tokens, 4)
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+        or injection_logits.device != dev
+    ):
+        raise ValueError(
+            f"combine_only_mlp requires row-contiguous BF16 [{expected_tokens}, 4] injection_logits on {dev}"
+        )
+    combined = torch.empty_like(state)
+    torch.library.wrap_triton(_combine_only_mlp_512)[grid](
+        state, routed, shared_projected, shared_gate, injection_logits, combined,
+        injection_logits.stride(0), shared_gate.stride(0), **options,
+    )
+    return combined
+
+
+@triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _ple_combine_down_factored_split4(
+    RESIDUAL,
+    CONVOLVED,
+    VALUE,
+    SIG_GATE,
+    GAIN,
+    DOWN_W,
+    OUT,
+    INV_RMS,
+    PARTIAL,
+    ROWS,
+    EPS: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    DOWN_ROWS: tl.constexpr,
+    OUT_ROWS: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    CHECK_M: tl.constexpr,
+):
+    """Single-pass PLE residual combine + factored layer-1 down projection without writing NEXT_NORM.
+
+    Specialized for S=4, R=256, OUT_ROWS=260 (accepting DOWN_ROWS >= 260, including 16-row padded
+    packed_down_projection = 272). Rounds ``(cf * g).to(bf16)`` before ``tl.dot`` and applies
+    ``inv_rms`` to the FP32 accumulator, matching the factored no-norm HC combine-down contract.
+    """
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(ROWS, BM)
+    pid_m = (num_m - 1) - (pid // S)
+    stream = pid % S
+    m0 = pid_m * BM
+    ms = m0 + tl.arange(0, BM)
+    mm = (ms >= 0) & (ms < ROWS)
+    ms64 = ms.to(tl.int64)
+    sig = tl.load(SIG_GATE + ms64 * S + stream, mask=mm, other=-1.0).to(tl.float32)
+    live_sig = sig != -1.0
+    g_base = stream * H
+
+    res_ptr = tl.make_block_ptr(RESIDUAL + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    cnv_ptr = tl.make_block_ptr(CONVOLVED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    val_ptr = tl.make_block_ptr(VALUE, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
+    out_ptr = tl.make_block_ptr(OUT + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, 256), (0, 1))
+
+    acc = tl.zeros((BM, 256), dtype=tl.float32)
+    inj0 = tl.zeros((BM,), dtype=tl.float32)
+    inj1 = tl.zeros((BM,), dtype=tl.float32)
+    inj2 = tl.zeros((BM,), dtype=tl.float32)
+    inj3 = tl.zeros((BM,), dtype=tl.float32)
+    sq = tl.zeros((BM,), dtype=tl.float32)
+    k = tl.arange(0, BK)
+    row_stride_w = S * H
+
+    for k0 in range(0, H, BK):
+        if CHECK_M:
+            v = tl.load(val_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            gv = tl.where(live_sig[:, None], (sig[:, None] * v).to(tl.bfloat16).to(tl.float32), 0.0)
+            cv = tl.load(cnv_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            pv = (gv + cv).to(tl.bfloat16).to(tl.float32)
+            rv = tl.load(res_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            c = (rv + pv).to(tl.bfloat16)
+            tl.store(out_ptr, c, boundary_check=(0,), eviction_policy="evict_first")
+        else:
+            v = tl.load(val_ptr).to(tl.float32)
+            gv = tl.where(live_sig[:, None], (sig[:, None] * v).to(tl.bfloat16).to(tl.float32), 0.0)
+            cv = tl.load(cnv_ptr, eviction_policy="evict_first").to(tl.float32)
+            pv = (gv + cv).to(tl.bfloat16).to(tl.float32)
+            rv = tl.load(res_ptr, eviction_policy="evict_first").to(tl.float32)
+            c = (rv + pv).to(tl.bfloat16)
+            tl.store(out_ptr, c, eviction_policy="evict_first")
+        cf = c.to(tl.float32)
+        sq += tl.sum(cf * cf, axis=1)
+        g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
+        cg = (cf * g[None, :]).to(tl.bfloat16)
+        acc = tl.dot(cg, tl.load(w_ptr, eviction_policy="evict_last"), acc)
+        w_ptr = tl.advance(w_ptr, (BK, 0))
+        cgf = cg.to(tl.float32)
+        wb = 256 * row_stride_w + g_base + k0 + k
+        inj0 += tl.sum(cgf * tl.load(DOWN_W + wb + 0 * row_stride_w).to(tl.float32)[None, :], axis=1)
+        inj1 += tl.sum(cgf * tl.load(DOWN_W + wb + 1 * row_stride_w).to(tl.float32)[None, :], axis=1)
+        inj2 += tl.sum(cgf * tl.load(DOWN_W + wb + 2 * row_stride_w).to(tl.float32)[None, :], axis=1)
+        inj3 += tl.sum(cgf * tl.load(DOWN_W + wb + 3 * row_stride_w).to(tl.float32)[None, :], axis=1)
+        res_ptr = tl.advance(res_ptr, (0, BK))
+        cnv_ptr = tl.advance(cnv_ptr, (0, BK))
+        val_ptr = tl.advance(val_ptr, (0, BK))
+        out_ptr = tl.advance(out_ptr, (0, BK))
+
+    inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
+    tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
+    pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
+    c256 = tl.arange(0, 256)
+    tl.store(PARTIAL + pbase + c256[None, :], acc * inv_rms[:, None], mask=mm[:, None])
+    pbase_i = (ms64 * S + stream) * OUT_ROWS + 256
+    tl.store(PARTIAL + pbase_i + 0, inj0 * inv_rms, mask=mm)
+    tl.store(PARTIAL + pbase_i + 1, inj1 * inv_rms, mask=mm)
+    tl.store(PARTIAL + pbase_i + 2, inj2 * inv_rms, mask=mm)
+    tl.store(PARTIAL + pbase_i + 3, inj3 * inv_rms, mask=mm)
+
+
+def warmup_ple_combine_down_no_norm(
+    tokens: int,
+    hidden: int,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    *,
+    eps: float,
+    device: torch.device,
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int]:
+    if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
+        raise ValueError(f"ple_combine_down_no_norm requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
+    if (
+        norm_gain.shape != (4 * hidden,)
+        or norm_gain.dtype != torch.float32
+        or not norm_gain.is_contiguous()
+    ):
+        raise ValueError(f"ple_combine_down_no_norm requires contiguous FP32 [{4 * hidden}] norm_gain")
+    if (
+        down_weight.ndim != 2
+        or down_weight.shape[0] < 260
+        or down_weight.shape[1] != 4 * hidden
+        or down_weight.dtype != torch.bfloat16
+        or not down_weight.is_contiguous()
+    ):
+        raise ValueError(f"ple_combine_down_no_norm requires contiguous BF16 [>=260, {4 * hidden}] down_weight")
+    bm, bk = 32, 64
+    out_rows = 260
+    cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
+    cn_options = {
+        "EPS": float(eps),
+        "H": hidden,
+        "S": 4,
+        "DOWN_ROWS": int(down_weight.shape[0]),
+        "OUT_ROWS": out_rows,
+        "BM": bm,
+        "BK": bk,
+        "CHECK_M": tokens % bm != 0,
+    }
+    red_bm = 32
+    red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
+    red_options = {"OUT_ROWS": out_rows, "R": 256, "S": 4, "HAS_NEXT_INJ": True, "BM": red_bm}
+    res = torch.empty((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
+    cnv = torch.empty_like(res)
+    val = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    sig = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(res)
+    ir = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    part = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=device)
+    bn = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+    inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    warmup_triton(
+        _ple_combine_down_factored_split4.fn,
+        (res, cnv, val, sig, norm_gain, down_weight, out, ir, part, tokens),
+        cn_grid,
+        num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+        num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
+        **cn_options,
+    )
+    warmup_triton(
+        _reduce_down_partial_silu.fn,
+        (part, bn, inj, tokens),
+        red_grid,
+        num_warps=_TILED_REDUCE_CONFIG.num_warps,
+        num_stages=_TILED_REDUCE_CONFIG.num_stages,
+        **red_options,
+    )
+    return cn_grid, cn_options, red_grid, red_options, int(tokens)
+
+
+def launch_ple_combine_down_no_norm(
+    residual: torch.Tensor,
+    convolved: torch.Tensor,
+    value: torch.Tensor,
+    sig_gate: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    *,
+    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cn_grid, cn_options, red_grid, red_options, expected_tokens = spec
+    hidden = cn_options["H"]
+    residual_width = 4 * hidden
+    expected_down_rows = cn_options["DOWN_ROWS"]
+    dev = residual.device
+    if (
+        residual.ndim != 2
+        or tuple(residual.shape) != (expected_tokens, residual_width)
+        or convolved.ndim != 2
+        or tuple(convolved.shape) != (expected_tokens, residual_width)
+        or value.ndim != 2
+        or tuple(value.shape) != (expected_tokens, hidden)
+        or sig_gate.ndim != 2
+        or tuple(sig_gate.shape) != (expected_tokens, 4)
+        or residual.dtype != torch.bfloat16
+        or convolved.dtype != torch.bfloat16
+        or value.dtype != torch.bfloat16
+        or sig_gate.dtype != torch.bfloat16
+        or not residual.is_contiguous()
+        or not convolved.is_contiguous()
+        or not value.is_contiguous()
+        or not sig_gate.is_contiguous()
+        or convolved.device != dev
+        or value.device != dev
+        or sig_gate.device != dev
+    ):
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous BF16 inputs matching [{expected_tokens}, {hidden}] on {dev}"
+        )
+    if (
+        norm_gain.ndim != 1
+        or tuple(norm_gain.shape) != (residual_width,)
+        or norm_gain.dtype != torch.float32
+        or not norm_gain.is_contiguous()
+        or norm_gain.device != dev
+    ):
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous FP32 [{residual_width}] norm_gain on {dev}, "
+            f"got {tuple(norm_gain.shape)} {norm_gain.dtype} on {norm_gain.device}"
+        )
+    if (
+        down_weight.ndim != 2
+        or tuple(down_weight.shape) != (expected_down_rows, residual_width)
+        or down_weight.dtype != torch.bfloat16
+        or not down_weight.is_contiguous()
+        or down_weight.device != dev
+    ):
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous BF16 [{expected_down_rows}, {residual_width}] down_weight on {dev}, "
+            f"got {tuple(down_weight.shape)} {down_weight.dtype} on {down_weight.device}"
+        )
+    out = torch.empty_like(residual)
+    inv_rms = torch.empty((expected_tokens, 4), dtype=torch.float32, device=dev)
+    partial = torch.empty((expected_tokens, 4, cn_options["OUT_ROWS"]), dtype=torch.float32, device=dev)
+    bottleneck = torch.empty((expected_tokens, 256), dtype=torch.bfloat16, device=dev)
+    next_inj = torch.empty((expected_tokens, 4), dtype=torch.bfloat16, device=dev)
+    torch.library.wrap_triton(_ple_combine_down_factored_split4)[cn_grid](
+        residual, convolved, value, sig_gate, norm_gain, down_weight, out, inv_rms, partial, expected_tokens, **cn_options,
+    )
+    torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
+        partial, bottleneck, next_inj, expected_tokens, **red_options,
+    )
+    return out, inv_rms, bottleneck, next_inj

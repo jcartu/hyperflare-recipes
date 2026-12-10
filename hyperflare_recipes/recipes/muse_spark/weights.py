@@ -3,7 +3,6 @@
 
 """Rank-local direct transfers of stacked Muse Spark checkpoint weights."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
 
@@ -11,7 +10,7 @@ import torch
 
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_empty, persistent_zeros
 
-from hyperflare_recipes.components.weights import DirectWeightLoader
+from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from .config import ModelConfig
 
 PREFIX = "model.language_model"
@@ -57,8 +56,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
         before = allocated_tensor_bytes(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
-        with loading(), MuseSparkWeightLoader(manifest, device, shard=shard, progress=progress) as loader:
+        with transient_storage_context(core_storage), MuseSparkWeightLoader(manifest, device, shard=shard, progress=progress) as loader:
             config = loader.config
             if draft_snapshot is not None:
                 from .draft_config import DraftConfig
@@ -74,7 +72,7 @@ class ModelWeights:
         draft = None
         if draft_snapshot is not None:
             from .draft_weights import DraftWeights
-            with loading():
+            with transient_storage_context(core_storage):
                 draft = DraftWeights.load(draft_snapshot, config.draft, device, shard, progress=progress)
         return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before, draft=draft)
 

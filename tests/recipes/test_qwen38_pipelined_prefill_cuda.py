@@ -178,7 +178,7 @@ def _make_nvfp4_moe_weights(
 
 def _make_synthetic_ple_table(device: torch.device, tokens: int):
     from b12x.sequence import ple_embedding
-    from b12x.sequence._shared.disk_table import MappedHostAllocation
+    from ignition.preparation.storage_views import MappedHostAllocation
     from hyperflare_recipes.recipes.qwen38.ple import PLETable, _caps
     from ignition.preparation.persistent import persistent_empty
 

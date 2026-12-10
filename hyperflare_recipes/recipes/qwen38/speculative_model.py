@@ -197,6 +197,7 @@ class PreparedSpeculativeRound:
         if type(tokens) is not int or not batch <= tokens <= batch * width:
             raise ValueError("packed verification capacity must cover the request batch within its width bounds")
         self.target_token_capacity = tokens
+        self.draft_steps = min(width - 1, tokens - 1) if width > 1 else 0
         device = owner.pool.backing.device
         self.token_limits = owner.inputs.query_lengths[:batch]
         self.state = PreparedVerificationState(owner.inputs, owner.requests, owner.pool,
@@ -262,7 +263,7 @@ class PreparedSpeculativeRound:
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
-            seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(w - 1))
+            seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(self.draft_steps))
         target.prepare()
         for proposal in proposals:
             proposal.prepare()
@@ -346,7 +347,12 @@ class PreparedSpeculativeRound:
         raw_backup = {name: getattr(o.cache[mtp_layer_idx], name).clone() for name in DRAFT_RAW_FIELDS}
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
         draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
-        draft_probabilities = torch.empty((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
+        draft_steps = len(proposals)
+        draft_probabilities = (
+            torch.zeros((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
+            if draft_steps < w - 1
+            else torch.empty((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
+        )
         base_offset = torch.where(o.draft_rng_generation[safe] == o.requests.generation[safe],
                                   o.draft_rng_offset[safe], 0)
         seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
@@ -368,12 +374,12 @@ class PreparedSpeculativeRound:
             draft_probabilities[:, index].copy_(probabilities[:, 0])
             drafts[:, index].copy_(sampled)
             draft_valid[:, index].copy_(proposal_scratch["valid"][:, 0])
-        if w > 1:
+        if draft_steps > 0:
             slot_ids = torch.arange(o.requests.capacity, device=slots.device)
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
             matched = match.any(1)
             base = torch.where(match, base_offset[None, :], 0).sum(1)
-            o.draft_rng_offset.copy_(torch.where(matched, base + 4 * (w - 1), o.draft_rng_offset))
+            o.draft_rng_offset.copy_(torch.where(matched, base + 4 * draft_steps, o.draft_rng_offset))
             o.draft_rng_generation.copy_(torch.where(matched, o.requests.generation, o.draft_rng_generation))
         if token_limits is not None:
             drafts.masked_fill_(columns[None, :-1] >= token_limits[:, None] - 1, 0)

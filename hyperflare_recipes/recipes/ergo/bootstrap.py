@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-import contextlib
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -183,10 +183,6 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     )
     del manifest
     release_unused()
-
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
 
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
@@ -534,7 +530,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    transient_tune = nullcontext() if core_storage is None else core_storage.transient(allow_pinned=True)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
     arena.release_preparation()

@@ -15,9 +15,6 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
-from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
-    nvfp4_prefill_direct_pool_supported,
-)
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
@@ -46,10 +43,56 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
+from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+def direct_pool_nvfp4_slab_compatible(
+    layout: ExpertSlabLayout,
+    *,
+    hidden: int,
+    inter: int,
+    device: torch.device,
+    csf_resident: bool,
+) -> bool:
+    """Return True when ``layout`` satisfies the SM120+ direct-pool NVFP4 slab contract."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
+        return False
+    if getattr(layout, "atoms_per_expert", 0) > 0:
+        return False
+    if getattr(layout, "template_rep_spec", None) is not None:
+        return False
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    quant_modes = getattr(impl_plan, "quant_modes", ())
+    b_w1 = int(layout.b_w1)
+    b_w2 = int(layout.b_w2)
+    b_w1s = int(layout.b_w1s)
+    b_w2s = int(layout.b_w2s)
+    off_w1 = 0
+    off_w2 = b_w1
+    off_w1s = 0 if csf_resident else b_w1 + b_w2
+    off_w2s = 0 if csf_resident else b_w1 + b_w2 + b_w1s
+    scales_ok = (
+        (b_w1s == 0 and b_w2s == 0)
+        if csf_resident
+        else (
+            b_w1s == 2 * inter * (hidden // 16)
+            and b_w2s == hidden * (inter // 16)
+        )
+    )
+    return bool(
+        "nvfp4" in quant_modes
+        and getattr(layout, "w1_dtype", None) == torch.uint8
+        and getattr(layout, "w2_dtype", None) == torch.uint8
+        and b_w1 == 2 * inter * (hidden // 2)
+        and b_w2 == hidden * (inter // 2)
+        and scales_ok
+        and int(layout.slab_bytes) % 256 == 0
+        and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+    )
 
 
 def supports_direct_pool_nvfp4(
@@ -57,34 +100,20 @@ def supports_direct_pool_nvfp4(
     layout: ExpertSlabLayout,
     device: torch.device,
 ) -> bool:
-    """Return True when SM120+ direct-pool NVFP4 kernels cover both decode and prefill."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
-        return False
-    if getattr(layout, "atoms_per_expert", 0) > 0:
-        return False
-    if layout.template_rep_spec is not None:
-        return False
-    impl_plan = getattr(layout, "template_impl_plan", None)
-    quant_modes = getattr(impl_plan, "quant_modes", ())
-    activation = str(getattr(impl_plan, "activation", "silu"))
-    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    """Return True when layout and b12x support SM120+ direct-pool NVFP4 (gates both prefill and decode; each layer also probes its own geometry)."""
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
-    off_w1 = 0
-    off_w2 = layout.b_w1
-    off_w1s = layout.b_w1 + layout.b_w2
-    off_w2s = layout.b_w1 + layout.b_w2 + layout.b_w1s
+    csf_resident = bool(getattr(layout, "csf_resident_scales", False))
+    if not direct_pool_nvfp4_slab_compatible(
+        layout, hidden=hidden, inter=inter, device=device, csf_resident=csf_resident
+    ):
+        return False
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    activation = str(getattr(impl_plan, "activation", "silu"))
+    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
     return bool(
-        "nvfp4" in quant_modes
-        and layout.w1_dtype == torch.uint8
-        and layout.w2_dtype == torch.uint8
-        and layout.b_w1 == 2 * inter * (hidden // 2)
-        and layout.b_w2 == hidden * (inter // 2)
-        and layout.b_w1s == 2 * inter * (hidden // 16)
-        and layout.b_w2s == hidden * (inter // 16)
-        and layout.slab_bytes % 256 == 0
-        and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
-        and nvfp4_prefill_direct_pool_supported(
+        fused_moe.nvfp4_prefill_direct_pool_supported(
             k=hidden,
             inter=inter,
             m=16,
@@ -92,6 +121,7 @@ def supports_direct_pool_nvfp4(
             activation=activation,
             w13_layout=w13_layout,
             source_tile_m=64,
+            **probe_kwargs,
         )
     )
 
@@ -167,7 +197,11 @@ class TieredMoeRuntime:
         self.sfb_bytes = int(getattr(self.layout, "sfb_aligned_bytes", 0))
         self.i_atom = int(getattr(self.layout, "i_atom", 0))
         self.n64_repack = int(bool(getattr(self.layout, "n64_repack", False)))
-        self.control_bytes = 256 + config.ring_capacity * 64 + config.completion_slots * 8
+        self.control_bytes = (
+            async_transfer.HEADER_BYTES
+            + config.ring_capacity * async_transfer.COMMAND_BYTES
+            + config.completion_slots * 8
+        )
         self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
@@ -223,7 +257,7 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = False  # Owned by core_storage.host_regions.
         else:
-            from b12x.sequence import MappedHostAllocation
+            from ignition.preparation.storage_views import MappedHostAllocation
 
             self.device_pool = persistent_zeros(pool_shape, dtype=torch.uint8, device=self.device)
             self.control_region = MappedHostAllocation((self.control_bytes,), torch.uint8, self.device)
@@ -343,7 +377,7 @@ class TieredMoeRuntime:
         # 4. Small per-step scratch buffers for active list, wait cookies, prefill waves, and predictors.
         S_max = config.s_active_max
         self.active_count = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        self.active_expert_ids = persistent_zeros((S_max,), dtype=torch.int32, device=self.device)
+        self.active_expert_ids = persistent_copy(torch.full((S_max,), -1, dtype=torch.int32, device=self.device))
         self.gather_src_slots = persistent_zeros((S_max,), dtype=torch.int32, device=self.device)
         self.wait_comp_slots = persistent_copy(torch.full((S_max,), -1, dtype=torch.int32, device=self.device))
         self.wait_cookies = persistent_zeros((S_max,), dtype=torch.int64, device=self.device)
@@ -418,6 +452,9 @@ class TieredMoeRuntime:
         self.stg_a2g: torch.Tensor | None = None
         self.stg_w2a: torch.Tensor | None = None
         self.stg_rep_workspace: torch.Tensor | None = None
+        self.stg_csf_exp_w1s: torch.Tensor | None = None
+        self.stg_csf_exp_w2s: torch.Tensor | None = None
+        self.stg_csf_active_ids: torch.Tensor | None = None
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
         if self.is_trellis_p8:
@@ -445,6 +482,10 @@ class TieredMoeRuntime:
                 )
                 attached_layers.append(attached)
             self.trellis_layer_experts = tuple(attached_layers)
+            # Release the packer's temporary placeholder pool now that every layer references device_pool.
+            if torch.cuda.is_available():
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
         elif not self.direct_pool_nvfp4:
             self.ensure_staging()
 
@@ -595,10 +636,10 @@ class TieredMoeRuntime:
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
 
         def _alloc_staging(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-            # Inductor's pattern matcher skips auto_functionalized_v2 nodes whose mutated base
-            # tensor uses float8_e8m0fnu. Back those buffers with uint8 for wait_and_gather while
-            # exposing the typed view to b12x.
-            if e8m0_dtype is not None and dtype == e8m0_dtype:
+            # Back float8_e8m0fnu and float8_e4m3fn staging scale buffers with uint8 storage for
+            # Inductor custom-op mutation compatibility (wait_and_gather and _op_expand_csf_scales)
+            # while exposing the typed view to b12x.
+            if dtype == torch.float8_e4m3fn or (e8m0_dtype is not None and dtype == e8m0_dtype):
                 raw = persistent_empty(shape, dtype=torch.uint8, device=self.device)
                 return raw.view(dtype), raw
             tensor = persistent_empty(shape, dtype=dtype, device=self.device)
@@ -618,13 +659,39 @@ class TieredMoeRuntime:
         ]
         for t in self.staging_tensors:
             record_numeric_tensor(t)
+        if getattr(self.layout, "csf_resident_scales", False):
+            self.stg_csf_exp_w1s = persistent_empty(
+                (self.config.num_experts, *self.layout.w1s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self.stg_csf_exp_w2s = persistent_empty(
+                (self.config.num_experts, *self.layout.w2s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self.stg_csf_active_ids = persistent_copy(
+                torch.full((S_max,), -1, dtype=torch.int32, device=self.device)
+            )
+            record_numeric_tensor(self.stg_csf_exp_w1s)
+            record_numeric_tensor(self.stg_csf_exp_w2s)
+            record_numeric_tensor(self.stg_csf_active_ids)
 
-        stg_impl_plan = replace(self.layout.template_impl_plan, num_experts=S_max)
-        stg_outer_plan = replace(
-            self.layout.template_outer_plan,
-            geometry=replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
-            _impl=stg_impl_plan,
-        )
+        impl_updates: dict[str, Any] = {"num_experts": S_max}
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_impl_plan, "csf_inline_scales"
+        ):
+            impl_updates["csf_inline_scales"] = False
+        stg_impl_plan = replace(self.layout.template_impl_plan, **impl_updates)
+        outer_updates: dict[str, Any] = {
+            "geometry": replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
+            "_impl": stg_impl_plan,
+        }
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_outer_plan, "scale_compression"
+        ):
+            outer_updates["scale_compression"] = None
+        stg_outer_plan = replace(self.layout.template_outer_plan, **outer_updates)
         stg_rep = None
         self.stg_rep_workspace = None
         if self.layout.template_rep_spec is not None:
@@ -685,6 +752,12 @@ class TieredMoeRuntime:
             tensors.extend((self.stg_w1, self.stg_w2, self.stg_w1s, self.stg_w2s))
             if self.stg_rep_workspace is not None:
                 tensors.append(self.stg_rep_workspace)
+            if self.stg_csf_exp_w1s is not None:
+                tensors.append(self.stg_csf_exp_w1s)
+            if self.stg_csf_exp_w2s is not None:
+                tensors.append(self.stg_csf_exp_w2s)
+            if self.stg_csf_active_ids is not None:
+                tensors.append(self.stg_csf_active_ids)
         tensors.extend((
             *self.prefill_wave_tensors,
             self.wait_n_cmds,
@@ -1448,6 +1521,8 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+        if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
+            fields["tiered_moe_csf_resident"] = "1"
         return fields
 
     def bind_weights(

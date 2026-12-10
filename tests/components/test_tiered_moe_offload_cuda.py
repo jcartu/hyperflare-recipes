@@ -16,7 +16,7 @@ import torch
 if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
     pytest.skip("set FLARE_RUN_CUDA_TESTS=1 to run CUDA tiered MoE kernel tests", allow_module_level=True)
 
-from b12x.sequence import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 
 ABI_VERSION = 1
@@ -2159,7 +2159,7 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             off_dec = [
                 PreparedRoutedExperts(
                     x_dec, scales[l], ids_dec, wts_dec, out_dec_off,
-                    session=session, name=f"off_dec_l{l}", workspace=arena,
+                    session=session, name=f"off_dec_l{l}", workspace=arena, reserve_sms=8,
                 ).functional(session=session)
                 for l in range(L)
             ]
@@ -2173,7 +2173,7 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             off_pre = [
                 PreparedRoutedExperts(
                     x_pre, scales[l], ids_pre, wts_pre, out_pre_off,
-                    session=session, name=f"off_pre_l{l}", workspace=arena,
+                    session=session, name=f"off_pre_l{l}", workspace=arena, reserve_sms=8,
                 ).functional(session=session)
                 for l in range(L)
             ]
@@ -2186,8 +2186,15 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             for l in range(L):
                 assert off_dec[l]._use_direct_pool_decode is True
                 assert off_dec[l].staged is None
+                assert off_dec[l].plan.component_id == "moe.nvfp4_decode_tc_direct_pool"
+                # Direct-pool decode is non-cooperative and carries no reserve_sms field.
+                assert not hasattr(off_dec[l].plan.query, "reserve_sms")
+                assert off_dec[l].workspace_nbytes == off_dec[l].plan.scratch_specs()[0].nbytes > 0
                 assert off_pre[l]._use_direct_pool_prefill is True
                 assert off_pre[l].staged is None
+                assert off_pre[l].plan.component_id == "moe.nvfp4_prefill_direct_pool"
+                assert off_pre[l].plan.query.reserve_sms == 8
+                assert off_pre[l].workspace_nbytes == off_pre[l].plan.scratch_specs()[0].nbytes > 0
 
             compute_stream = torch.cuda.Stream(device=device)
             # Test across 3 residency regimes: 100% VRAM, partial VRAM + RAM, and 0% persistent VRAM (pure bypass).
@@ -2263,6 +2270,532 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
                         assert len(worker.commands_seen) == cmds_after_init, "full_vram must issue 0 transfer commands"
                     else:
                         assert len(worker.commands_seen) > cmds_after_init, f"{regime} must issue bypass transfers"
+                finally:
+                    worker.stop()
+    finally:
+        rt.close()
+
+
+def test_tiered_moe_cuda_nvfp4_direct_pool_csf_resident_decode_and_prefill_parity(tmp_path, kernel_cache_dir):
+    """Verify resident NVFP4 CSF scales with 2-tensor offload slabs match b12x across all 3 tiers."""
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device)[0] < 12:
+        pytest.skip("SM120+ required for NVFP4 direct-pool CSF kernels")
+
+    from b12x.moe import fused_moe as moe
+
+    if not moe.nvfp4_prefill_direct_pool_supported(
+        k=512, inter=256, m=16, top_k=4, csf_inline_scales=True
+    ):
+        pytest.skip("b12x inline CSF direct-pool kernels require flashinfer#317")
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+        TieredMoeRuntime,
+    )
+
+    L, E, H, I_local, top_k = 2, 24, 512, 256, 4
+    torch.manual_seed(321)
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
+        constraints=moe.WeightPlanConstraints(scale_compression="csf"),
+    )
+    scratch = (
+        torch.empty((E, 2 * I_local, H // 16), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((E, H, I_local // 16), dtype=torch.float8_e4m3fn, device=device),
+    )
+
+    ref_experts = []
+    for layer_idx in range(L):
+        # Give layers distinct scale spreads so their CSF exception tails have different lengths.
+        hi = 56 if layer_idx == 0 else 112
+        packed = moe.PackedWeights(
+            w13=torch.randint(0, 256, (E, 2 * I_local, H // 2), dtype=torch.uint8, device=device),
+            w2=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, device=device),
+            w13_block_scales=torch.randint(36, hi, (E, 2 * I_local, H // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+            w2_block_scales=torch.randint(36, hi, (E, H, I_local // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+            w13_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            w2_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            input_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            intermediate_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+        )
+        ref_experts.append(moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scratch))
+
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
+        extents_dir=tmp_path / "nvfp4_dp_csf_ext", predictor_mode="none",
+        s_active_decode=8, s_active_prefill=16, max_decode_tokens=4,
+    )
+    # 1. Resident export attaches CSF layers -> packs 2-tensor slabs + saves w1_csf/w2_csf.
+    packer_res = TieredExpertExtentPacker(cfg)
+    for l in range(L):
+        packer_res.attach_resident_layer(l, ref_experts[l])
+    packer_res.finalize()
+    assert packer_res.layout.csf_resident_scales is True
+    assert packer_res.layout.b_w1s == 0 and packer_res.layout.b_w2s == 0
+    inits = packer_res.build_strided_initializers()
+    assert len(inits) == L and all(len(spec.fields) == 2 for spec in inits)
+    assert len(packer_res.resident_zero_ranges()) == 2 * L
+
+    # 2. Offload export reuses extents + cached CSF planes without reloading layer 1.
+    packer = TieredExpertExtentPacker(cfg)
+    load_calls: list[int] = []
+    scales = [
+        packer.load_or_ingest(l, lambda l=l: (load_calls.append(l), ref_experts[l])[1], device=device)
+        for l in range(L)
+    ]
+    packer.finalize()
+    assert load_calls == [0]
+    assert scales[0].w1_csf is not None and scales[1].w1_csf is not None
+    assert scales[0].w1_csf.numel() != scales[1].w1_csf.numel()
+    for l in range(L):
+        assert torch.equal(scales[l].w1_csf, ref_experts[l]._impl.nvfp4_csf.first.scales.storage)
+        assert torch.equal(scales[l].w2_csf, ref_experts[l]._impl.nvfp4_csf.second.scales.storage)
+
+    routers = tuple(torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05 for _ in range(L))
+    rt = TieredMoeRuntime(
+        cfg, packer, router_weights=routers, router_biases=None,
+        device=device, kernel_cache=kernel_cache_dir, core_storage=None,
+    )
+    try:
+        assert rt.direct_pool_nvfp4 is True
+        assert rt.staging_tensors == []
+        assert rt.staged_experts_weights is None
+
+        slab_bytes = rt.layout.slab_bytes
+        seg_raw = [p.read_bytes() for p in rt.seg_paths]
+        dir_raw = rt.dir_path.read_bytes()
+        disk_slabs = torch.empty((L * E, slab_bytes), dtype=torch.uint8)
+        for idx in range(L * E):
+            seg_idx, _rsv, off, nb = struct.unpack_from("<IIQQ", dir_raw, idx * 24)
+            disk_slabs[idx, :nb].copy_(torch.frombuffer(bytearray(seg_raw[seg_idx][off : off + nb]), dtype=torch.uint8))
+
+        x_dec = torch.randn((1, H), dtype=torch.bfloat16, device=device) * 0.25
+        ids_dec = torch.tensor([[1, 7, 15, 23]], dtype=torch.int32, device=device)
+        wts_dec = torch.tensor([[0.35, 0.25, 0.25, 0.15]], dtype=torch.float32, device=device)
+        out_dec_ref = torch.empty((1, H), dtype=torch.bfloat16, device=device)
+        out_dec_off = torch.empty((1, H), dtype=torch.bfloat16, device=device)
+
+        T_pre = 36
+        x_pre = torch.randn((T_pre, H), dtype=torch.bfloat16, device=device) * 0.25
+        ids_pre = torch.stack(
+            [torch.randperm(E, device=device)[:top_k].to(torch.int32) for _ in range(T_pre)],
+            dim=0,
+        )
+        wts_pre = torch.softmax(torch.randn((T_pre, top_k), dtype=torch.float32, device=device), dim=-1)
+        out_pre_ref = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+        out_pre_off = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="nvfp4-direct-pool-csf-parity",
+            workload_schema="nvfp4-direct-pool-csf",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            ref_dec = [
+                PreparedRoutedExperts(
+                    x_dec, ref_experts[l], ids_dec, wts_dec, out_dec_ref,
+                    session=session, name=f"ref_csf_dec_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            off_dec = [
+                PreparedRoutedExperts(
+                    x_dec, scales[l], ids_dec, wts_dec, out_dec_off,
+                    session=session, name=f"off_csf_dec_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            ref_pre = [
+                PreparedRoutedExperts(
+                    x_pre, ref_experts[l], ids_pre, wts_pre, out_pre_ref,
+                    session=session, name=f"ref_csf_pre_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            off_pre = [
+                PreparedRoutedExperts(
+                    x_pre, scales[l], ids_pre, wts_pre, out_pre_off,
+                    session=session, name=f"off_csf_pre_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            session.tune(show_progress=False)
+            session.freeze()
+
+            assert rt.staging_tensors == []
+            assert off_dec[0]._csf_w1s_view.shape == off_dec[1]._csf_w1s_view.shape
+            assert off_dec[0]._csf_w2s_view.shape == off_dec[1]._csf_w2s_view.shape
+            assert off_pre[0]._csf_w1s_view.shape == off_pre[1]._csf_w1s_view.shape
+            assert off_pre[0]._csf_w2s_view.shape == off_pre[1]._csf_w2s_view.shape
+
+            compute_stream = torch.cuda.Stream(device=device)
+            for regime, vram_slots, ram_slots in (
+                ("full_vram", L * E, 0),
+                ("partial_vram_ram", 16 + 16, 24),
+                ("pure_bypass_disk", 16, 0),
+            ):
+                worker = _HostTransferWorker(
+                    control=rt.control_region,
+                    device_pool=rt.device_pool[:vram_slots],
+                    device_completions=rt.device_completions,
+                    disk_slabs=disk_slabs,
+                    host_pool_bytes=ram_slots * slab_bytes,
+                    ring_capacity=cfg.ring_capacity,
+                    completion_slots=cfg.completion_slots,
+                    use_device_completions=True,
+                )
+                worker.start()
+                try:
+                    with torch.cuda.stream(compute_stream):
+                        rt.mod.tiered_moe_init(
+                            rt.control_tensor, rt.device_completions, rt.dir_meta,
+                            rt.layer_weights, rt.priority_order,
+                            rt.vram_slot, rt.ram_slot,
+                            rt.inflight_slot, rt.inflight_is_bypass, rt.inflight_comp, rt.inflight_cookie,
+                            rt.ram_inflight_slot, rt.ram_inflight_comp, rt.ram_inflight_cookie,
+                            rt.admit_score,
+                            rt.vram_owner, rt.vram_last_use, rt.vram_pin_step, rt.vram_slot_comp, rt.vram_slot_cookie,
+                            rt.ram_owner, rt.ram_last_use, rt.ram_slot_comp, rt.ram_slot_cookie,
+                            rt.init_status,
+                            L, E, slab_bytes, rt.max_vram_slots, rt.max_ram_slots, 16, 16,
+                        )
+                    compute_stream.synchronize()
+                    assert int(rt.init_status.item()) == 0
+                    cmds_after_init = len(worker.commands_seen)
+
+                    for l in range(L):
+                        with torch.cuda.stream(compute_stream):
+                            y_dec_ref = ref_dec[l](x_dec, ids_dec, wts_dec)
+                            y_dec_off = off_dec[l](x_dec, ids_dec, wts_dec)
+                            y_pre_ref = ref_pre[l](x_pre, ids_pre, wts_pre)
+                            y_pre_off = off_pre[l](x_pre, ids_pre, wts_pre)
+                        compute_stream.synchronize()
+
+                        cos_dec = torch.nn.functional.cosine_similarity(
+                            y_dec_off.float().reshape(-1), y_dec_ref.float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_dec >= 0.9995, f"{regime} L{l} decode cos={cos_dec:.6f}"
+
+                        cos_pre = torch.nn.functional.cosine_similarity(
+                            y_pre_off.float().reshape(-1), y_pre_ref.float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_pre >= 0.9999, f"{regime} L{l} prefill cos={cos_pre:.6f}"
+
+                        nv_part = torch.tensor([20], dtype=torch.int32, device=device)
+                        with torch.cuda.stream(compute_stream):
+                            y_part_off = off_pre[l](x_pre, ids_pre, wts_pre, num_valid_tokens=nv_part)
+                            y_zero_off = off_pre[l](
+                                x_pre, ids_pre, wts_pre,
+                                num_valid_tokens=torch.tensor([0], dtype=torch.int32, device=device),
+                            )
+                        compute_stream.synchronize()
+                        cos_part = torch.nn.functional.cosine_similarity(
+                            y_part_off[:20].float().reshape(-1), y_pre_ref[:20].float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_part >= 0.9999, f"{regime} L{l} prefill partial cos={cos_part:.6f}"
+                        assert torch.all(y_part_off[20:] == 0), f"{regime} L{l} invalid rows must be zero"
+                        assert torch.all(y_zero_off == 0), f"{regime} L{l} zero valid tokens must yield zero"
+
+                    if regime == "full_vram":
+                        assert len(worker.commands_seen) == cmds_after_init
+                        # Verify CUDA graph capture and replay with pre-validated resident CSF views.
+                        for cap_fn, ref_fn, tol in (
+                            (lambda: off_dec[0](x_dec, ids_dec, wts_dec), lambda: ref_dec[0](x_dec, ids_dec, wts_dec), 0.9995),
+                            (lambda: off_pre[0](x_pre, ids_pre, wts_pre), lambda: ref_pre[0](x_pre, ids_pre, wts_pre), 0.9999),
+                        ):
+                            with torch.cuda.stream(compute_stream):
+                                ref_y = ref_fn()
+                                _ = cap_fn()
+                            compute_stream.synchronize()
+                            g = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g, stream=compute_stream):
+                                y_cap = cap_fn()
+                            g.replay()
+                            compute_stream.synchronize()
+                            cos_cap = torch.nn.functional.cosine_similarity(
+                                y_cap.float().reshape(-1), ref_y.float().reshape(-1), dim=0
+                            ).item()
+                            assert cos_cap >= tol, f"CUDA graph replay cos={cos_cap:.6f}"
+                    else:
+                        assert len(worker.commands_seen) > cmds_after_init
+                finally:
+                    worker.stop()
+    finally:
+        rt.close()
+
+
+def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp_path, kernel_cache_dir):
+    """Verify staged resident-CSF offload parity for non-128-multiple intermediate sizes (e.g. TP2 I=320)."""
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device)[0] < 12:
+        pytest.skip("SM120+ required for NVFP4 CSF kernels")
+
+    from b12x.moe import fused_moe as moe
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+        TieredMoeRuntime,
+    )
+
+    L, E, H, I_local, top_k = 2, 24, 2560, 320, 4
+    torch.manual_seed(42)
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
+        constraints=moe.WeightPlanConstraints(scale_compression="csf"),
+    )
+    scratch = (
+        torch.empty((E, 2 * I_local, H // 16), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((E, H, I_local // 16), dtype=torch.float8_e4m3fn, device=device),
+    )
+
+    ref_experts = []
+    for layer_idx in range(L):
+        hi = 56 if layer_idx == 0 else 112
+        packed = moe.PackedWeights(
+            w13=torch.randint(0, 256, (E, 2 * I_local, H // 2), dtype=torch.uint8, device=device),
+            w2=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, device=device),
+            w13_block_scales=torch.randint(36, hi, (E, 2 * I_local, H // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+            w2_block_scales=torch.randint(36, hi, (E, H, I_local // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+            w13_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            w2_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            input_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+            intermediate_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+        )
+        ref_experts.append(moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scratch))
+
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
+        extents_dir=tmp_path / "nvfp4_staged_csf_ext", predictor_mode="none",
+        s_active_decode=8, s_active_prefill=16, max_decode_tokens=4,
+    )
+    packer_res = TieredExpertExtentPacker(cfg)
+    for l in range(L):
+        packer_res.attach_resident_layer(l, ref_experts[l])
+    packer_res.finalize()
+    assert packer_res.layout.csf_resident_scales is True
+    assert packer_res.layout.b_w1s == 0 and packer_res.layout.b_w2s == 0
+
+    packer = TieredExpertExtentPacker(cfg)
+    scales = [packer.load_or_ingest(l, lambda l=l: ref_experts[l], device=device) for l in range(L)]
+    packer.finalize()
+
+    routers = tuple(torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05 for _ in range(L))
+    rt = TieredMoeRuntime(
+        cfg, packer, router_weights=routers, router_biases=None,
+        device=device, kernel_cache=kernel_cache_dir, core_storage=None,
+    )
+    try:
+        assert rt.direct_pool_nvfp4 is False
+        assert rt.staged_experts_weights is not None
+        assert rt.stg_csf_exp_w1s is not None and rt.stg_csf_exp_w2s is not None
+
+        slab_bytes = rt.layout.slab_bytes
+        seg_raw = [p.read_bytes() for p in rt.seg_paths]
+        dir_raw = rt.dir_path.read_bytes()
+        disk_slabs = torch.empty((L * E, slab_bytes), dtype=torch.uint8)
+        for idx in range(L * E):
+            seg_idx, _rsv, off, nb = struct.unpack_from("<IIQQ", dir_raw, idx * 24)
+            disk_slabs[idx, :nb].copy_(torch.frombuffer(bytearray(seg_raw[seg_idx][off : off + nb]), dtype=torch.uint8))
+
+        x_dec = torch.randn((4, H), dtype=torch.bfloat16, device=device) * 0.25
+        ids_dec = torch.stack([torch.randperm(E, device=device)[:top_k].to(torch.int32) for _ in range(4)], dim=0)
+        wts_dec = torch.softmax(torch.randn((4, top_k), dtype=torch.float32, device=device), dim=-1)
+        out_dec_ref = torch.empty((4, H), dtype=torch.bfloat16, device=device)
+        out_dec_off = torch.empty((4, H), dtype=torch.bfloat16, device=device)
+
+        T_pre = 36
+        x_pre = torch.randn((T_pre, H), dtype=torch.bfloat16, device=device) * 0.25
+        ids_pre = torch.stack([torch.randperm(E, device=device)[:top_k].to(torch.int32) for _ in range(T_pre)], dim=0)
+        wts_pre = torch.softmax(torch.randn((T_pre, top_k), dtype=torch.float32, device=device), dim=-1)
+        out_pre_ref = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+        out_pre_off = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="nvfp4-staged-csf-parity",
+            workload_schema="nvfp4-staged-csf",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            ref_dec = [
+                PreparedRoutedExperts(
+                    x_dec, ref_experts[l], ids_dec, wts_dec, out_dec_ref,
+                    session=session, name=f"ref_staged_csf_dec_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            off_dec = [
+                PreparedRoutedExperts(
+                    x_dec, scales[l], ids_dec, wts_dec, out_dec_off,
+                    session=session, name=f"off_staged_csf_dec_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            ref_pre = [
+                PreparedRoutedExperts(
+                    x_pre, ref_experts[l], ids_pre, wts_pre, out_pre_ref,
+                    session=session, name=f"ref_staged_csf_pre_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            off_pre = [
+                PreparedRoutedExperts(
+                    x_pre, scales[l], ids_pre, wts_pre, out_pre_off,
+                    session=session, name=f"off_staged_csf_pre_l{l}", workspace=arena,
+                ).functional(session=session)
+                for l in range(L)
+            ]
+            session.tune(show_progress=False)
+            session.freeze()
+
+            compute_stream = torch.cuda.Stream(device=device)
+            for regime, vram_slots, ram_slots in (
+                ("full_vram", L * E, 0),
+                ("partial_vram_ram", 16 + 16, 24),
+                ("pure_bypass_disk", 16, 0),
+            ):
+                worker = _HostTransferWorker(
+                    control=rt.control_region,
+                    device_pool=rt.device_pool[:vram_slots],
+                    device_completions=rt.device_completions,
+                    disk_slabs=disk_slabs,
+                    host_pool_bytes=ram_slots * slab_bytes,
+                    ring_capacity=cfg.ring_capacity,
+                    completion_slots=cfg.completion_slots,
+                    use_device_completions=True,
+                )
+                worker.start()
+                try:
+                    with torch.cuda.stream(compute_stream):
+                        rt.mod.tiered_moe_init(
+                            rt.control_tensor, rt.device_completions, rt.dir_meta,
+                            rt.layer_weights, rt.priority_order,
+                            rt.vram_slot, rt.ram_slot,
+                            rt.inflight_slot, rt.inflight_is_bypass, rt.inflight_comp, rt.inflight_cookie,
+                            rt.ram_inflight_slot, rt.ram_inflight_comp, rt.ram_inflight_cookie,
+                            rt.admit_score,
+                            rt.vram_owner, rt.vram_last_use, rt.vram_pin_step, rt.vram_slot_comp, rt.vram_slot_cookie,
+                            rt.ram_owner, rt.ram_last_use, rt.ram_slot_comp, rt.ram_slot_cookie,
+                            rt.init_status,
+                            L, E, slab_bytes, rt.max_vram_slots, rt.max_ram_slots, 16, 16,
+                        )
+                    compute_stream.synchronize()
+                    assert int(rt.init_status.item()) == 0
+                    for l in range(L):
+                        with torch.cuda.stream(compute_stream):
+                            y_dec_ref = ref_dec[l](x_dec, ids_dec, wts_dec).clone()
+                            y_dec_off = off_dec[l](x_dec, ids_dec, wts_dec).clone()
+                            y_pre_ref = ref_pre[l](x_pre, ids_pre, wts_pre).clone()
+                            y_pre_off = off_pre[l](x_pre, ids_pre, wts_pre).clone()
+                        compute_stream.synchronize()
+                        cos_dec = torch.nn.functional.cosine_similarity(
+                            y_dec_off.float().reshape(-1), y_dec_ref.float().reshape(-1), dim=0
+                        ).item()
+                        cos_pre = torch.nn.functional.cosine_similarity(
+                            y_pre_off.float().reshape(-1), y_pre_ref.float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_dec >= 0.9995, f"{regime} L{l} decode cos={cos_dec:.6f}"
+                        assert cos_pre >= 0.9995, f"{regime} L{l} prefill cos={cos_pre:.6f}"
+
+                        nv_part = torch.tensor([20], dtype=torch.int32, device=device)
+                        with torch.cuda.stream(compute_stream):
+                            y_part_off = off_pre[l](x_pre, ids_pre, wts_pre, num_valid_tokens=nv_part).clone()
+                            y_zero_off = off_pre[l](
+                                x_pre, ids_pre, wts_pre,
+                                num_valid_tokens=torch.tensor([0], dtype=torch.int32, device=device),
+                            ).clone()
+                        compute_stream.synchronize()
+                        cos_part = torch.nn.functional.cosine_similarity(
+                            y_part_off[:20].float().reshape(-1), y_pre_ref[:20].float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_part >= 0.9995, f"{regime} L{l} prefill partial cos={cos_part:.6f}"
+                        assert torch.all(y_part_off[20:] == 0), f"{regime} L{l} invalid rows must be zero"
+                        assert torch.all(y_zero_off == 0), f"{regime} L{l} zero valid tokens must yield zero"
+
+                    if regime == "full_vram":
+                        # Verify inactive stale active_expert_ids slots are cleared to -1 and not decoded.
+                        tok0_experts = set(ids_dec[0].tolist())
+                        stale_e = next(e for e in range(E) if e not in tok0_experts)
+                        rt.active_expert_ids.fill_(stale_e)
+                        rt.stg_csf_exp_w1s[stale_e].fill_(0xAB)
+                        rt.stg_csf_exp_w2s[stale_e].fill_(0xAB)
+                        nv_one = torch.tensor([1], dtype=torch.int32, device=device)
+                        with torch.cuda.stream(compute_stream):
+                            y_one_off = off_dec[0](x_dec, ids_dec, wts_dec, num_valid_tokens=nv_one).clone()
+                            y_one_ref = ref_dec[0](x_dec, ids_dec, wts_dec).clone()
+                        compute_stream.synchronize()
+                        u_one = int(rt.active_count.item())
+                        assert 1 <= u_one <= top_k < cfg.s_active_decode
+                        assert torch.all(rt.active_expert_ids[u_one : cfg.s_active_decode] == -1)
+                        assert torch.all(rt.stg_csf_exp_w1s[stale_e] == 0xAB)
+                        assert torch.all(rt.stg_csf_exp_w2s[stale_e] == 0xAB)
+                        cos_one = torch.nn.functional.cosine_similarity(
+                            y_one_off[:1].float().reshape(-1), y_one_ref[:1].float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_one >= 0.9995, f"partial decode cos={cos_one:.6f}"
+                        assert torch.all(y_one_off[1:] == 0)
+
+                        # Verify failed-transfer slots (gather_src_slots[u] < 0) zero staged CSF scales
+                        # without decoding the failed expert or touching inactive slots >= U.
+                        rt.active_count.fill_(2)
+                        rt.active_expert_ids.fill_(-1)
+                        rt.active_expert_ids[0] = 0
+                        rt.active_expert_ids[1] = 1
+                        rt.gather_src_slots.fill_(-1)
+                        rt.gather_src_slots[0] = 0
+                        rt.gather_src_slots[1] = -1
+                        rt.staging_tensors[2].fill_(0xCD)
+                        rt.staging_tensors[3].fill_(0xCD)
+                        rt.stg_csf_exp_w1s[1].fill_(0xEF)
+                        rt.stg_csf_exp_w2s[1].fill_(0xEF)
+                        with torch.cuda.stream(compute_stream):
+                            off_dec[0]._expand_staged_csf_scales(rt)
+                        compute_stream.synchronize()
+                        assert torch.equal(rt.staging_tensors[2][0], rt.stg_csf_exp_w1s[0])
+                        assert torch.equal(rt.staging_tensors[3][0], rt.stg_csf_exp_w2s[0])
+                        assert torch.all(rt.staging_tensors[2][1] == 0)
+                        assert torch.all(rt.staging_tensors[3][1] == 0)
+                        assert torch.all(rt.stg_csf_exp_w1s[1] == 0xEF)
+                        assert torch.all(rt.stg_csf_exp_w2s[1] == 0xEF)
+                        assert torch.all(rt.staging_tensors[2][2 : cfg.s_active_decode] == 0xCD)
+                        assert torch.all(rt.staging_tensors[3][2 : cfg.s_active_decode] == 0xCD)
+
+                        # Verify TorchInductor AOT compilation succeeds for staged resident-CSF decode.
+                        from ignition.preparation.aot import aot_forward
+                        from ignition.runtime_patches import apply as apply_runtime_patches
+
+                        apply_runtime_patches()
+
+                        def _compiled_staged_csf_decode():
+                            return off_dec[0](x_dec, ids_dec, wts_dec)
+
+                        compiled = aot_forward(_compiled_staged_csf_decode)
+                        with torch.cuda.stream(compute_stream):
+                            y_aot = compiled(_compiled_staged_csf_decode).clone()
+                            y_eager = off_dec[0](x_dec, ids_dec, wts_dec).clone()
+                        compute_stream.synchronize()
+                        cos_aot = torch.nn.functional.cosine_similarity(
+                            y_aot.float().reshape(-1), y_eager.float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_aot >= 0.9999, f"AOT staged CSF decode cos={cos_aot:.6f}"
                 finally:
                     worker.stop()
     finally:
@@ -4332,6 +4865,237 @@ def test_tiered_moe_cuda_trellis_wave_prepare_failed_slot_and_abort_protects_slo
         # Persistent slot 0 remained completely untouched.
         assert int(canon_meta[5][0].item()) == 1
         assert torch.equal(device_pool[slot0_off : slot0_off + slot0_len].cpu(), slot0_before)
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_completion_error_bit_aborts_wait_done_and_acquire(kernel_mod):
+    """Verify bit-63 COMPLETION_ERROR_BIT fault sentinels (even with worker_state == STATE_RUNNING)
+    cause wait_cookie, slot_group_done, and acquire_cookie_group to return false rather than
+    satisfying unsigned `<` polls, promoting corrupted slots, or reusing poisoned completion slots."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E = 1, 4
+    C = 2
+    H = 32
+    k_tiles = H // 16
+    atom_r0 = 4096 * 3 * k_tiles
+    atom_r1 = 8192 * 3 * k_tiles
+    rate_list = [C * atom_r0, C * atom_r1]
+    num_rates = 2
+    expert_rates = [0, 0, 1, 1]
+
+    gen = torch.Generator().manual_seed(9090)
+    disk_extents: list[torch.Tensor] = []
+    for e in range(E):
+        ab = rate_list[expert_rates[e]] // C
+        disk_extents.extend(
+            torch.randint(1, 255, (ab,), dtype=torch.uint8, generator=gen) for _ in range(C)
+        )
+
+    total_model_bytes = sum(rate_list[r] for r in expert_rates)
+    max_slab = max(rate_list)
+    s_active = 4
+    dev_pool_bytes = total_model_bytes + 2 * max_slab
+
+    (
+        control,
+        device_pool,
+        status_out,
+        layer_weights,
+        priority_order,
+        vram_slot_byte_off,
+        ram_slot_byte_off,
+        state,
+        canon_meta,
+        active,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L,
+        E=E,
+        num_rates=num_rates,
+        device_pool_bytes=dev_pool_bytes,
+        s_active=s_active,
+    )
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    unpack_scratch = torch.zeros((2, max_slab), dtype=torch.uint8, device=device)
+    layer_w13_base = torch.zeros((2 * E,), dtype=torch.int64, device=device)
+    layer_w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+    dev_comp = state[1]
+    comp_slots = int(dev_comp.numel())
+
+    worker = _VarRateHostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=dev_comp,
+        disk_extents=disk_extents,
+        host_pool_bytes=total_model_bytes,
+    )
+    worker.start()
+
+    try:
+        # Signed int64 bit-pattern of (1ULL << 63) | ErrorCode::IoFailure(9).
+        err_io = -((1 << 63) - 9)
+        assert (err_io & ((1 << 64) - 1)) == ((1 << 63) | 9)
+
+        # Run clean init so directory metadata is valid for wait/done/acquire checks.
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, rate_bytes_t,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:],
+                status_out,
+                L, E, num_rates, L * E, L * E, 2, s_active,
+                *canon_meta,
+                device_pool, unpack_scratch, C, H, 0,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert int(status_out.item()) == 0
+        state[2][12] = 0  # disable full_res fast path so wait/slot_group_done/acquire paths execute
+
+        # Sub-case 1: acquire_cookie_group rejects a poisoned demand completion slot (bit 63 set)
+        # while worker_state remains STATE_RUNNING -> demand_and_remap refuses to submit on it.
+        half_comp = comp_slots >> 1
+        dem_cur = int(state[2][11].item()) & 0xFFFFFFFF
+        next_dem_slot = dem_cur % half_comp
+        dev_comp[next_dem_slot] = err_io
+        e_acq = 1
+        s_acq = int(state[3][e_acq].item())
+        assert s_acq >= 0
+        state[3][e_acq] = -1   # force demand miss on e_acq
+        state[4][e_acq] = -1   # no RAM copy
+        state[13][s_acq] = -1  # free VRAM slot so victim selection succeeds
+        tail_before = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
+        route_ids = torch.tensor([[e_acq]], dtype=torch.int32, device=device)
+        route_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+        out_local_ids = torch.full((1, 1), -1, dtype=torch.int32, device=device)
+        out_wts = torch.zeros((1, 1), dtype=torch.float32, device=device)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                state[0], state[1], state[2],
+                *state[3:],
+                route_ids, route_wts, None,
+                out_local_ids, out_wts,
+                *active[:5],
+                0, E, s_active, -1, -1,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                C, 0, 0,
+                None,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                num_rates, 0,
+            )
+        compute_stream.synchronize()
+        tail_after = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
+        assert tail_after == tail_before, (
+            "acquire_cookie_group must reject completion slot with bit-63 error sentinel without staging commands"
+        )
+        assert int(active[2][0].item()) == -1
+        assert int(active[3][0].item()) == -1
+        dev_comp[next_dem_slot] = 0
+
+        # Sub-case 2: wait_cookie / wait_cookie_group with bit-63 error sentinel and worker_state == STATE_RUNNING.
+        s_err = int(state[3][2].item())
+        assert s_err >= 0
+        off_err = int(vram_slot_byte_off[s_err].item())
+        nb_err = rate_list[expert_rates[2]]
+        poison = torch.full((nb_err,), 0xCC, dtype=torch.uint8)
+        device_pool[off_err : off_err + nb_err].copy_(poison.to(device))
+        canon_meta[5][s_err] = 1
+        err_cs = 2
+        dev_comp[err_cs] = err_io
+
+        state[5][2] = s_err            # inflight_slot[2]
+        state[6][2] = 0                # inflight_is_bypass[2]
+        state[13][s_err] = 2           # vram_owner[s_err]
+        state[16][s_err] = err_cs      # vram_slot_comp[s_err]
+        canon_meta[0][s_err] = 1       # vram_slot_n_cmds[s_err]
+        canon_meta[2][2] = 1           # inflight_n_cmds[2]
+
+        layer_w13_base[2 * 2 + 0] = 0x77777
+        layer_w13_base[2 * 2 + 1] = 0x88888
+        layer_w2_base[2] = 0x99999
+
+        active[0].fill_(1)
+        active[1][0] = 2
+        active[2][0] = s_err
+        active[3][0] = err_cs
+        active[4][0] = 5  # expected cookie < err_io (unsigned!), must still fail on bit 63
+        active[5][0] = 1
+
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_wait_and_bind_p8(
+                state[0], state[1], state[2],
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                active[0], active[1], active[2], active[3], active[4],
+                vram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                layer_w13_base, layer_w2_base,
+                0, E,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                device_pool, unpack_scratch, state[17], ram_slot_byte_off, state[21],
+                C, H, 0,
+            )
+        compute_stream.synchronize()
+
+        assert int(active[2][0].item()) == -1, "wait_cookie must fail on bit-63 error sentinel"
+        assert int(state[5][2].item()) == -1
+        assert int(state[3][2].item()) == -1
+        assert int(state[13][s_err].item()) == -1
+        assert int(canon_meta[5][s_err].item()) == 1
+        assert torch.equal(device_pool[off_err : off_err + nb_err].cpu(), poison)
+        assert int(layer_w13_base[2 * 2 + 0].item()) == 0x77777
+        assert int(layer_w13_base[2 * 2 + 1].item()) == 0x88888
+        assert int(layer_w2_base[2].item()) == 0x99999
+
+        # Sub-case 3: slot_group_done in tiered_moe_demand_and_remap must NOT promote an in-flight
+        # background prefetch whose completion slot holds bit-63 error sentinel.
+        bg_cs = (comp_slots >> 1) + 1
+        dev_comp[bg_cs] = err_io
+        e_bg = 3
+        s_bg = int(state[3][e_bg].item())
+        assert s_bg >= 0
+        state[3][e_bg] = -1             # vram_slot[e_bg] = not yet resident
+        state[5][e_bg] = s_bg           # inflight_slot[e_bg]
+        state[6][e_bg] = 0              # inflight_is_bypass[e_bg]
+        state[7][e_bg] = bg_cs          # inflight_comp[e_bg]
+        state[8][e_bg] = 3              # inflight_cookie[e_bg]
+        canon_meta[2][e_bg] = 1         # inflight_n_cmds[e_bg]
+        state[16][s_bg] = bg_cs
+        state[17][s_bg] = 3
+        canon_meta[0][s_bg] = 1
+
+        route_ids_bg = torch.tensor([[e_bg]], dtype=torch.int32, device=device)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                state[0], state[1], state[2],
+                *state[3:],
+                route_ids_bg, route_wts, None,
+                out_local_ids, out_wts,
+                *active[:5],
+                0, E, s_active, -1, -1,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                C, 0, 0,
+                None,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                num_rates, 0,
+            )
+        compute_stream.synchronize()
+        # Because slot_group_done returned false on bit 63, expert e_bg was NOT silently promoted to
+        # vram_slot[e_bg]; instead it remained in wait_comp_slots pointing at bg_cs so wait_cookie catches it.
+        assert int(state[3][e_bg].item()) == -1, (
+            "slot_group_done must not promote a faulted prefetch into vram_slot"
+        )
+        assert int(active[3][0].item()) == bg_cs
     finally:
         worker.stop()
         control.close()

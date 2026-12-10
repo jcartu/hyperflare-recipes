@@ -22,7 +22,7 @@ class Routing:
 
     def pool(self, *args):
         self.counter += 1
-        return SimpleNamespace(id=self.counter, allocator=lambda: object())
+        return SimpleNamespace(id=(0, self.counter), allocator=lambda: object())
 
     def begin(self, device, pool):
         self.events.append(("begin", pool))
@@ -71,6 +71,7 @@ def routing(monkeypatch):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: hooks.events.append(("synchronize", 0)))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: hooks.events.append(("empty-cache", 0)))
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: [])
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
     for target, replacement in (("_cuda_beginAllocateCurrentThreadToPool", hooks.begin),
             ("_cuda_endAllocateToPool", hooks.end), ("_cuda_releasePool", hooks.release)):
@@ -129,58 +130,95 @@ def test_construction_failure_closes_routing_after_owner_cleanup(monkeypatch, ro
     assert owners == ["session", "table"]
 
 
-def test_success_preserves_early_close_arguments_and_no_grad(monkeypatch, routing):
+def test_prepare_model_forwards_arguments_under_no_grad(monkeypatch, routing):
     result, config = object(), object()
     snapshot, progress, group, storage = (object() for _ in range(4))
-    events = []
 
     def prepare(actual_snapshot, actual_config, **kwargs):
         assert actual_snapshot is snapshot and actual_config is config
         assert not torch.is_grad_enabled()
-        transient = kwargs.pop("transient")
         assert kwargs == dict(progress=progress, compile_decoder=False, rank=2,
             group=group, core_storage=storage)
-        transient.callback(events.append, "close-at-tuning")
-        with transient:
-            pass
-        events.append("compile-start")
         return result
 
     monkeypatch.setattr(bootstrap, "_prepare_model", prepare)
     assert bootstrap.prepare_model(snapshot, config, progress=progress, compile_decoder=False,
         rank=2, group=group, core_storage=storage) is result
-    assert events == ["close-at-tuning", "compile-start"]
     assert routing.events == []
 
 
-def test_cleanup_failure_adds_note_without_masking_primary_exception(monkeypatch):
-    failure = ValueError("original preparation failure")
+def test_online_mxfp8_all_replaces_lm_head_inside_loading_transient_scope(monkeypatch, routing):
+    from hyperflare_recipes.components import vocabulary as vocab_mod
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+    from ignition.parameters import SpeculationParameters
 
-    def close():
-        raise RuntimeError("allocation cleanup failure")
+    bf16_head = torch.ones((64, 128), dtype=torch.bfloat16)
+    lm_head_module = SimpleNamespace(weight=torch.nn.Parameter(bf16_head, requires_grad=False))
+    tree = SimpleNamespace(lm_head=lm_head_module)
+    fake_weights = SimpleNamespace(tree=tree, lm_head=None, allocated_bytes=bf16_head.nbytes, steering=None)
 
-    def prepare(*args, transient, **kwargs):
-        transient.callback(close)
-        raise failure
+    class _FakeTargetHead:
+        def __init__(self):
+            self.weight = SimpleNamespace(
+                values=torch.zeros((64, 128), dtype=torch.float8_e4m3fn),
+                scale_rows=torch.zeros((64, 4), dtype=torch.uint8),
+                scale_mma=None,
+            )
 
-    monkeypatch.setattr(bootstrap, "_prepare_model", prepare)
-    with pytest.raises(ValueError) as raised:
-        bootstrap.prepare_model(Path("/unused"))
-    assert raised.value is failure
-    assert any("allocation cleanup failure" in note for note in failure.__notes__)
+    target_head = _FakeTargetHead()
+    observations = {}
+    stop = RuntimeError("stop after loading transient scope")
 
+    def fake_load(*args, **kwargs):
+        observations["load_online_mxfp8"] = kwargs["online_mxfp8"]
+        observations["active_pools_during_load"] = len(routing.active)
+        return fake_weights
 
-def test_cleanup_failure_propagates_when_preparation_succeeded(monkeypatch):
-    failure = RuntimeError("allocation cleanup failure")
+    def fake_mxfp8_draft_head(weight):
+        observations["quantized_same_head"] = weight is lm_head_module.weight
+        observations["active_pools_during_quantize"] = len(routing.active)
+        return target_head
 
-    def close():
-        raise failure
+    def fake_replace(obj, **updates):
+        for key, value in updates.items():
+            setattr(obj, key, value)
+        return obj
 
-    def prepare(*args, transient, **kwargs):
-        transient.callback(close)
-        return object()
+    def stop_at_bind_weights(weights, **kwargs):
+        observations["lm_head_device_after_load_scope"] = weights.tree.lm_head.weight.device.type
+        observations["bound_lm_head_after_load_scope"] = weights.lm_head is target_head
+        observations["active_pools_after_load_scope"] = len(routing.active)
+        raise stop
 
-    monkeypatch.setattr(bootstrap, "_prepare_model", prepare)
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", fake_load)
+    monkeypatch.setattr(vocab_mod, "mxfp8_draft_head", fake_mxfp8_draft_head)
+    monkeypatch.setattr(bootstrap, "replace", fake_replace)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe_offload.TieredMoeAttachment.configure",
+        classmethod(lambda cls, *args, **kwargs: SimpleNamespace(packer=None, bind_weights=stop_at_bind_weights)),
+    )
+
+    from dataclasses import replace as dc_replace
+
+    default_params = Qwen38Parameters()
+    params = dc_replace(
+        default_params,
+        speculation=SpeculationParameters(draft_tokens=7, method="dflash2"),
+        online_mxfp8=dc_replace(default_params.online_mxfp8, enabled=True, scope="all"),
+    )
+    config = bootstrap.PreparationConfig(parameters=params, draft_snapshot=Path("/unused-draft"))
+    storage = routing.storage()
     with pytest.raises(RuntimeError) as raised:
-        bootstrap.prepare_model(Path("/unused"))
-    assert raised.value is failure
+        with storage:
+            bootstrap.prepare_model(Path("/unused"), config, core_storage=storage)
+    assert raised.value is stop
+    assert observations == {
+        "load_online_mxfp8": True,
+        "active_pools_during_load": 2,
+        "quantized_same_head": True,
+        "active_pools_during_quantize": 2,
+        "lm_head_device_after_load_scope": "meta",
+        "bound_lm_head_after_load_scope": True,
+        "active_pools_after_load_scope": 1,
+    }
+    routing.assert_scopes_closed_once()

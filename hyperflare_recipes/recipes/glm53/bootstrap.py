@@ -4,7 +4,6 @@
 
 """Prepare a GLM tensor-parallel rank before native serving takes ownership."""
 
-import contextlib
 import hashlib
 import json
 import os
@@ -41,6 +40,7 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_varlen_gather_runtime
 from hyperflare_recipes.components.head_exchange import create_head_exchange
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.components.image_specs import GLM53_IMAGE_SPEC
@@ -345,11 +345,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     expert_activation = config.expert_activation
     if expert_activation == "auto":
         expert_activation = "a4" if is_sm103(device) else "a16"
-    # Loading, construction and tuning free most of what they allocate; a transient core pool returns
-    # that memory to the device once tuning completes, before graph measurement sizes the KV pages.
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
@@ -364,13 +359,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
     )
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
-                                expert_activation=expert_activation,
-                                expand_expert_scales=config.expand_expert_scales,
-                                draft_head_quantization=config.draft_head_quantization,
-                                draft_projection_quantization=config.draft_projection_quantization,
-                                language_model_only=config.language_model_only,
-                                tiered_packer=tiered.packer)
+    with transient_storage_context(core_storage):
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
+                                    expert_activation=expert_activation,
+                                    expand_expert_scales=config.expand_expert_scales,
+                                    draft_head_quantization=config.draft_head_quantization,
+                                    draft_projection_quantization=config.draft_projection_quantization,
+                                    language_model_only=config.language_model_only,
+                                    tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -697,12 +693,13 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         speculation.release_examples()
     torch.cuda.empty_cache()
     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = transient_storage_context(core_storage)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.empty_cache()
     if context is not None and context.selection_tuning is not None:
         with phase(progress, "Tune prefill context transport"), (
-                contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+                transient_storage_context(core_storage)):
             tuning["context_compositions"] = context.selection_tuning.tune(session)
         # Trial tensors are freed; return their blocks before in-process KV sizing measures free memory.
         torch.cuda.empty_cache()

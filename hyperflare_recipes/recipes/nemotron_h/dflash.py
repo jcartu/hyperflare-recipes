@@ -13,15 +13,25 @@ import triton.language as tl
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+from hyperflare_recipes.components.head_norm_rope import (
+    can_context_kv_qwen3_norm_rope_scatter,
+    can_qkv_qwen3_norm_rope,
+    context_kv_qwen3_norm_rope_scatter,
+    qkv_qwen3_norm_rope,
+    rotary_cos_sin as _rotary_cos_sin,
+)
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from hyperflare_recipes.components.shortlist_topk import can_shortlist_topk, shortlist_topk_logprobs
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.weights import MLPWeights
 from ignition.components.state import save_hidden
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
-from hyperflare_recipes.components.window_attention import stage_windows
+from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.examples import declaration_tensor
@@ -84,87 +94,31 @@ def _fake_dequant_nvfp4_swizzled(values, scale_mma, global_scale, lut, out):
     pass
 
 
-@triton.jit
-def _stage_draft_kv_kernel(
-    hk_ptr, hv_ptr, ck_ptr, cv_ptr, ok_ptr, ov_ptr,
-    starts_ptr, rows_ptr, qsl_ptr, lens_ptr,
-    CAND_ROWS, H_ROW_STRIDE: tl.constexpr, WIN: tl.constexpr, CAP: tl.constexpr, WIDTH: tl.constexpr, BLOCK_T: tl.constexpr,
-):
-    r = tl.program_id(0)
-    t0 = tl.program_id(1) * BLOCK_T
-    length = tl.load(lens_ptr + r)
-    start = tl.load(starts_ptr + r)
-    prefix = tl.minimum(start, WIN)
-    total = tl.where(length > 0, prefix + length, 0)
-    # Pad active prefix+candidates to 32-row TMA stage tiles (covering stage_rows 16 and 32)
-    # so paged attention never reads uninitialized FP8 NaN bytes from scratch memory.
-    total_pad = tl.minimum(((total + 31) // 32) * 32, CAP)
-    if t0 >= total_pad:
-        return
-    state = tl.load(rows_ptr + r).to(tl.int64)
-    q0 = tl.load(qsl_ptr + r).to(tl.int64)
-    first = tl.maximum(start - WIN, 0)
-    ts = t0 + tl.arange(0, BLOCK_T)
-    ws = tl.arange(0, WIDTH)
-    valid = (ts < total)[:, None]
-    is_hist = (ts < prefix)[:, None]
-    in_pad = (ts < total_pad)[:, None]
-    ring = (first + ts) % WIN
-    h_off = state * tl.full((), H_ROW_STRIDE, tl.int64) + ring[:, None].to(tl.int64) * WIDTH + ws[None, :].to(tl.int64)
-    c_idx = tl.maximum(tl.minimum(q0 + ts - prefix, CAND_ROWS - 1), 0)
-    c_off = c_idx[:, None] * WIDTH + ws[None, :]
-    hk = tl.load(hk_ptr + h_off, mask=valid & is_hist, other=0)
-    hv = tl.load(hv_ptr + h_off, mask=valid & is_hist, other=0)
-    ck = tl.minimum(tl.maximum(tl.load(ck_ptr + c_off, mask=valid & (~is_hist), other=0.0).to(tl.float32), -448.0), 448.0)
-    cv = tl.minimum(tl.maximum(tl.load(cv_ptr + c_off, mask=valid & (~is_hist), other=0.0).to(tl.float32), -448.0), 448.0)
-    ck_u8 = ck.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    cv_u8 = cv.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    ok = tl.where(valid, tl.where(is_hist, hk, ck_u8), 0)
-    ov = tl.where(valid, tl.where(is_hist, hv, cv_u8), 0)
-    o_off = (r.to(tl.int64) * CAP + ts)[:, None] * WIDTH + ws[None, :]
-    tl.store(ok_ptr + o_off, ok, mask=in_pad)
-    tl.store(ov_ptr + o_off, ov, mask=in_pad)
-
-
-@torch.library.custom_op("flare::stage_draft_kv", mutates_args=("out_k", "out_v"))
-def _stage_draft_kv(
-    history_k: torch.Tensor, history_v: torch.Tensor,
-    cand_k: torch.Tensor, cand_v: torch.Tensor,
-    out_k: torch.Tensor, out_v: torch.Tensor,
-    starts: torch.Tensor, state_rows: torch.Tensor,
-    query_start_loc: torch.Tensor, lengths: torch.Tensor,
-    window: int, capacity: int, width: int,
-) -> None:
-    if history_k.stride() != history_v.stride() or history_k.stride(1) != width or history_k.stride(-1) != 1:
-        raise ValueError("draft KV history requires matching row-strided contiguous token layouts")
-    rows = starts.numel()
-    grid = (rows, triton.cdiv(capacity, 16))
-    _stage_draft_kv_kernel[grid](
-        history_k.view(torch.uint8), history_v.view(torch.uint8),
-        cand_k, cand_v,
-        out_k.view(torch.uint8), out_v.view(torch.uint8),
-        starts, state_rows, query_start_loc, lengths,
-        cand_k.shape[0], H_ROW_STRIDE=history_k.stride(0), WIN=window, CAP=capacity, WIDTH=width,
-        BLOCK_T=16, num_warps=4,
-    )
-
-
-@_stage_draft_kv.register_fake
-def _fake_stage_draft_kv(history_k, history_v, cand_k, cand_v, out_k, out_v,
-                         starts, state_rows, query_start_loc, lengths, window, capacity, width):
-    pass
-
-
 def _norm(source, weight, epsilon):
     values = source.float()
     return (values * torch.rsqrt(values.square().mean(-1, keepdim=True) + epsilon) * weight.float()).to(source.dtype)
 
 
+def _weight_out_features(weight):
+    return weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
+
+
+def _draft_projection(source, weight, output, *, session, name, workspace, examples=None, example_role=None):
+    if isinstance(weight, torch.Tensor):
+        return UnquantizedProjection(source, weight, output, session=session, name=name)
+    return QuantizedProjection(source, weight, output, session=session, name=name, workspace=workspace,
+                               activation_mode="auto", examples=examples, example_role=example_role)
+
+
 class Rotary:
-    def __init__(self, config, device):
+    def __init__(self, config, device, *, inverse=None):
         c = config.text
-        self.inverse = persistent_copy(1 / c["rope_theta"] ** (torch.arange(0, c["head_dim"], 2,
-            dtype=torch.float32, device=device) / c["head_dim"]))
+        self.inverse = (
+            persistent_copy(1 / c["rope_theta"] ** (torch.arange(0, c["head_dim"], 2,
+                dtype=torch.float32, device=device) / c["head_dim"]))
+            if inverse is None
+            else inverse
+        )
 
     def __call__(self, values, positions):
         angles = positions.clamp_min(0).float()[:, None] * self.inverse[None]
@@ -174,12 +128,17 @@ class Rotary:
 
 
 class PreparedContext:
-    def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace, examples=None):
+    def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace,
+                 compact_prefill=False, examples=None):
         self.session = session
         self.anchor = pool.reserved_region("draft_anchor")
         c, draft = weights.config.draft, weights.draft
         tokens, hidden = auxiliary.shape[0], weights.config.hidden
         self.window, self.epsilon = c.text["sliding_window"], c.text["rms_norm_eps"]
+        compact = compact_prefill and metadata.starts.numel() == 1 and metadata.positions.numel() > self.window
+        if compact and tokens != self.window:
+            raise ValueError("compact prefill context requires one retained window of auxiliary rows")
+        self.compact = compact
         projected = declaration_tensor(examples, "nemotron.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device)
         normalized = declaration_tensor(examples, "nemotron.context.normalized", (tokens, hidden), torch.bfloat16, auxiliary.device)
         from b12x.gemm.blockscaled import NVFP4LinearWeight
@@ -204,15 +163,19 @@ class PreparedContext:
                 record_numeric_tensor(tensor)
         else:
             self.fc_weight = self.fp4_lut = None
-            self.project = QuantizedProjection(auxiliary, draft.projection, projected,
-                session=session, name=name + ".project", workspace=workspace, activation_mode="auto",
+            self.project = _draft_projection(auxiliary, draft.projection, projected,
+                session=session, name=name + ".project", workspace=workspace,
                 examples=examples, example_role="nemotron.context.project")
         self.norm = PreparedRMSNorm(projected, draft.hidden_norm, normalized,
             eps=self.epsilon, session=session, name=name + ".norm")
-        kv = declaration_tensor(examples, "nemotron.context.kv", (tokens, draft.context_kv.shape[0]), torch.bfloat16, auxiliary.device)
-        self.project_kv = UnquantizedProjection(normalized, draft.context_kv, kv,
-            session=session, name=name + ".kv")
-        shape = (tokens, c.local_kv_heads(getattr(weights, "shard", None)), c.text["head_dim"])
+        kv = declaration_tensor(examples, "nemotron.context.kv", (tokens, _weight_out_features(draft.context_kv)),
+                                torch.bfloat16, auxiliary.device)
+        self.project_kv = _draft_projection(normalized, draft.context_kv, kv,
+            session=session, name=name + ".kv", workspace=workspace,
+            examples=examples, example_role="nemotron.context.kv")
+        self.kv_heads = c.local_kv_heads(getattr(weights, "shard", None))
+        self.head_dim = c.text["head_dim"]
+        shape = (tokens, self.kv_heads, self.head_dim)
         self.key_shape = shape
         key, value = (declaration_tensor(examples, "nemotron.context." + kind, shape, torch.bfloat16, auxiliary.device)
                       for kind in ("key", "value"))
@@ -226,6 +189,71 @@ class PreparedContext:
                 session=session, name=f"{name}.{index}.write", caller_owned_placeholders=True)
             self.caches.append((key_cache, value_cache))
             self.stages.append((layer["k_norm"], writer))
+        self._fused_scatter = self._prepare_fused_scatter(pool)
+
+    def _prepare_fused_scatter(self, pool):
+        if not self.stages:
+            return None
+        base = getattr(pool, "reserved_backing", None)
+        if base is None:
+            base = getattr(pool, "backing", None)
+        if (not isinstance(base, torch.Tensor) or not base.is_cuda or base.dtype != torch.uint8
+                or base.ndim != 2 or base.shape[0] <= 0 or base.shape[1] <= 0
+                or base.stride(0) <= 0 or base.stride(1) != 1):
+            return None
+        base_ptr, storage_ptr = base.data_ptr(), base.untyped_storage().data_ptr()
+        expected_shape = (base.shape[0], self.window, self.kv_heads, self.head_dim)
+        tok_stride = head_stride = None
+        k_weights_list, offset_pairs = [], []
+        for (norm_weight, _), (k_cache, v_cache) in zip(self.stages, self.caches, strict=True):
+            if (not isinstance(norm_weight, torch.Tensor) or not norm_weight.is_cuda
+                    or norm_weight.device != base.device or norm_weight.dtype != torch.bfloat16
+                    or norm_weight.shape != (self.head_dim,) or not norm_weight.is_contiguous()):
+                return None
+            pair = []
+            for cache in (k_cache, v_cache):
+                if (not cache.is_cuda or cache.device != base.device or cache.dtype != torch.float8_e4m3fn
+                        or cache.shape != expected_shape or cache.stride(0) != base.stride(0)
+                        or cache.stride(3) != 1 or cache.stride(1) < 0 or cache.stride(2) < 0
+                        or cache.untyped_storage().data_ptr() != storage_ptr):
+                    return None
+                if tok_stride is None:
+                    tok_stride, head_stride = cache.stride(1), cache.stride(2)
+                elif (cache.stride(1), cache.stride(2)) != (tok_stride, head_stride):
+                    return None
+                ring_span = (self.window - 1) * tok_stride + (self.kv_heads - 1) * head_stride + self.head_dim
+                offset = cache.data_ptr() - base_ptr
+                if offset < 0 or offset + ring_span > base.shape[1]:
+                    return None
+                pair.append(offset)
+            k_weights_list.append(norm_weight)
+            offset_pairs.append(pair)
+        k_weights = persistent_copy(torch.stack(k_weights_list, dim=0).contiguous())
+        kv_offsets = persistent_copy(torch.tensor(offset_pairs, dtype=torch.int64, device=base.device))
+        return base, k_weights, kv_offsets, tok_stride, head_stride
+
+    def _try_fused_kv_scatter(self, kv, positions, slots) -> bool:
+        fused = getattr(self, "_fused_scatter", None)
+        if (fused is None or not kv.is_cuda or kv.dtype != torch.bfloat16
+                or self.rotary.inverse.ndim != 1 or self.rotary.inverse.numel() * 2 != self.head_dim
+                or positions.device != kv.device or self.rotary.inverse.device != kv.device
+                or positions.ndim not in (1, 2) or positions.shape[0] != kv.shape[0]):
+            return False
+        cache_base, k_weights, kv_offsets, tok_stride, head_stride = fused
+        if not can_context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, None, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.head_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride,
+            value_dim=self.head_dim, eps=self.epsilon,
+        ):
+            return False
+        cos_sin = _rotary_cos_sin(positions, self.rotary.inverse, kv.dtype)
+        context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, cos_sin, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.head_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, eps=self.epsilon,
+        )
+        return True
 
     def functional(self):
         if self.project is not None:
@@ -238,9 +266,19 @@ class PreparedContext:
 
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
-        offset, count = m.positions - m.starts[m.requests], counts[m.requests]
-        live = (m.positions >= 0) & (offset < count) & (offset >= (count - self.window).clamp_min(0))
-        slots = torch.where(live, m.state_rows[m.requests] * self.window + m.positions % self.window, -1)
+        if not self.compact:
+            positions = m.positions
+            offset, count = positions - m.starts[m.requests], counts[m.requests]
+            live = (positions >= 0) & (offset >= 0) & (offset < count) & (offset >= (count - self.window).clamp_min(0))
+            slots = torch.where(live, m.state_rows[m.requests] * self.window + positions.remainder(self.window), -1)
+        else:
+            count = counts[0].long()
+            kept = count.clamp(max=self.window)
+            offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
+            indices = (m.query_start_loc[0] + count - kept + offsets).clamp(0, m.positions.numel() - 1)
+            positions = m.positions[indices]
+            live = (offsets < kept) & (positions >= 0)
+            slots = torch.where(live, m.state_rows[0] * self.window + positions.remainder(self.window), -1)
         if self.dequant_fc:
             w = self.fc_weight
             bf16_w = torch.empty((w.out_features, w.in_features), dtype=torch.bfloat16, device=auxiliary.device)
@@ -250,46 +288,60 @@ class PreparedContext:
             projected = self.project(auxiliary)
         normalized = self.norm(projected)
         kv = self.project_kv(normalized)
-        _, groups, dim = self.key_shape
-        chunks = kv.view(kv.shape[0], len(self.stages), 2, groups, dim)
-        for index, (norm, writer) in enumerate(self.stages):
-            key = self.rotary(_norm(chunks[:, index, 0], norm, self.epsilon), m.positions)
-            value = chunks[:, index, 1].contiguous()
-            key_cache, value_cache = self.caches[index]
-            writer(key, value, slots, k_cache=key_cache, v_cache=value_cache)
-        last = (m.query_start_loc[:-1] + counts - 1).long().clamp(0, normalized.shape[0] - 1)
-        save_hidden(normalized[last], self.anchor, m.state_rows, counts > 0)
+        if not self._try_fused_kv_scatter(kv, positions, slots):
+            _, groups, dim = self.key_shape
+            chunks = kv.view(kv.shape[0], len(self.stages), 2, groups, dim)
+            for index, (norm, writer) in enumerate(self.stages):
+                key = self.rotary(_norm(chunks[:, index, 0], norm, self.epsilon), positions)
+                value = chunks[:, index, 1].contiguous()
+                key_cache, value_cache = self.caches[index]
+                writer(key, value, slots, k_cache=key_cache, v_cache=value_cache)
+        if not self.compact:
+            last = (m.query_start_loc[:-1] + counts - 1).long().clamp(0, normalized.shape[0] - 1)
+            save_hidden(normalized[last], self.anchor, m.state_rows, counts > 0)
+        else:
+            last = (kept - 1).clamp(0, normalized.shape[0] - 1).view(1)
+            save_hidden(normalized[last], self.anchor, m.state_rows[:1], counts[:1] > 0)
         return normalized
 
 
 class DraftAttention:
     def __init__(self, weights, source, metadata, pool, config, index, *, session, name, workspace,
-                 shard=None, runtime=None, coordinator=None, examples=None):
+                 shard=None, runtime=None, coordinator=None, examples=None, inverse=None):
         self.weights = weights
         c, tokens = config.text, source.shape[0]
         self.window, self.epsilon = c["sliding_window"], c["rms_norm_eps"]
         qh, kh, dim = config.local_attention_heads(shard), config.local_kv_heads(shard), c["head_dim"]
         projected = declaration_tensor(examples, "nemotron.draft.attention.projected",
             (tokens, (qh + 2 * kh) * dim), torch.bfloat16, source.device)
-        self.project = UnquantizedProjection(source, weights["qkv"], projected, session=session, name=name + ".qkv")
+        self.project = _draft_projection(source, weights["qkv"], projected, session=session, name=name + ".qkv",
+            workspace=workspace, examples=examples, example_role="nemotron.draft.attention.qkv")
         output = declaration_tensor(examples, "nemotron.draft.attention.output", source.shape, torch.bfloat16, source.device)
         partial = (declaration_tensor(examples, "nemotron.draft.attention.partial", source.shape, torch.bfloat16, source.device)
                    if runtime is not None else output)
-        self.output = UnquantizedProjection(
+        self.output = _draft_projection(
             declaration_tensor(examples, "nemotron.draft.attention.attended_input", (tokens, qh * dim), torch.bfloat16, source.device),
-            weights["output"], partial, session=session, name=name + ".output")
+            weights["output"], partial, session=session, name=name + ".output",
+            workspace=workspace, examples=examples, example_role="nemotron.draft.attention.output")
         self.reduce = None if runtime is None else PreparedAllReduce(
             partial, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
-        self.rotary = Rotary(config, source.device)
+        self.rotary = Rotary(config, source.device, inverse=inverse)
         self.history = tuple(pool.reserved_region(f"draft{index}.{field}") for field in ("key", "value"))
         rows, pages = metadata.lengths.numel(), (self.window + config.block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
+        key_example = declaration_tensor(examples, "nemotron.draft.attention.key", (tokens, kh, dim), torch.bfloat16, source.device)
+        value_example = declaration_tensor(examples, "nemotron.draft.attention.value", (tokens, kh, dim), torch.bfloat16, source.device)
         staged = tuple(declaration_tensor(examples, "nemotron.draft.attention.staged_" + kind,
             (rows * pages, PAGE_TOKENS, kh, dim), history.dtype, source.device)
             for kind, history in zip(("key", "value"), self.history, strict=True))
+        self.staging = PreparedWindowStaging(self.history[0], self.history[1], key_example, value_example,
+            staged[0], staged[1], metadata, zero_pad=False, session=session, name=name + ".staging")
+        self.pages = persistent_copy(
+            torch.arange(rows * pages, device=source.device, dtype=torch.int32).view(rows, pages)
+        )
         query = declaration_tensor(examples, "nemotron.draft.attention.query", (tokens, qh, dim), torch.bfloat16, source.device)
         attended = declaration_tensor(examples, "nemotron.draft.attention.attended", (tokens, qh, dim), torch.bfloat16, source.device)
         self.attention = PreparedPagedAttention(query, *staged,
-            torch.arange(rows * pages, device=source.device, dtype=torch.int32).view(rows, pages),
+            self.pages,
             torch.empty((rows,), dtype=torch.int32, device=source.device),
             metadata.query_start_loc, attended, sink=weights["sink"], mode="verify", width=config.block_size,
             window=self.window - 1, causal=False, session=session, workspace=workspace, name=name + ".attention",
@@ -301,92 +353,142 @@ class DraftAttention:
         self.output.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
+        self.staging.functional(session=session)
         self.attention = self.attention.functional(session=session, k_cache=None, v_cache=None,
-            cache_seqlens=None, page_table=None, cu_seqlens_q=None)
+            cache_seqlens=None, cu_seqlens_q=None)
         return self
 
-    def __call__(self, source, metadata):
+    def __call__(self, source, metadata, *, rotary_cos_sin=None):
         m = metadata
         projected = self.project(source)
-        query_width, key_width = self.qh * self.dim, self.kh * self.dim
-        q, k, v = projected.split((query_width, key_width, key_width), -1)
-        query = self.rotary(_norm(q.view(-1, self.qh, self.dim), self.weights["q_norm"], self.epsilon), m.positions)
-        key = self.rotary(_norm(k.view(-1, self.kh, self.dim), self.weights["k_norm"], self.epsilon), m.positions)
-        value = v.view(-1, self.kh, self.dim)
-        staged_key = torch.empty((self.rows * self.window_pages, PAGE_TOKENS, self.kh, self.dim),
-                                 dtype=self.history[0].dtype, device=source.device)
-        staged_value = torch.empty((self.rows * self.window_pages, PAGE_TOKENS, self.kh, self.dim),
-                                   dtype=self.history[1].dtype, device=source.device)
-        width = self.kh * self.dim
-        if (self.history[0].dtype == torch.float8_e4m3fn
-                and self.history[1].dtype == torch.float8_e4m3fn
-                and width & (width - 1) == 0):
-            _stage_draft_kv(self.history[0], self.history[1], key.contiguous(), value.contiguous(),
-                            staged_key, staged_value, m.starts, m.state_rows, m.query_start_loc, m.lengths,
-                            self.window, self.window_pages * PAGE_TOKENS, width)
+        cos_sin = rotary_cos_sin
+        if (cos_sin is None and projected.is_cuda and projected.dtype == torch.bfloat16
+                and self.rotary.inverse.ndim == 1 and self.rotary.inverse.numel() * 2 == self.dim
+                and m.positions.device == projected.device):
+            cos_sin = _rotary_cos_sin(m.positions, self.rotary.inverse, projected.dtype)
+        if cos_sin is not None and can_qkv_qwen3_norm_rope(
+            projected, self.weights["q_norm"], self.weights["k_norm"], cos_sin,
+            q_heads=self.qh, kv_heads=self.kh, head_dim=self.dim, value_dim=self.dim, eps=self.epsilon,
+        ):
+            query, key, value = qkv_qwen3_norm_rope(
+                projected, self.weights["q_norm"], self.weights["k_norm"], cos_sin,
+                q_heads=self.qh, kv_heads=self.kh, head_dim=self.dim, eps=self.epsilon,
+            )
         else:
-            stage_windows(self.history[0], key, staged_key, m)
-            stage_windows(self.history[1], value, staged_value, m)
-        pages = torch.arange(self.rows * self.window_pages, device=source.device, dtype=torch.int32).view(
-            self.rows, self.window_pages)
+            query_width, key_width = self.qh * self.dim, self.kh * self.dim
+            q, k, v = projected.split((query_width, key_width, key_width), -1)
+            query = self.rotary(_norm(q.view(-1, self.qh, self.dim), self.weights["q_norm"], self.epsilon), m.positions)
+            key = self.rotary(_norm(k.view(-1, self.kh, self.dim), self.weights["k_norm"], self.epsilon), m.positions)
+            value = v.view(-1, self.kh, self.dim).contiguous()
+        staged_key, staged_value = self.staging(key, value, metadata=m)
         lengths = torch.where(m.lengths > 0, m.starts.clamp(max=self.window).int() + m.lengths, 0)
         attended = self.attention(query, k_cache=staged_key, v_cache=staged_value,
-            page_table=pages, cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
+            cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
         output = self.output(attended.flatten(1))
         return output if self.reduce is None else self.reduce(output)
 
 
 class DraftMLP:
     def __init__(self, weights, source, *, session, name, workspace, runtime=None, coordinator=None, examples=None):
-        gate, up, down = weights
-        shape = (source.shape[0], gate.out_features)
-        self.gate, self.up = (QuantizedProjection(source, weight,
-            declaration_tensor(examples, "nemotron.draft.mlp" + suffix, shape, torch.bfloat16, source.device),
-            session=session, name=name + suffix, workspace=workspace, activation_mode="auto",
-            examples=examples, example_role="nemotron.draft.mlp" + suffix)
-            for weight, suffix in ((gate, ".gate"), (up, ".up")))
         output = declaration_tensor(examples, "nemotron.draft.mlp.output", source.shape, torch.bfloat16, source.device)
         partial = (declaration_tensor(examples, "nemotron.draft.mlp.partial", source.shape, torch.bfloat16, source.device)
                    if runtime is not None else output)
-        self.down = QuantizedProjection(declaration_tensor(examples, "nemotron.draft.mlp.intermediate", shape, torch.bfloat16, source.device), down,
-            partial, session=session, name=name + ".down", workspace=workspace, activation_mode="auto",
-            examples=examples, example_role="nemotron.draft.mlp.down")
         self.reduce = None if runtime is None else PreparedAllReduce(
             partial, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
-        self.concurrent_up = (ConcurrentProjectionChain((self.up,), parallel_plans=(self.gate.plan,),
-            session=session, workspace=workspace) if workspace.overlap else None)
+        if isinstance(weights, MLPWeights):
+            width = _weight_out_features(weights.gate_up) // 2
+            gate_up = declaration_tensor(examples, "nemotron.draft.mlp.gate_up",
+                (source.shape[0], 2 * width), torch.bfloat16, source.device)
+            intermediate = declaration_tensor(examples, "nemotron.draft.mlp.intermediate",
+                (source.shape[0], width), torch.bfloat16, source.device)
+            self.fused = PreparedMLP(source, weights, gate_up, intermediate, partial,
+                session=session, name=name, workspace=workspace)
+            self.gate = self.up = self.down = self.concurrent_up = None
+        else:
+            gate, up, down = weights
+            shape = (source.shape[0], _weight_out_features(gate))
+            self.fused = None
+            self.gate, self.up = (_draft_projection(source, weight,
+                declaration_tensor(examples, "nemotron.draft.mlp" + suffix, shape, torch.bfloat16, source.device),
+                session=session, name=name + suffix, workspace=workspace,
+                examples=examples, example_role="nemotron.draft.mlp" + suffix)
+                for weight, suffix in ((gate, ".gate"), (up, ".up")))
+            self.down = _draft_projection(declaration_tensor(examples, "nemotron.draft.mlp.intermediate", shape, torch.bfloat16, source.device), down,
+                partial, session=session, name=name + ".down", workspace=workspace,
+                examples=examples, example_role="nemotron.draft.mlp.down")
+            self.concurrent_up = (ConcurrentProjectionChain((self.up,), parallel_plans=(self.gate.plan,),
+                session=session, workspace=workspace) if workspace.overlap else None)
 
     def functional(self, *, session):
-        if self.concurrent_up is not None:
-            self.concurrent_up.functional(session=session)
+        if self.fused is not None:
+            self.fused.functional(session=session)
         else:
-            self.up.functional(session=session)
-        self.gate.functional(session=session)
-        self.down.functional(session=session)
+            if self.concurrent_up is not None:
+                self.concurrent_up.functional(session=session)
+            else:
+                self.up.functional(session=session)
+            self.gate.functional(session=session)
+            self.down.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
         return self
 
     def __call__(self, source):
-        pending = self.concurrent_up.start(source) if self.concurrent_up is not None else None
-        gate = self.gate(source)
-        up = self.up(source) if pending is None else self.concurrent_up.finish(pending, gate)
-        output = self.down((F.silu(gate.float()) * up.float()).bfloat16())
+        if self.fused is not None:
+            output = self.fused(source)
+        else:
+            pending = self.concurrent_up.start(source) if self.concurrent_up is not None else None
+            gate = self.gate(source)
+            up = self.up(source) if pending is None else self.concurrent_up.finish(pending, gate)
+            output = self.down((F.silu(gate.float()) * up.float()).bfloat16())
         return output if self.reduce is None else self.reduce(output)
 
 
 class PreparedDraft:
+    logit_slice = None
+    logit_pre_sliced = False
+    selector_pre_sliced = False
+    shortlist_output = False
+
     def __init__(self, weights, scratch, metadata, pool, *, vocabulary_runtime, coordinator,
-                 session, name, workspace, runtime=None, examples=None):
+                 session, name, workspace, runtime=None, examples=None,
+                 logit_slice: tuple[int, int] | None = None):
         self.weights = weights
         c, s = weights.config.draft, scratch
         self.session = session
-        self.logit_shape, self.logit_dtype = tuple(s.logits.shape), s.logits.dtype
-        self.local_logit_shape, self.local_logit_dtype = tuple(s.local_logits.shape), s.local_logits.dtype
+        rows = metadata.starts.numel()
+        if logit_slice is not None:
+            if (not isinstance(logit_slice, tuple) or len(logit_slice) != 2
+                    or type(logit_slice[0]) is not int or type(logit_slice[1]) is not int):
+                raise ValueError("draft logit_slice must be an integer (start, stop) pair")
+            start, stop = logit_slice
+            if not 0 <= start < stop <= c.block_size:
+                raise ValueError(f"draft logit_slice {(start, stop)} must satisfy 0 <= start < stop <= {c.block_size}")
+            self.logit_slice = (start, stop)
+            self.logit_pre_sliced = True
+            self.selector_pre_sliced = True
+            output_positions = stop - start
+        else:
+            output_positions = c.block_size
+        head_rows = rows * output_positions
+        shard = getattr(weights, "shard", None)
+        self.world_size = 1 if shard is None else shard.world_size
+        self.shortlist_output = logit_slice is not None
+        self.logit_shape = (head_rows, weights.config.vocabulary)
+        self.logit_dtype = torch.float32
+        self.local_logit_shape = (head_rows, s.local_logits.shape[-1])
+        self.local_logit_dtype = torch.bfloat16 if self.shortlist_output else s.local_logits.dtype
         self.hidden_shape = tuple(s.hidden.shape)
+        self.output_positions = output_positions
         self._examples = scratch, metadata
         self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, s.activations,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding")
+        self.shared_inverse = persistent_copy(
+            1 / c.text["rope_theta"] ** (
+                torch.arange(0, c.text["head_dim"], 2, dtype=torch.float32, device=s.hidden.device)
+                / c.text["head_dim"]
+            )
+        )
         self.layers, previous = [], None
         for index, w in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
@@ -401,8 +503,9 @@ class PreparedDraft:
                         (s.activations.shape[0], width), torch.bfloat16, s.activations.device)
                         for key, width in (("coefficients", coefficients), ("before", weights.config.hidden), ("after", weights.config.hidden))}))
             attention = DraftAttention(w, s.normalized, metadata, pool, c, index,
-                shard=getattr(weights, "shard", None), runtime=runtime, coordinator=coordinator,
-                session=session, name=prefix + ".attention", workspace=workspace, examples=examples)
+                shard=shard, runtime=runtime, coordinator=coordinator,
+                session=session, name=prefix + ".attention", workspace=workspace, examples=examples,
+                inverse=self.shared_inverse)
             post = PreparedRMSNorm(s.activations, w["post_norm"], s.normalized,
                 eps=c.text["rms_norm_eps"], residual=s.normalized, session=session, name=prefix + ".post_norm")
             mlp = DraftMLP(w["mlp"], s.normalized, runtime=runtime, coordinator=coordinator,
@@ -412,14 +515,36 @@ class PreparedDraft:
         self.norm = PreparedRMSNorm(s.activations, weights.draft.norm, s.normalized,
             eps=c.text["rms_norm_eps"], residual=previous, session=session, name=name + ".norm")
         head_weight = weights.draft.head if weights.draft.head is not None else weights.head
-        self.head = PreparedVocabularyProjection(s.hidden, head_weight, s.local_logits, s.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", activation_mode="auto", workspace=workspace)
+        head_hidden = s.hidden[:head_rows]
+        if self.shortlist_output:
+            head_local_logits = declaration_tensor(examples, "nemotron.draft.head.local_logits",
+                (head_rows, s.local_logits.shape[-1]), torch.bfloat16, s.hidden.device)
+            if self.world_size == 1:
+                self.head = PreparedVocabularyProjection(head_hidden, head_weight, head_local_logits, head_local_logits,
+                    runtime=None, coordinator=coordinator, session=session, name=name + ".head",
+                    activation_mode="auto", workspace=workspace, gather=False)
+                selector_logits = head_local_logits
+            else:
+                head_gathered_logits = declaration_tensor(examples, "nemotron.draft.head.logits",
+                    (head_rows, weights.config.vocabulary), torch.bfloat16, s.hidden.device)
+                self.head = PreparedVocabularyProjection(head_hidden, head_weight, head_local_logits, head_gathered_logits,
+                    runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+                    activation_mode="auto", workspace=workspace, gather=True)
+                selector_logits = head_gathered_logits
+            self.vocab_offset = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=s.hidden.device))
+        else:
+            self.head = PreparedVocabularyProjection(head_hidden, head_weight, s.local_logits[:head_rows], s.logits[:head_rows],
+                runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+                activation_mode="auto", workspace=workspace)
+            selector_logits = s.logits[:head_rows]
+            self.vocab_offset = None
         self.saved_anchor = pool.reserved_region("draft_anchor")
         self.selector = PreparedLatticeSelector(weights.draft.lattice, c, weights.embedding,
-            s.hidden.view(-1, c.block_size, weights.config.hidden), s.logits,
+            head_hidden.view(rows, output_positions, weights.config.hidden), selector_logits,
             declaration_tensor(examples, "nemotron.draft.selector.anchor",
                 (metadata.lengths.numel(), weights.config.hidden), torch.bfloat16, s.hidden.device),
-            session=session, name=name + ".selector", workspace=workspace, examples=examples)
+            session=session, name=name + ".selector", workspace=workspace, examples=examples,
+            pre_sliced=self.selector_pre_sliced)
 
     def release_outputs(self):
         scratch, _ = self._examples
@@ -437,21 +562,50 @@ class PreparedDraft:
     def _forward_with_shortlists(self, metadata):
         m = metadata
         residual, output = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]), None
+        rotary_cos_sin = _rotary_cos_sin(m.positions, self.shared_inverse, torch.bfloat16)
         for norm, conv, attention, post, mlp_conv, mlp in self.layers:
             normalized = norm(residual, output)
             before, coefficients = conv.prepare(normalized)
-            output = conv.finish(attention(before, m), coefficients)
+            output = conv.finish(attention(before, m, rotary_cos_sin=rotary_cos_sin), coefficients)
             normalized = post(residual, output)
             before, coefficients = mlp_conv.prepare(normalized)
             output = mlp_conv.finish(mlp(before), coefficients)
         hidden = self.norm(residual, output)[m.sample_indices]
-        logits = self.head(hidden)
         c = self.weights.config.draft
+        batch = m.starts.numel()
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            head_hidden = hidden.view(batch, c.block_size, self.weights.config.hidden)[:, start:stop].reshape(
+                batch * self.output_positions, self.weights.config.hidden
+            )
+        else:
+            head_hidden = hidden
+        logits = self.head(head_hidden)
         anchor = self.saved_anchor[m.state_rows]
-        selector_features = self.selector.prepare_with_shortlists(
-            hidden.view(-1, c.block_size, self.weights.config.hidden),
-            logits.view(-1, c.block_size, self.weights.config.vocabulary), anchor,
-            (m.starts > 0) & (m.lengths > 0))
+        anchor_valid = (m.starts > 0) & (m.lengths > 0)
+        if (self.shortlist_output and self.vocab_offset is not None and logits.dtype == torch.bfloat16
+                and can_shortlist_topk(
+                    logits, self.vocab_offset, top_k=self.selector.top_k,
+                    vocabulary_size=self.weights.config.vocabulary, world_size=1,
+                )):
+            unary, ids, logp = shortlist_topk_logprobs(
+                logits, self.vocab_offset, top_k=self.selector.top_k,
+                vocabulary_size=self.weights.config.vocabulary,
+                padded=logits.shape[-1] != self.weights.config.vocabulary,
+            )
+            unary = unary.view(batch, self.output_positions, self.selector.top_k)
+            ids = ids.view(batch, self.output_positions, self.selector.top_k)
+            logp = logp.view(batch, self.output_positions, self.selector.top_k)
+            selector_features = self.selector.prepare_from_shortlist(
+                head_hidden.view(batch, self.output_positions, self.weights.config.hidden),
+                unary, ids, logp, anchor, anchor_valid,
+            )
+        else:
+            selector_features = self.selector.prepare_with_shortlists(
+                head_hidden.view(batch, self.output_positions, self.weights.config.hidden),
+                logits.view(batch, self.output_positions, self.weights.config.vocabulary),
+                anchor, anchor_valid,
+            )
         return hidden, logits, selector_features
 
     def forward(self, metadata):
@@ -460,6 +614,9 @@ class PreparedDraft:
 
     def __call__(self, metadata):
         _, logits, selector_features = self._forward_with_shortlists(metadata)
+        if self.shortlist_output:
+            _, unary, ids = selector_features
+            return (unary, ids), selector_features
         return logits, selector_features
 
 
@@ -483,7 +640,7 @@ class SpeculativePreparation:
         self.session, self.workspace = session, workspace
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
-        self.block_proposal_broadcast = weights.shard.world_size > 1
+        self.block_proposal_broadcast = True
         self.markov_runtime = None
         self.forwards = DraftForwards(self.decoder, self.context, self.draft)
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
@@ -508,5 +665,5 @@ class SpeculativePreparation:
     def context(self, *args, **kwargs):
         return PreparedContext(*args, examples=self.examples, **kwargs)
 
-    def draft(self, *args, **kwargs):
-        return PreparedDraft(*args, examples=self.examples, **kwargs)
+    def draft(self, *args, logit_slice=None, **kwargs):
+        return PreparedDraft(*args, examples=self.examples, logit_slice=logit_slice, **kwargs)

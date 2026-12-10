@@ -3,7 +3,6 @@
 
 """Prepare Inkling 2 text, vision and complete DSpark generation graphs."""
 
-import contextlib
 from functools import partial
 import hashlib
 import json
@@ -383,8 +382,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         release_page_cache(manifest.shard_paths)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     geometry = RankGeometry.of(text, world)
     draft = model.draft if config.drafting else None
     layout = continuation_layout(text, geometry, draft, shard=shard)
@@ -614,7 +611,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         speculation.release_examples()
     examples.clear()
     prefill_storage = decode_storage = None
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()

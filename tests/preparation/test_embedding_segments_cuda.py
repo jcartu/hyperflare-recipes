@@ -12,7 +12,7 @@ import torch
 import flare_heliopause
 from b12x.preparation import PreparationSession
 from b12x.sequence import engram
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 
 from ignition.components.engram import EngramInputs, PreparedEngramLookup
 from ignition.components.ngram_delivery import publish_requests

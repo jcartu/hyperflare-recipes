@@ -205,6 +205,118 @@ def _topk_merge_gathered(
     tl.store(OutIds + out_base + k_offs, win_gid.to(tl.int64), mask=k_mask)
 
 
+@triton.jit
+def _topk_lse_stage1(
+    Logits, VocabOffset, OutKeys, OutChunkMax, OutChunkSum,
+    LS: tl.constexpr, LOCAL_VOCAB: tl.constexpr, VOCAB_SIZE: tl.constexpr,
+    K: tl.constexpr, K_PAD: tl.constexpr,
+    TILE: tl.constexpr, TILES_PER_CHUNK: tl.constexpr, NUM_CHUNKS: tl.constexpr,
+    PADDED: tl.constexpr,
+):
+    """Extract top-K keys and chunk log-sum-exp statistics in one pass over BF16 logits."""
+    row = tl.program_id(0)
+    chunk = tl.program_id(1)
+    chunk_base = chunk * (TILES_PER_CHUNK * TILE)
+    logit_base = row.to(tl.int64) * LS
+    if PADDED:
+        vocab_off = tl.load(VocabOffset).to(tl.int32)
+    offs = tl.arange(0, TILE)
+    k_offs = tl.arange(0, K_PAD)
+
+    top_u32 = tl.where(k_offs < K, tl.zeros((K_PAD,), dtype=tl.uint32), tl.full((K_PAD,), _U32_PAD_MAX, dtype=tl.uint32))
+    min_u32 = tl.full((), 0, dtype=tl.uint32)
+    min_ord = tl.full((), 0, dtype=tl.uint32)
+    chunk_max = tl.full((), float("-inf"), dtype=tl.float32)
+    chunk_sum = tl.full((), 0.0, dtype=tl.float32)
+
+    for t in range(TILES_PER_CHUNK):
+        in_chunk = t * TILE + offs
+        cols = chunk_base + in_chunk
+        in_local = cols < LOCAL_VOCAB
+        raw_u16 = tl.load(
+            Logits + logit_base + cols, mask=in_local, other=0, eviction_policy="evict_first",
+        ).to(tl.uint16, bitcast=True)
+        if PADDED:
+            valid_col = in_local & ((cols + vocab_off) < VOCAB_SIZE)
+            raw_u16 = tl.where((cols + vocab_off) < VOCAB_SIZE, raw_u16, 0xFF80)
+        else:
+            valid_col = in_local
+
+        val_f32 = tl.where(valid_col, raw_u16.to(tl.bfloat16, bitcast=True).to(tl.float32), float("-inf"))
+        tile_max = tl.max(val_f32, axis=0)
+        new_max = tl.maximum(chunk_max, tile_max)
+        safe_max = tl.where(new_max == float("-inf"), 0.0, new_max)
+        rescale = tl.where(chunk_max == float("-inf"), 0.0, tl.exp(chunk_max - safe_max))
+        chunk_sum = chunk_sum * rescale + tl.sum(tl.where(valid_col, tl.exp(val_f32 - safe_max), 0.0), axis=0)
+        chunk_max = new_max
+
+        ord_u32 = tl.where(in_local, _bf16_u16_to_ord(raw_u16).to(tl.uint32), 0)
+        if t == 0:
+            packed = tl.where(in_local, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
+            for k_idx in range(K):
+                best = tl.max(packed, axis=0)
+                packed = tl.where(packed == best, 0, packed)
+                top_u32 = tl.where(k_offs == k_idx, best, top_u32)
+            if TILES_PER_CHUNK > 1:
+                min_u32 = tl.min(top_u32, axis=0)
+                min_ord = min_u32 >> 16
+        else:
+            if tl.max(ord_u32, axis=0) > min_ord:
+                packed = tl.where(ord_u32 > min_ord, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
+                best = tl.max(packed, axis=0)
+                while best > min_u32:
+                    top_u32 = tl.where(top_u32 == min_u32, best, top_u32)
+                    min_u32 = tl.min(top_u32, axis=0)
+                    packed = tl.where(packed == best, 0, packed)
+                    best = tl.max(packed, axis=0)
+                min_ord = min_u32 >> 16
+
+    is_valid = (k_offs < K) & (top_u32 != 0)
+    win_ord = (top_u32 >> 16) & 0xFFFF
+    win_col = chunk_base + (0xFFFF ^ (top_u32 & 0xFFFF)).to(tl.int32)
+    key64 = tl.where(is_valid, (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64), -1)
+    chunk_idx = row.to(tl.int64) * NUM_CHUNKS + chunk
+    tl.store(OutKeys + chunk_idx * K + k_offs, key64, mask=k_offs < K)
+    tl.store(OutChunkMax + chunk_idx, chunk_max)
+    tl.store(OutChunkSum + chunk_idx, chunk_sum)
+
+
+@triton.jit
+def _topk_lse_stage2(
+    InKeys, InChunkMax, InChunkSum, VocabOffset, OutUnary, OutIds, OutLogp,
+    TOTAL_CANDS: tl.constexpr, NUM_CHUNKS: tl.constexpr,
+    BLOCK_S2: tl.constexpr, BLOCK_C: tl.constexpr,
+    K: tl.constexpr, K_PAD: tl.constexpr,
+):
+    """Merge Stage 1 chunk top-K keys and log-sum-exp statistics into unary, IDs, and log-probs."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_S2)
+    keys = tl.load(InKeys + row.to(tl.int64) * TOTAL_CANDS + offs, mask=offs < TOTAL_CANDS, other=-1)
+    top_keys = tl.topk(keys, K_PAD, descending=True)
+
+    c_offs = tl.arange(0, BLOCK_C)
+    c_mask = c_offs < NUM_CHUNKS
+    c_base = row.to(tl.int64) * NUM_CHUNKS + c_offs
+    c_max = tl.load(InChunkMax + c_base, mask=c_mask, other=float("-inf"))
+    c_sum = tl.load(InChunkSum + c_base, mask=c_mask, other=0.0)
+    row_max = tl.max(c_max, axis=0)
+    safe_row_max = tl.where(row_max == float("-inf"), 0.0, row_max)
+    row_sum = tl.sum(tl.where(c_mask & (c_max != float("-inf")), c_sum * tl.exp(c_max - safe_row_max), 0.0), axis=0)
+    row_lse = tl.where(row_max == float("-inf"), float("-inf"), row_max + tl.log(row_sum))
+
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < K
+    vocab_off = tl.load(VocabOffset).to(tl.int32)
+    win_ord = ((top_keys >> 31) & 0xFFFF).to(tl.uint16)
+    global_id = (0x7FFFFFFF - (top_keys & 0x7FFFFFFF)).to(tl.int32) + vocab_off
+    val_f32 = _ord_u16_to_bf16_u16(win_ord).to(tl.bfloat16, bitcast=True).to(tl.float32)
+
+    out_base = row.to(tl.int64) * K
+    tl.store(OutUnary + out_base + k_offs, val_f32, mask=k_mask)
+    tl.store(OutIds + out_base + k_offs, global_id.to(tl.int64), mask=k_mask)
+    tl.store(OutLogp + out_base + k_offs, val_f32 - row_lse, mask=k_mask)
+
+
 def can_shortlist_topk(
     local_logits: torch.Tensor,
     vocab_offset: torch.Tensor | None,
@@ -327,3 +439,38 @@ def shortlist_topk_merge(
         num_warps=num_warps,
     )
     return out_unary, out_ids
+
+
+def shortlist_topk_logprobs(
+    logits: torch.Tensor,
+    vocab_offset: torch.Tensor,
+    *,
+    top_k: int,
+    vocabulary_size: int,
+    padded: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass two-stage BF16 top-k + log-sum-exp returning FP32 unary, int64 IDs, and FP32 log-probs."""
+    rows, local_vocab = logits.shape
+    tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, top_k)
+    k_pad = max(2, triton.next_power_of_2(top_k))
+    total_cands = num_chunks * top_k
+    stage1_keys = torch.empty((rows, total_cands), dtype=torch.int64, device=logits.device)
+    stage1_max = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
+    stage1_sum = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
+    torch.library.wrap_triton(_topk_lse_stage1)[(rows, num_chunks)](
+        logits, vocab_offset, stage1_keys, stage1_max, stage1_sum,
+        logits.stride(0), local_vocab, vocabulary_size,
+        top_k, k_pad, tile, tpc, num_chunks, padded,
+        num_warps=num_warps,
+    )
+    block_s2, nw_s2 = _stage2_launch_config(total_cands, k_pad)
+    block_c = max(32, triton.next_power_of_2(num_chunks))
+    out_unary = torch.empty((rows, top_k), dtype=torch.float32, device=logits.device)
+    out_ids = torch.empty((rows, top_k), dtype=torch.int64, device=logits.device)
+    out_logp = torch.empty((rows, top_k), dtype=torch.float32, device=logits.device)
+    torch.library.wrap_triton(_topk_lse_stage2)[(rows,)](
+        stage1_keys, stage1_max, stage1_sum, vocab_offset, out_unary, out_ids, out_logp,
+        total_cands, num_chunks, block_s2, block_c, top_k, k_pad,
+        num_warps=nw_s2,
+    )
+    return out_unary, out_ids, out_logp

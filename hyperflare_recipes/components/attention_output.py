@@ -15,16 +15,38 @@ from ignition.preparation.tuning import declare, register_finalizer
 class PreparedGroupedOutputProjection:
     def __init__(self, source, weights, output, *, session, name, workspace,
                  inv_rope=False, heads_per_group=None, nope_dim=448, rope_dim=64,
-                 positions=None, cos_sin_cache=None):
+                 positions=None, cos_sin_cache=None, prequantized=False):
         self.weights, self.output, self.workspace = weights, output, workspace
+        self.prequantized = bool(prequantized)
         self.inv_rope = bool(inv_rope)
+        if self.prequantized and self.inv_rope:
+            raise ValueError("prequantized grouped output projection cannot combine with inv_rope=True")
         self._fused_inv_rope = self.inv_rope and hasattr(wo_projection, "run_inv_rope_out")
-        if self.inv_rope:
+        if self.prequantized:
+            if not (
+                hasattr(wo_projection, "run_prequantized_out")
+                and hasattr(wo_projection, "input_rows_from_bases")
+                and hasattr(wo_projection, "input_storage_shapes")
+            ):
+                raise ValueError(
+                    "installed b12x wo_projection does not support prequantized grouped output projection"
+                )
+            if isinstance(source, tuple):
+                x_q = wo_projection.input_rows_from_bases(*source, groups=weights.groups)
+            else:
+                x_q = source
+            tokens = int(x_q.values.shape[0])
+            device = x_q.values.device
+            if int(x_q.values.shape[1]) != int(weights.group_width) or tokens != int(output.shape[0]):
+                raise ValueError("prequantized attention output geometry does not match packed WO weights")
+            invocation = {"operation": "prequantized"}
+        elif self.inv_rope:
             if (heads_per_group is None or positions is None or cos_sin_cache is None
                     or source.ndim != 3
                     or source.shape[1:] != (weights.groups * heads_per_group, nope_dim + rope_dim)
                     or heads_per_group * (nope_dim + rope_dim) != weights.group_width):
                 raise ValueError("inverse-RoPE attention output geometry does not match packed WO weights")
+            tokens, device = source.shape[0], source.device
             self.positions = positions
             self.cos_sin_cache = cos_sin_cache
             self.heads_per_group = int(heads_per_group)
@@ -46,9 +68,10 @@ class PreparedGroupedOutputProjection:
         else:
             if source.shape[1:] != (weights.groups, weights.group_width):
                 raise ValueError("attention output must match the packed projection groups and head width")
+            tokens, device = source.shape[0], source.device
             invocation = {}
         self.plan = wo_projection.plan(
-            wo_projection.Caps(device=source.device, max_tokens=source.shape[0],
+            wo_projection.Caps(device=device, max_tokens=tokens,
                 groups=weights.groups, group_width=weights.group_width, rank=weights.rank, hidden=weights.hidden),
             invocation=invocation,
         )
@@ -61,7 +84,31 @@ class PreparedGroupedOutputProjection:
         for tensor in self.operands:
             record_numeric_tensor(tensor)
 
-        if self._fused_inv_rope:
+        if self.prequantized:
+            def call(state, rows, out, *, produce=None, owners=(), prime=()):
+                scratch = planned_scratch(state.scratch_specs(), workspace)
+                return PreparedCall(
+                    run=lambda: state.run_prequantized(x_q=rows, weights=weights, scratch=scratch, out=out),
+                    output=out, produce=produce,
+                    owners=(*owners, weights, *prime_owners(workspace, scratch, *prime)))
+
+            def benchmark(state):
+                generator = torch.Generator(device=device).manual_seed(4121)
+                val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(
+                    tokens, weights.groups, weights.group_width)
+                seed_vals = (torch.randn(val_shape, device=device, generator=generator) * 16).to(torch.float8_e4m3fn)
+                vals = torch.empty_like(seed_vals)
+                sr = torch.full(sr_shape, 120, dtype=torch.uint8, device=device)
+                sm = torch.full(sm_shape, 120, dtype=torch.uint8, device=device)
+                rows = wo_projection.input_rows_from_bases(vals, sr, sm, groups=weights.groups)
+                out = torch.empty_like(output)
+                return call(state, rows, out, produce=lambda: vals.copy_(seed_vals),
+                    owners=(vals, sr, sm, seed_vals, rows, out))
+
+            declare(session, (self.plan.request(name=name,
+                prepare_call=lambda state: call(state, x_q, output, prime=(x_q,)),
+                benchmark_call=benchmark),))
+        elif self._fused_inv_rope:
             def call(state, values, pos, cs, out, *, produce=None, owners=()):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind_inv_rope(o=values, positions=pos, cos_sin_cache=cs,
@@ -121,10 +168,17 @@ class PreparedGroupedOutputProjection:
     def __call__(self, source, *, positions=None, cos_sin_cache=None):
         output, scratch = self.output, self.scratch
         if output is None:
+            device = (
+                source.device
+                if isinstance(source, torch.Tensor)
+                else (source[0].device if isinstance(source, tuple) else source.values.device)
+            )
             shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-            scratch, = (torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.scratch_layout)
-        if self._fused_inv_rope:
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+            scratch, = (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.scratch_layout)
+        if self.prequantized:
+            wo_projection.run_prequantized_out(source, self.weights, out=output, scratch=scratch, plan=self.plan)
+        elif self._fused_inv_rope:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
             wo_projection.run_inv_rope_out(source, pos, cs, self.weights, out=output, scratch=scratch, plan=self.plan)

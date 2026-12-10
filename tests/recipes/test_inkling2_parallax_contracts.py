@@ -850,7 +850,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
     sig_conv_fwd = {
         "X": "*bf16", "Weight": "*fp32", "Dynamic": "*bf16", "History": "*bf16",
         "Requests": "*i64", "Positions": "*i64", "QueryStarts": "*i32", "Slots": "*i64",
-        "Y": "*bf16", "Previous": "*bf16", "Add0": "*bf16", "Add1": "*bf16",
+        "Y": "*bf16", "Previous": "*bf16", "Add0": "*bf16", "Add1": "*bf16", "raw_slot": "i32",
     }
     sig_conv_dec = {
         "X": "*bf16", "Weight": "*fp32", "Dynamic": "*bf16", "History": "*bf16",
@@ -872,7 +872,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
                 f"conv_fwd_dyn{int(dynamic)}_add{int(add0)}{int(add1)}",
                 _conv_forward,
                 sig_conv_fwd,
-                ce_conv,
+                ce_conv | {"SAVE_RAW": False},
                 dict(num_warps=4, enable_fp_fusion=False, launch_pdl=add0),
             ))
             cases.append((

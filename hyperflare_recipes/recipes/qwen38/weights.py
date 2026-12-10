@@ -17,7 +17,7 @@ from ignition.preparation.persistent import persistent_empty, persistent_zeros
 
 from hyperflare_recipes.components.gated_delta import QKVZBA_ROW_ALIGNMENT
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
+from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, retained_storage_context
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest, qwen38_quantized_layers
 from .checkpoint_schema import TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
@@ -100,10 +100,11 @@ def allocate_expert_scale_scratch(
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
     (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
-    return (
-        torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
-    )
+    with retained_storage_context():
+        return (
+            torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        )
 
 
 def _require_equal_fc1_global_scales(

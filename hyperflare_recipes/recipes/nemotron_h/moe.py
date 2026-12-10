@@ -4,6 +4,7 @@
 """Heterogeneous latent ReLU-squared experts with full-width shared experts."""
 
 import torch
+from b12x.moe import fused_moe
 
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
@@ -28,10 +29,16 @@ def _fake_bf16_addmm_inplace(accumulator, source, weight_t):
     pass
 
 
+def _is_dense_nrv2_g128(weight) -> bool:
+    return getattr(weight, "codec", None) == "nrv2" and getattr(weight, "group_size", 128) == 128
+
+
 class PreparedLatentMoE:
     def __init__(self, weights, source, config, index, *, session, name, workspace,
-                 shard=None, runtime=None, coordinator=None, num_valid_tokens=None, examples=None):
+                 shard=None, runtime=None, coordinator=None, num_valid_tokens=None, examples=None,
+                 return_pair=False):
         c, tokens = config.text, source.shape[0]
+        self.return_pair = bool(return_pair)
         block = config.block_config(index)
 
         def empty(role, width, dtype=torch.bfloat16):
@@ -49,16 +56,45 @@ class PreparedLatentMoE:
             empty("expert_output", c["moe_latent_size"]), empty("routed_output", config.hidden))
         self.down = prepare_projection(source, weights["latent_down"], latent,
             session=session, name=name + ".latent_down", activation_mode="auto", workspace=workspace)
+        experts_plan = weights["experts"].plan
+        cutoff = experts_plan.activation.a16_max_tokens
+        expert_activation_mode = ("a16" if tokens <= cutoff else "a4") if cutoff > 0 else None
+        effective_mode = expert_activation_mode or experts_plan.activation.mode.value
+        expert_routing = (
+            fused_moe.RoutingSpec(deterministic_output=True)
+            if (getattr(experts_plan.source, "format", None) is not None
+                and experts_plan.source.format.value == "nrv2"
+                and effective_mode == "a4"
+                and tokens >= 8)
+            else None
+        )
         self.experts = PreparedRoutedExperts(latent, weights["experts"], routes.ids, routes.weights, expert_output,
-            session=session, name=name + ".experts", workspace=workspace)
+            session=session, name=name + ".experts", workspace=workspace,
+            routing=expert_routing, activation_mode=expert_activation_mode)
         self.reduce = None if runtime is None else PreparedAllReduce(
             output, empty("reduced", config.hidden), runtime=runtime, coordinator=coordinator,
             session=session, name=name + ".reduce", has_addend=True)
         shared_width = config.local_shared_intermediate(shard)
+        shared_nrv2 = _is_dense_nrv2_g128(weights["shared_up"]) and _is_dense_nrv2_g128(weights["shared_down"])
+        shared_up_scale = weights.get("shared_up_activation_scale")
+        shared_down_scale = weights.get("shared_down_activation_scale")
+        # Dense NRV2 G128 uses A4 (NVFP4 activations) for prefill chunks only when calibrated
+        # activation scales (or synthetic mock scales) are present; uncalibrated dense NRV2
+        # projections stay on A16 ("auto") for decode and prefill.
+        shared_quantized = (
+            shared_nrv2
+            and tokens >= 128
+            and shared_up_scale is not None
+            and shared_down_scale is not None
+        )
+        shared_mode = "quantized" if shared_quantized else "auto"
         self.shared = PreparedUngatedMLP(source, weights["shared_up"], weights["shared_down"],
             empty("shared_projected", shared_width), empty("shared_intermediate", shared_width),
             empty("shared_output", config.hidden), activation="relu2",
-            session=session, name=name + ".shared", workspace=workspace)
+            session=session, name=name + ".shared", workspace=workspace,
+            activation_mode=shared_mode,
+            up_activation_scale=shared_up_scale if shared_quantized else None,
+            down_activation_scale=shared_down_scale if shared_quantized else None)
         self.concurrent_shared = None
         self.fuse_up_add = (
             tokens >= _FUSED_UP_ADD_MIN_TOKENS
@@ -78,7 +114,7 @@ class PreparedLatentMoE:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.down.plan,
                                     self.experts.plan, self.up.plan),
-                    session=session, workspace=workspace, defer_launch=1 < tokens <= 4)
+                    session=session, workspace=workspace, defer_launch=1 < tokens <= 8)
 
     def functional(self, *, session):
         self.router_projection = self.router_projection.functional(session=session)
@@ -94,10 +130,10 @@ class PreparedLatentMoE:
             self.reduce.functional(session=session)
         return self
 
-    def __call__(self, source, metadata):
+    def __call__(self, source, metadata, *, live_tokens=None):
         pending = self.concurrent_shared.start(source) if self.concurrent_shared is not None else None
         logits = self.router_projection(source)
-        routes = self.router(logits, num_valid_tokens=metadata.live_counts[:1])
+        routes = self.router(logits, num_valid_tokens=metadata.live_counts[:1] if live_tokens is None else live_tokens)
         latent = self.down(source)
         expert_output = self.experts(latent, routes.ids, routes.weights)
         if self.fuse_up_add:
@@ -108,5 +144,5 @@ class PreparedLatentMoE:
         shared = (self.shared(source) if self.concurrent_shared is None
                   else self.concurrent_shared.finish(pending, routed))
         if self.reduce is None:
-            return routed + shared
+            return (routed, shared) if self.return_pair else (routed + shared)
         return self.reduce(routed, addend=shared)

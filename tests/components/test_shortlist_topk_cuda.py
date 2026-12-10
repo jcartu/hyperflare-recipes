@@ -295,3 +295,56 @@ def test_shortlist_topk_tp_aot_guards_and_cuda_graph_zero_alloc(batch, local_voc
         reset=lambda: (g_u.zero_(), g_i.zero_()),
         check_determinism=True,
     )
+
+
+@pytest.mark.parametrize(
+    "rows,local_vocab,vocab_size,top_k",
+    [
+        (7, 131072, 131072, 8),
+        (56, 131072, 131072, 8),
+        (7, 4100, 4093, 8),
+        (4, 1024, 1024, 16),
+    ],
+)
+@torch.no_grad()
+def test_shortlist_topk_logprobs_matches_pytorch_and_captures(rows, local_vocab, vocab_size, top_k):
+    """Single-pass BF16 top-k + logsumexp matches PyTorch reference and captures with zero alloc."""
+    from hyperflare_recipes.components.shortlist_topk import shortlist_topk_logprobs
+    from ignition.preparation.compilation import compile_forward
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
+    torch.cuda.set_device(0)
+    torch.manual_seed(9100 + rows * 13 + top_k)
+    logits = torch.randn((rows, local_vocab), dtype=torch.bfloat16, device="cuda") * 4.0
+    voff = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    padded = local_vocab != vocab_size
+    actual_u, actual_i, actual_lp = shortlist_topk_logprobs(
+        logits, voff, top_k=top_k, vocabulary_size=vocab_size, padded=padded,
+    )
+    values = logits.float()
+    if padded:
+        values[:, vocab_size:] = float("-inf")
+    ref_u, ref_i = values.topk(top_k, dim=-1, sorted=True)
+    ref_lp = ref_u - values.logsumexp(-1, keepdim=True)
+    _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i, expected_scores=values)
+    torch.testing.assert_close(actual_lp, ref_lp, rtol=1e-5, atol=1e-5)
+
+    if rows == 7 and local_vocab == 131072:
+        out_u = torch.empty_like(actual_u)
+        out_i = torch.empty_like(actual_i)
+        out_lp = torch.empty_like(actual_lp)
+
+        def run():
+            u, i, lp = shortlist_topk_logprobs(logits, voff, top_k=top_k, vocabulary_size=vocab_size, padded=padded)
+            out_u.copy_(u)
+            out_i.copy_(i)
+            out_lp.copy_(lp)
+
+        compiled = compile_forward(run)
+        compiled()
+        assert_cuda_graph_zero_alloc_replay(
+            compiled,
+            outputs=(out_u, out_i, out_lp),
+            reset=lambda: (out_u.zero_(), out_i.zero_(), out_lp.zero_()),
+            check_determinism=True,
+        )

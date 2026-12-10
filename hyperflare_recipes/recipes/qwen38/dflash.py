@@ -260,7 +260,8 @@ class SpeculativePreparation(DFlash2Preparation):
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only,
             vocabulary_top_k=vocabulary_top_k, target_topk_runtime=target_topk_runtime,
-            logprob_runtime=logprob_runtime)
+            logprob_runtime=logprob_runtime,
+            head_activation_mode="a16" if draft_head is not None else "auto")
 
     def buffers(self):
         return {}

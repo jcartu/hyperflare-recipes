@@ -2724,9 +2724,11 @@ __global__ void issue_prefetch_kernel(
 
     const bool has_ram_tier = (s_rcap > 0);
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    // When the target layer is 100% RAM-resident (s_rcap >= E), repurpose the otherwise-idle
-    // 2nd horizon head (is_nvme_warm != 0) as a high-precision far-ahead RAM->VRAM DMA prefetcher!
-    const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E);
+    // When the target layer is 100% RAM-resident (s_rcap >= E) and a calibrated
+    // predictor is active, repurpose the 2nd horizon head (is_nvme_warm != 0) as
+    // a far-ahead RAM->VRAM DMA prefetcher. Uncalibrated direct routing has low
+    // 4-layer-ahead precision and wastes PCIe bandwidth if allowed to prefetch far.
+    const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
     const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(s_vcap, s_rcap, E);
     const int64_t bypass_base = dir_meta[5];

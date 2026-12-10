@@ -487,4 +487,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "tiered_moe_add_bf16_if_active", &tiered_moe::tiered_moe_add_bf16_if_active,
         py::arg("dst"), py::arg("src"), py::arg("active_flag"));
+
+    m.def(
+        "tiered_moe_mask_csf_active_ids", &tiered_moe::tiered_moe_mask_csf_active_ids,
+        py::arg("active_count"), py::arg("active_expert_ids"), py::arg("gather_src_slots"),
+        py::arg("out_ids"), py::arg("s_active"));
+
+    m.def(
+        "tiered_moe_gather_csf_scales", &tiered_moe::tiered_moe_gather_csf_scales,
+        py::arg("active_count"), py::arg("active_expert_ids"), py::arg("gather_src_slots"),
+        py::arg("exp_w1s"), py::arg("exp_w2s"), py::arg("stg_w1s"), py::arg("stg_w2s"),
+        py::arg("num_experts"), py::arg("s_active"));
 }

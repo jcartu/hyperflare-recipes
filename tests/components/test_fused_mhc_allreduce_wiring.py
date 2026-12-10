@@ -413,7 +413,8 @@ def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
 
 
 def test_fits_rejects_roce_dma_hierarchical_multichannel_and_invalid_shapes(monkeypatch):
-    from b12x.comm import pcie, roce
+    from b12x.comm import pcie
+    from ignition.components import roce
 
     _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
 

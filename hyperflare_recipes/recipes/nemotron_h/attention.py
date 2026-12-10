@@ -63,20 +63,21 @@ class PreparedAttention:
             cache_seqlens=None, page_table=None, cu_seqlens_q=None)
         return self
 
-    def __call__(self, source, metadata, key_cache, value_cache):
+    def __call__(self, source, metadata, key_cache, value_cache, *, slots=None, lengths=None):
         projected = self.projection(source)
         tokens = projected.shape[0]
         query_width = self.heads * self.dim
         query = projected[:, :query_width].view(tokens, self.heads, self.dim)
         key, value = (tensor.view(tokens, self.groups, self.dim)
                       for tensor in projected[:, query_width:].split(self.groups * self.dim, -1))
-        positions = metadata.positions
-        columns = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
-        rows = torch.arange(positions.numel(), device=positions.device)
-        pages = metadata.token_page_table[rows, columns]
-        slots = torch.where((positions >= 0) & (pages >= 0),
-            pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
-        lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
+        if slots is None or lengths is None:
+            positions = metadata.positions
+            columns = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
+            rows = torch.arange(positions.numel(), device=positions.device)
+            pages = metadata.token_page_table[rows, columns]
+            slots = torch.where((positions >= 0) & (pages >= 0),
+                pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
+            lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
         self.writer(key, value, slots, k_cache=key_cache, v_cache=value_cache)
         attended = self.attention(query, k_cache=key_cache, v_cache=value_cache,
             cache_seqlens=lengths, page_table=metadata.page_table, cu_seqlens_q=metadata.query_start_loc)

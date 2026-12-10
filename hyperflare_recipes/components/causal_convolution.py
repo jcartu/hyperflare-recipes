@@ -53,24 +53,34 @@ def _forward(
     HS0: tl.constexpr, HS1: tl.constexpr, DYNAMIC: tl.constexpr,
     GROUP: tl.constexpr, SCALE: tl.constexpr, BLOCK: tl.constexpr,
     HAS_ADD0: tl.constexpr, HAS_ADD1: tl.constexpr,
+    raw_slot=0,
+    SAVE_RAW: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     channel = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     column_live = channel < CHANNELS
     if HAS_ADD0:
         tl.extra.cuda.gdc_wait()
-    if row < SEQS:
-        slot = tl.load(Slots + row).to(tl.int64)
-        for lag in tl.static_range(WIDTH - 1):
-            value = tl.load(History + slot * HS0 + lag * HS1 + channel, column_live, other=0)
-            tl.store(Previous + (row * (WIDTH - 1) + lag) * CHANNELS + channel, value, column_live)
+    if not SAVE_RAW:
+        if row < SEQS:
+            slot = tl.load(Slots + row).to(tl.int64)
+            for lag in tl.static_range(WIDTH - 1):
+                value = tl.load(History + slot * HS0 + lag * HS1 + channel, column_live & (slot >= 0), other=0)
+                tl.store(Previous + (row * (WIDTH - 1) + lag) * CHANNELS + channel, value, column_live)
     if row < TOKENS:
+        row_i64 = row.to(tl.int64)
         request = tl.load(Requests + row).to(tl.int32)
         position = tl.load(Positions + row)
         live = (position >= 0) & (request >= 0) & (request < SEQS)
         begin = tl.load(QueryStarts + request, live, other=0)
         slot = tl.load(Slots + request, live, other=0).to(tl.int64)
-        current = tl.load(X + row.to(tl.int64) * XS + channel, column_live & live, other=0).to(tl.float32)
+        if SAVE_RAW:
+            raw_current = tl.load(X + row_i64 * XS + channel, column_live, other=0)
+            slab_base = tl.cast(raw_slot, tl.int64) * (TOKENS * CHANNELS)
+            tl.store(Previous + slab_base + row_i64 * CHANNELS + channel, raw_current, column_live)
+            current = tl.where(live, raw_current.to(tl.float32), 0.0)
+        else:
+            current = tl.load(X + row_i64 * XS + channel, column_live & live, other=0).to(tl.float32)
         total = tl.full((BLOCK,), 0., tl.float32)
         for tap in tl.static_range(WIDTH):
             lag = tap if DYNAMIC else WIDTH - 1 - tap
@@ -78,20 +88,20 @@ def _forward(
             from_batch = relative >= 0
             valid = live & (position - lag >= 0)
             value = tl.load(
-                X + (row.to(tl.int64) - lag) * XS + channel,
+                X + (row_i64 - lag) * XS + channel,
                 column_live & valid & from_batch,
                 other=0,
             ).to(tl.float32)
             old = tl.load(
                 History + slot * HS0 + (WIDTH - 1 + relative) * HS1 + channel,
-                column_live & valid & ~from_batch,
+                column_live & valid & ~from_batch & (slot >= 0),
                 other=0,
             ).to(tl.float32)
             value = tl.where(from_batch, value, old)
             if DYNAMIC:
                 weight = tl.load(Weight + tap * WS0 + channel * WS1, column_live, other=0).to(tl.float32)
                 delta = tl.load(
-                    Dynamic + row.to(tl.int64) * DS0 + (channel // GROUP) * DS1 + tap * DS2,
+                    Dynamic + row_i64 * DS0 + (channel // GROUP) * DS1 + tap * DS2,
                     column_live & live,
                     other=0,
                 ).to(tl.float32)
@@ -109,6 +119,49 @@ def _forward(
             Y, Add0, Add1, row, channel, conv_bf16, column_live, CHANNELS, HAS_ADD0, HAS_ADD1
         )
 
+
+@triton.jit
+def _batched_commit_inplace(
+    RawSlab, Backing, Offsets, Starts, QueryStarts, Slots, Counts,
+    TOKENS: tl.constexpr, CHANNELS: tl.constexpr, LENGTH: tl.constexpr,
+    ROW_STRIDE_ELEMS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Batched in-place multi-layer causal-convolution commit for width-4 histories.
+
+    Reads the surviving history taps into registers before overwriting in place,
+    eliminating per-layer Previous snapshots and committing all layers in one launch.
+    """
+    tl.static_assert(LENGTH == 3)
+    conv_id = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    channel = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
+    col_live = channel < CHANNELS
+
+    count = tl.load(Counts + req).to(tl.int32)
+    slot = tl.load(Slots + req).to(tl.int64)
+    if (count <= 0) or (slot < 0):
+        return
+
+    start = tl.load(Starts + req).to(tl.int32)
+    begin = tl.load(QueryStarts + req).to(tl.int32)
+    hist_off = tl.load(Offsets + conv_id)
+    h_base = Backing + slot * ROW_STRIDE_ELEMS + hist_off + channel
+    raw_base = RawSlab + conv_id * (TOKENS * CHANNELS) + channel
+    zero = tl.zeros((BLOCK,), dtype=tl.bfloat16)
+
+    # For LENGTH == 3 and count >= 1, only history indices 1 and 2 can survive.
+    h1 = tl.load(h_base + 1 * CHANNELS, col_live & (count == 1), other=0)
+    h2 = tl.load(h_base + 2 * CHANNELS, col_live & (count < 3), other=0)
+    for lag in tl.static_range(LENGTH):
+        relative = count - LENGTH + lag
+        token = begin + relative
+        from_batch = relative >= 0
+        val_new = tl.load(raw_base + token.to(tl.int64) * CHANNELS,
+                          col_live & from_batch & (token >= 0) & (token < TOKENS), other=0)
+        old_idx = LENGTH + relative
+        val_old = tl.where(old_idx == 1, h1, h2)
+        val = tl.where(start + relative >= 0, tl.where(from_batch, val_new, val_old), zero)
+        tl.store(h_base + lag * CHANNELS, val, col_live)
 
 @triton.jit
 def _commit(
@@ -225,6 +278,16 @@ def _indices_ready(tensors) -> bool:
 
 def _aligned_16(tensor: torch.Tensor | None) -> bool:
     return tensor is None or (tensor.data_ptr() % 16) == 0
+
+
+def validate_commit_counts(counts, metadata, device, message="convolution commit counts must match the request rows"):
+    if (
+        counts.shape != metadata.state_rows.shape
+        or counts.device != device
+        or counts.dtype not in (torch.int32, torch.int64)
+        or not counts.is_contiguous()
+    ):
+        raise ValueError(message)
 
 
 class PreparedCausalConvolution:
@@ -359,43 +422,70 @@ class PreparedCausalConvolution:
             self._sm103_ext = ext
         return ext
 
-    def __call__(self, source, metadata, *, dynamic=None, addend0=None, addend1=None, out=None):
+    def _launch_forward(
+        self, source, metadata, *, dynamic=None, addend0=None, addend1=None, out=None,
+        previous, raw_slot=0, save_raw=False,
+    ):
         self._source(source)
         ds = self._dynamic_strides(source, dynamic)
         output = self._prepare_residual_io(source, addend0, addend1, out)
         has_add0 = addend0 is not None
         has_add1 = addend1 is not None
         tokens, requests = source.shape[0], metadata.state_rows.numel()
-        previous = torch.empty((requests, self.width - 1, self.channels), dtype=source.dtype, device=source.device)
         group = self.channels // self.dynamic_heads if self.dynamic_heads else 1
-        ext = self._sm103_kernel(
-            source,
-            (metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows),
-            addend0=addend0,
-            addend1=addend1,
-            out=output,
-            previous=previous,
-        )
-        if ext is not None:
-            ext.launch_causal_conv_forward_pdl(
-                source, self.weight, dynamic, self.history,
-                metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows,
-                output, previous, addend0, addend1, group, float(self.scale),
+        if not save_raw:
+            ext = self._sm103_kernel(
+                source,
+                (metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows),
+                addend0=addend0,
+                addend1=addend1,
+                out=output,
+                previous=previous,
             )
-            return output, previous
-        add0_buf = source if not has_add0 else addend0
-        add1_buf = source if not has_add1 else addend1
-        torch.library.wrap_triton(_forward)[(max(tokens, requests), triton.cdiv(self.channels, 128))](
+            if ext is not None:
+                ext.launch_causal_conv_forward_pdl(
+                    source, self.weight, dynamic, self.history,
+                    metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows,
+                    output, previous, addend0, addend1, group, float(self.scale),
+                )
+                return output
+        rows = tokens if save_raw else max(tokens, requests)
+        torch.library.wrap_triton(_forward)[(rows, triton.cdiv(self.channels, 128))](
             source, self.weight, dynamic, self.history, metadata.requests, metadata.positions,
             metadata.query_start_loc, metadata.state_rows, output, previous,
-            add0_buf, add1_buf,
+            addend0 if has_add0 else source, addend1 if has_add1 else source,
             tokens, requests, self.channels, self.width, source.stride(0), *self.weight.stride(),
             *ds, self.history.stride(0), self.history.stride(1), bool(self.dynamic_heads),
             group, self.scale, 128,
-            has_add0, has_add1,
+            has_add0, has_add1, raw_slot, save_raw,
             enable_fp_fusion=False, launch_pdl=has_add0,
         )
+        return output
+
+    def __call__(self, source, metadata, *, dynamic=None, addend0=None, addend1=None, out=None):
+        requests = metadata.state_rows.numel()
+        previous = torch.empty((requests, self.width - 1, self.channels), dtype=source.dtype, device=source.device)
+        output = self._launch_forward(
+            source, metadata, dynamic=dynamic, addend0=addend0, addend1=addend1, out=out,
+            previous=previous, save_raw=False,
+        )
         return output, previous
+
+    def forward_save_raw(
+        self, source, metadata, raw_out, raw_slot, *, dynamic=None, addend0=None, addend1=None
+    ):
+        """Verify-mode forward that omits Previous snapshots and packs raw inputs into raw_out[raw_slot]."""
+        tokens = source.shape[0]
+        if (raw_out.ndim != 3 or raw_out.shape[1:] != (tokens, self.channels)
+                or raw_out.dtype != torch.bfloat16 or raw_out.device != source.device
+                or not raw_out.is_contiguous()):
+            raise ValueError("raw_out must be a contiguous BF16 [convs, tokens, channels] slab")
+        if not isinstance(raw_slot, int) or isinstance(raw_slot, bool) or not (0 <= raw_slot < raw_out.shape[0]):
+            raise ValueError(f"raw_slot must be an int in [0, {raw_out.shape[0]}), got {raw_slot!r}")
+        return self._launch_forward(
+            source, metadata, dynamic=dynamic, addend0=addend0, addend1=addend1,
+            previous=raw_out, raw_slot=raw_slot, save_raw=True,
+        )
 
     def commit(self, previous, source, metadata, *, counts=None):
         """Commit raw inputs through each request's accepted count; zero counts preserve bytes."""
@@ -408,13 +498,7 @@ class PreparedCausalConvolution:
         ):
             raise ValueError("convolution commit requires its matching contiguous raw-history snapshot")
         counts = metadata.lengths if counts is None else counts
-        if (
-            counts.shape != metadata.state_rows.shape
-            or counts.device != source.device
-            or counts.dtype not in (torch.int32, torch.int64)
-            or not counts.is_contiguous()
-        ):
-            raise ValueError("convolution commit counts must match the request rows")
+        validate_commit_counts(counts, metadata, source.device)
         ext = self._sm103_kernel(
             source,
             (metadata.starts, metadata.query_start_loc, metadata.state_rows, counts),
@@ -551,13 +635,7 @@ class PreparedBatchedCausalConvCommit:
         if len(items) != len(self.convolutions):
             raise ValueError("batched causal convolution commit item count differs from the prepared convolutions")
         counts = metadata.lengths if counts is None else counts
-        if (
-            counts.shape != metadata.state_rows.shape
-            or counts.device != self.device
-            or counts.dtype not in (torch.int32, torch.int64)
-            or not counts.is_contiguous()
-        ):
-            raise ValueError("convolution commit counts must match the request rows")
+        validate_commit_counts(counts, metadata, self.device)
         for conv, (prev, src) in zip(self.convolutions, items, strict=True):
             conv._source(src)
             if (
@@ -598,13 +676,7 @@ class PreparedBatchedCausalConvCommit:
         device = first_conv.history.device
         width = first_conv.width
         counts = metadata.lengths if counts is None else counts
-        if (
-            counts.shape != metadata.state_rows.shape
-            or counts.device != device
-            or counts.dtype not in (torch.int32, torch.int64)
-            or not counts.is_contiguous()
-        ):
-            raise ValueError("convolution commit counts must match the request rows")
+        validate_commit_counts(counts, metadata, device)
         tokens = entries[0][2].shape[0]
         can_batch = (
             is_sm103(device)
@@ -651,3 +723,20 @@ class PreparedBatchedCausalConvCommit:
             return
         for conv, prev, src in entries:
             conv.commit(prev, src, metadata, counts=counts)
+
+
+def batched_commit_inplace(raw_slab, backing_bf16, offsets, metadata, counts, *, row_stride_elems):
+    """Commit all width-4 convolutions in raw_slab [N, T, C] into backing_bf16 in one Triton launch."""
+    if (raw_slab.ndim != 3 or raw_slab.dtype != torch.bfloat16 or not raw_slab.is_contiguous()
+            or backing_bf16.ndim != 2 or backing_bf16.dtype != torch.bfloat16
+            or not backing_bf16.is_contiguous() or backing_bf16.stride(0) != row_stride_elems):
+        raise ValueError("batched_commit_inplace requires contiguous BF16 raw_slab and 2D backing matching row_stride_elems")
+    n_convs, tokens, channels = raw_slab.shape
+    if offsets.shape != (n_convs,) or offsets.dtype != torch.int64 or not offsets.is_contiguous():
+        raise ValueError("batched_commit_inplace offsets must be contiguous int64 [n_convs]")
+    validate_commit_counts(counts, metadata, raw_slab.device, "batched_commit_inplace counts must match request rows")
+    block = 256 if channels >= 256 else 128
+    torch.library.wrap_triton(_batched_commit_inplace)[(n_convs, counts.numel(), triton.cdiv(channels, block))](
+        raw_slab, backing_bf16, offsets, metadata.starts, metadata.query_start_loc,
+        metadata.state_rows, counts, tokens, channels, 3, row_stride_elems, block,
+        enable_fp_fusion=False)

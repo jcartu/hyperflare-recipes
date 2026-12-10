@@ -16,8 +16,10 @@ from .draft_sampling import (
     DRAFT_CANDIDATES,
     PreparedDraftBlockBroadcast,
     PreparedDraftDistribution,
+    can_fused_lattice_draft_walk,
     can_fused_selector_draft_walk,
     can_prepare_fused_selector_walk,
+    fused_lattice_draft_walk,
     fused_selector_draft_walk,
 )
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
@@ -1075,6 +1077,14 @@ class PreparedParallelDraftRound:
                 and unary is not None and shortlist_ids is not None and selector_features is not None
                 and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
             )
+            fused_lattice = (
+                not fused_walk and block_state is not None and bool(proposals) and self.markov is None
+                and self.shortlisted_selector is not None
+                and shortlist_ids is not None
+                and isinstance(selector_features, tuple) and len(selector_features) == 3
+                and isinstance(selector_features[0], torch.Tensor) and selector_features[0].ndim == 4
+                and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
+            )
             if fused_walk:
                 sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
                 step_features = None if selector_features is None else selector_features[:, sl]
@@ -1093,8 +1103,20 @@ class PreparedParallelDraftRound:
                 )
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
+            if fused_lattice:
+                sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
+                step_scores = selector_features[0]
+                step_ids = shortlist_ids[:, sl]
+                lattice_args = (
+                    step_scores, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+                fused_lattice = can_fused_lattice_draft_walk(*lattice_args)
             if fused_walk:
                 fused_selector_draft_walk(*walk_args, **walk_kwargs)
+            elif fused_lattice:
+                fused_lattice_draft_walk(*lattice_args)
             else:
                 for i, sampler in enumerate(proposals):
                     position = i + o.logit_offset

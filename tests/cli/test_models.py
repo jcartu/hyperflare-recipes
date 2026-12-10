@@ -153,9 +153,11 @@ def test_cached_requires_the_index_and_every_tensor_file(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": model.checkpoint.stored_bytes},
         "weight_map": {"a": "tensors/one.safetensors", "b": "tensors/two.safetensors"}}))
-    (snapshot / "tensors/one.safetensors").touch()
+    (snapshot / "tensors/one.safetensors").write_bytes(b"shard")
     assert not model.cached(tmp_path)
     (snapshot / "tensors/two.safetensors").touch()
+    assert not model.cached(tmp_path)
+    (snapshot / "tensors/two.safetensors").write_bytes(b"shard")
     assert model.cached(tmp_path)
     model.verify(tmp_path)
 
@@ -166,7 +168,7 @@ def cache_checkpoint(snapshot, checkpoint):
         "metadata": {"total_size": checkpoint.stored_bytes},
         "weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}))
     for name in ("one.safetensors", "two.safetensors"):
-        (snapshot / name).touch()
+        (snapshot / name).write_bytes(b"shard")
 
 
 @pytest.mark.parametrize("exact_state", ["absent", "partial", "complete"])
@@ -236,7 +238,7 @@ def test_named_checkpoint_allows_different_export_size(tmp_path):
 def test_local_export_requires_valid_size(tmp_path, size):
     (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen4ExpForConditionalGeneration"]}))
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": size}}))
-    with pytest.raises(UsageError, match="invalid safetensors total_size"):
+    with pytest.raises(UsageError, match="index total_size is invalid"):
         resolve(str(tmp_path)).verify(HUB)
 
 

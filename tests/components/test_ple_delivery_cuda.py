@@ -12,7 +12,7 @@ import pytest
 import torch
 from b12x.preparation import PreparationSession
 from b12x.sequence import ple_embedding
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from b12x.sequence.ple_embedding.reference import lookup as reference
 from b12x.sequence.ple_hash.reference import ple_hash_packed_reference
 from cuda.bindings import driver

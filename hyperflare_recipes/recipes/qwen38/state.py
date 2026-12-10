@@ -127,8 +127,8 @@ class HybridStatePool(StateStorage):
 
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
-                 storage=None, backed_slots: int | None = None, draft_config=None,
-                 geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
+                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -141,12 +141,22 @@ class HybridStatePool(StateStorage):
             draft_config=draft_config, geometry=geometry,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
-            storage.device_allocate("continuations", (slots, layout.row_bytes), torch.uint8, group="STATE_ROWS",
-                                    maximum=torch.cuda.mem_get_info(device)[1] // layout.row_bytes, units=backed_slots))
+            storage.device_allocate(
+                "continuations",
+                (slots, layout.row_bytes),
+                torch.uint8,
+                group="STATE_ROWS",
+                maximum=(
+                    torch.cuda.mem_get_info(device)[1] // layout.row_bytes
+                    if maximum_rows is None
+                    else maximum_rows
+                ),
+                units=backed_slots,
+            ))
 
         reserved = backing
         if storage is not None:
-            from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+            from ignition.preparation.storage_views import tensor_from_pointer as _tensor_from_pointer
 
             region = next(region for region in storage.dynamic_regions if region.address == backing.data_ptr())
             reserved = _tensor_from_pointer(region.address, shape=(region.maximum, layout.row_bytes),

@@ -125,3 +125,77 @@ def test_checkpoint_latent_moe(tokens, schedule, tmp_path):
             torch.testing.assert_close(actual[:live], complete[:live], rtol=.01, atol=.001)
             assert torch.all(ids_readback[live:] == -1)
             assert torch.count_nonzero(weights_readback[live:]) == 0
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 128])
+@torch.no_grad()
+def test_mock_nrv2_latent_moe_capture_and_inactive_rows(tokens, tmp_path):
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.compile_pool import CompilePool
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.nemotron_h.moe import PreparedLatentMoE
+    from hyperflare_recipes.recipes.nemotron_h.weights import NemotronWeightLoader
+
+    path = Path(os.environ.get("FLARE_NEMOTRON_CHECKPOINT",
+        "/data/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB"))
+    if not path.is_dir():
+        pytest.skip("set FLARE_NEMOTRON_CHECKPOINT to the Bolt checkpoint")
+    manifest = inspect_indexed_checkpoint(path)
+    with NemotronWeightLoader(manifest, "cuda:0", shard=TensorParallelShard(0, 1),
+                              prefixes=("language_model.backbone.layers.1.",),
+                              nrv2_mock_mode="hybrid") as loader:
+        weights, config = loader.load_layer(1), loader.config
+    assert weights["shared_up"].codec == "nrv2"
+    assert weights["shared_down"].codec == "nrv2"
+    assert weights["experts"].plan.source.format.value == "nrv2"
+    assert weights["experts"].plan.activation.a16_max_tokens == 64
+    torch.manual_seed(97)
+    source = torch.randn((tokens, config.hidden), device="cuda", dtype=torch.bfloat16) * .2
+    staged = torch.empty_like(source)
+    count = torch.tensor([tokens], device="cuda", dtype=torch.int32)
+    with PreparationSession(device="cuda:0", autotune=False) as session:
+        arena = ScratchArena("cuda:0", overlap=tokens <= 64)
+        block = PreparedLatentMoE(weights, staged, config, 1, session=session, name="moe_nrv2",
+                                 workspace=arena, num_valid_tokens=count)
+        expected_expert_mode = "w4a16" if tokens <= 64 else "nvfp4"
+        assert block.experts.plan.query.quant_mode == expected_expert_mode
+        assert block.experts.plan.query.deterministic_output is (tokens >= 128)
+        assert block.shared.up_projection.activation_mode == ("quantized" if tokens >= 128 else "auto")
+        block.functional(session=session)
+        arena.finalize()
+        metadata = SimpleNamespace(live_counts=count)
+        ids_readback = torch.empty((tokens, 9), device="cuda", dtype=torch.int32)
+        weights_readback = torch.empty((tokens, 9), device="cuda", dtype=torch.float32)
+        block.router = RouterReadback(block.router, ids_readback, weights_readback)
+        actual = torch.empty_like(source)
+        operation = partial(_forward_with_reuse, block, source, staged, arena, actual, metadata)
+        artifact_path = tmp_path / f"moe_nrv2_{tokens}.bin"
+        with CompilePool(source.device) as compiler:
+            compiler.submit(operation, artifact_path).result()
+        with artifact_path.open("rb") as file:
+            artifact = torch.compiler.load_compiled_function(file)
+        forward = lambda: artifact(operation)
+        forward()
+        session.freeze()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            forward()
+        gc.collect()
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+        assert torch.isfinite(actual).all()
+        complete = actual.clone()
+        for live in (tokens // 2, 0, tokens):
+            count.fill_(live)
+            graph.replay()
+            torch.cuda.synchronize()
+            if live:
+                torch.testing.assert_close(actual[:live], complete[:live], rtol=.01, atol=.001)
+            assert torch.all(ids_readback[live:] == -1)
+            assert torch.count_nonzero(weights_readback[live:]) == 0

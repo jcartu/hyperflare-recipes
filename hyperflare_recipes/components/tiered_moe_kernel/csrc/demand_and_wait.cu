@@ -113,6 +113,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         : T_cap;
 
     const bool live = (dir_meta[0] > 0);
+    const int s_cap = min(S_active, MAX_STAGING_SLOTS);
     if (!live) {
         const int total_rk = T_cap * top_k;
         for (int i = tid; i < total_rk; i += 256) {
@@ -127,12 +128,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 out_weights[i] = 0.0f;
             }
         }
+        for (int u = tid; u < s_cap; u += 256) {
+            active_expert_ids[u] = -1;
+        }
         if (tid == 0) *active_count_out = 0;
         return;
     }
 
     const bool full_res = (dir_meta[12] != 0);
-    const int s_cap = min(S_active, MAX_STAGING_SLOTS);
 
     // Zero-SMEM, single-warp fast path for 100%-resident single-token decode:
     // avoids SMEM clearing, block barriers, step_clock global writes, and PCIe reads.
@@ -160,8 +163,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             out_local_ids[tid] = direct_p8_mode ? -1 : 0;
             out_weights[tid] = 0.0f;
         }
+        const int U_fast = __popc(uniq_mask);
+        for (int pos = U_fast + tid; pos < s_cap; pos += 32) {
+            active_expert_ids[pos] = -1;
+        }
         if (tid == 0) {
-            *active_count_out = __popc(uniq_mask);
+            *active_count_out = U_fast;
         }
         return;
     }
@@ -282,6 +289,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     const int U = s_U;
+    for (int u = U + tid; u < s_cap; u += 256) {
+        active_expert_ids[u] = -1;
+    }
     if (U == 0) return;
 
     // Fast path for 100%-resident VRAM: avoid PCIe ControlHeader reads completely.
@@ -508,6 +518,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     if (r_inf >= rbase && r_inf < rbase + rcap) {
                         s_rscore[r_inf - rbase] = UINT64_MAX;
                     }
+                } else {
+                    if (ram_owner[r_inf] == e) ram_owner[r_inf] = -1;
+                    if (ram_slot_comp[r_inf] == ram_inflight_comp[idx]) {
+                        ram_slot_comp[r_inf] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[r_inf] = 0;
+                    }
+                    ram_inflight_slot[idx] = -1;
+                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
                 }
             }
             s_need_ram = (tile_start < 0 && rr_cap > 0 && (use_excl_d2h || (ram_slot[idx] < 0 && ram_inflight_slot[idx] < 0))) ? 1 : 0;
@@ -2285,6 +2303,149 @@ void tiered_moe_wait_and_bind_p8(
             layer, E, atoms_per_expert, hidden_size, enable_ram_writeback,
             comp_slot_expected);
     }
+}
+
+// Mask active_expert_ids to [0 .. U-1] with valid transfers (gather_src_slots[u] >= 0),
+// writing -1 for inactive or failed slots so CSF expansion skips them.
+__global__ void tiered_moe_mask_csf_active_ids_kernel(
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ active_expert_ids,
+    const int32_t* __restrict__ gather_src_slots,
+    int32_t* __restrict__ out_ids,
+    int32_t s_active
+) {
+    const int U = max(0, min(*active_count_ptr, s_active));
+    for (int u = threadIdx.x; u < s_active; u += blockDim.x) {
+        out_ids[u] = (u < U && gather_src_slots[u] >= 0) ? active_expert_ids[u] : -1;
+    }
+}
+
+// Coalesced uint4 gather of expanded CSF block scales for only the U active slots.
+// Failed transfer slots (gather_src_slots[u] < 0) are zeroed to match tiered_moe_gather_kernel.
+__global__ void tiered_moe_gather_csf_scales_kernel(
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ active_expert_ids,
+    const int32_t* __restrict__ gather_src_slots,
+    const uint8_t* __restrict__ exp_w1s,
+    const uint8_t* __restrict__ exp_w2s,
+    uint8_t* __restrict__ stg_w1s,
+    uint8_t* __restrict__ stg_w2s,
+    int64_t b_w1s,
+    int64_t b_w2s,
+    int32_t num_experts,
+    int32_t s_active
+) {
+    const int U = max(0, min(*active_count_ptr, s_active));
+    if (U <= 0) return;
+
+    const int64_t v_w1s = b_w1s >> 4;
+    const int64_t v_w2s = b_w2s >> 4;
+    const uint4* src_w1s = reinterpret_cast<const uint4*>(exp_w1s);
+    const uint4* src_w2s = reinterpret_cast<const uint4*>(exp_w2s);
+    uint4* dst_w1s = reinterpret_cast<uint4*>(stg_w1s);
+    uint4* dst_w2s = reinterpret_cast<uint4*>(stg_w2s);
+
+    const int tiles_per_exp = max(1, (static_cast<int>(gridDim.x) + U - 1) / U);
+    const int total_tiles = U * tiles_per_exp;
+    const int64_t stride = static_cast<int64_t>(tiles_per_exp) * blockDim.x;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+        const int u = tile_id / tiles_per_exp;
+        const int sub = tile_id - u * tiles_per_exp;
+        const int64_t start = static_cast<int64_t>(sub) * blockDim.x + threadIdx.x;
+        const int32_t src_slot = gather_src_slots[u];
+        const int32_t e = (src_slot >= 0) ? active_expert_ids[u] : -1;
+        uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
+        uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
+        if (src_slot < 0 || e < 0 || e >= num_experts) {
+            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = zero4;
+            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = zero4;
+            continue;
+        }
+        const uint4* s1s = src_w1s + static_cast<int64_t>(e) * v_w1s;
+        for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = __ldg(s1s + i);
+        const uint4* s2s = src_w2s + static_cast<int64_t>(e) * v_w2s;
+        for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = __ldg(s2s + i);
+    }
+}
+
+void tiered_moe_mask_csf_active_ids(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor out_ids,
+    int s_active
+) {
+    TORCH_CHECK(s_active > 0, "tiered_moe_mask_csf_active_ids: s_active must be positive");
+    TORCH_CHECK(
+        active_count.is_cuda() && active_expert_ids.is_cuda() && gather_src_slots.is_cuda() && out_ids.is_cuda(),
+        "tiered_moe_mask_csf_active_ids: all tensors must be CUDA");
+    TORCH_CHECK(
+        active_count.is_contiguous() && active_expert_ids.is_contiguous()
+            && gather_src_slots.is_contiguous() && out_ids.is_contiguous(),
+        "tiered_moe_mask_csf_active_ids: all tensors must be contiguous");
+    TORCH_CHECK(
+        active_expert_ids.numel() >= s_active && gather_src_slots.numel() >= s_active && out_ids.numel() >= s_active,
+        "tiered_moe_mask_csf_active_ids: active buffers must cover s_active slots");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_mask_csf_active_ids_kernel<<<1, 256, 0, stream>>>(
+        active_count.data_ptr<int32_t>(),
+        active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        out_ids.data_ptr<int32_t>(),
+        s_active);
+}
+
+void tiered_moe_gather_csf_scales(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor exp_w1s,
+    torch::Tensor exp_w2s,
+    torch::Tensor stg_w1s,
+    torch::Tensor stg_w2s,
+    int num_experts,
+    int s_active
+) {
+    TORCH_CHECK(s_active > 0 && num_experts > 0, "tiered_moe_gather_csf_scales: s_active and num_experts must be positive");
+    TORCH_CHECK(
+        active_count.is_cuda() && active_expert_ids.is_cuda() && gather_src_slots.is_cuda()
+            && exp_w1s.is_cuda() && exp_w2s.is_cuda() && stg_w1s.is_cuda() && stg_w2s.is_cuda(),
+        "tiered_moe_gather_csf_scales: all tensors must be CUDA");
+    TORCH_CHECK(
+        active_count.is_contiguous() && active_expert_ids.is_contiguous() && gather_src_slots.is_contiguous()
+            && exp_w1s.is_contiguous() && exp_w2s.is_contiguous()
+            && stg_w1s.is_contiguous() && stg_w2s.is_contiguous(),
+        "tiered_moe_gather_csf_scales: all tensors must be contiguous");
+    TORCH_CHECK(
+        exp_w1s.size(0) == num_experts && exp_w2s.size(0) == num_experts,
+        "tiered_moe_gather_csf_scales: expansion scratch leading dim must match num_experts");
+    TORCH_CHECK(
+        stg_w1s.size(0) >= s_active && stg_w2s.size(0) >= s_active,
+        "tiered_moe_gather_csf_scales: staging scale buffers must cover s_active slots");
+    const int64_t b_w1s = exp_w1s[0].numel() * exp_w1s.element_size();
+    const int64_t b_w2s = exp_w2s[0].numel() * exp_w2s.element_size();
+    TORCH_CHECK(
+        b_w1s > 0 && b_w2s > 0 && (b_w1s % 16) == 0 && (b_w2s % 16) == 0,
+        "tiered_moe_gather_csf_scales: per-expert scale byte counts must be positive 16-byte multiples");
+    TORCH_CHECK(
+        stg_w1s[0].numel() * stg_w1s.element_size() == b_w1s
+            && stg_w2s[0].numel() * stg_w2s.element_size() == b_w2s,
+        "tiered_moe_gather_csf_scales: staging and expansion per-expert scale byte counts must match");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_gather_csf_scales_kernel<<<752, 256, 0, stream>>>(
+        active_count.data_ptr<int32_t>(),
+        active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        reinterpret_cast<const uint8_t*>(exp_w1s.data_ptr()),
+        reinterpret_cast<const uint8_t*>(exp_w2s.data_ptr()),
+        reinterpret_cast<uint8_t*>(stg_w1s.data_ptr()),
+        reinterpret_cast<uint8_t*>(stg_w2s.data_ptr()),
+        b_w1s,
+        b_w2s,
+        num_experts,
+        s_active);
 }
 
 }  // namespace tiered_moe

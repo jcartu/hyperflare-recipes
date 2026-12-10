@@ -473,7 +473,7 @@ class PreparedDraft:
                  shortlist_only=False, shortlist_runtime=None,
                  logit_slice: tuple[int, int] | None = None,
                  selector_softcap_mode="before_correction", valid_vocabulary=None,
-                 embedding_norm_weight=None):
+                 embedding_norm_weight=None, head_activation_mode="a16"):
         if selector_softcap_mode not in ("before_correction", "after_correction"):
             raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
         rows = metadata.starts.numel()
@@ -544,7 +544,7 @@ class PreparedDraft:
                 raise ValueError("distributed DFlash2 shortlist selection requires shortlist_runtime")
             self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_local_logits,
                 runtime=None, coordinator=coordinator, session=session, name=name + ".head",
-                activation_mode="a16", workspace=workspace, gather=False).functional(session=session)
+                activation_mode=head_activation_mode, workspace=workspace, gather=False).functional(session=session)
             self.vocab_offset = persistent_copy(torch.tensor(
                 weights.shard.rank * scratch.local_vocabulary_size, dtype=torch.int32, device=embedding.device))
             if self.world_size > 1:
@@ -561,7 +561,7 @@ class PreparedDraft:
         else:
             self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_gathered_logits,
                 runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
-                activation_mode="a16", workspace=workspace).functional(session=session)
+                activation_mode=head_activation_mode, workspace=workspace).functional(session=session)
             self.vocab_offset = None
             self.shortlist_cols = 0
             self.shortlist_gather = None
