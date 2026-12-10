@@ -660,7 +660,7 @@ class PLETable:
 
     @classmethod
     def load(cls, manifest, device, *, tokens, progress=None, host_allocator=None):
-        from b12x.sequence import MappedHostAllocation
+        from ignition.preparation.storage_views import MappedHostAllocation
         from ignition.preparation.runtime_core import FileSource
         from ignition.preparation.persistent import persistent_empty
         from .checkpoint import is_compressed_tensors_quantization
@@ -1115,6 +1115,82 @@ class PreparedPLE:
                     H=self.hidden_size,
                     enable_fp_fusion=False,
                 )
+
+    def prepare_residual_down_mix(self, layer1_hc) -> bool:
+        """Warm up fused PLE residual combine + factored layer-1 down projection + MXFP8 gate."""
+        from .hyperconnection import supports_sm121_hc_mxfp8_layer01
+        from hyperflare_recipes.components.hyperconnection_combine import (
+            warmup_ple_combine_down_no_norm,
+        )
+        from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
+
+        if (
+            not self._fused_triton
+            or self.scratch is None
+            or not supports_sm121_hc_mxfp8_layer01(
+                self.tokens, self.hidden_size, layer1_hc.lowrank, self.device
+            )
+            or layer1_hc.injection is None
+            or not isinstance(layer1_hc.gate, PreparedHyperconnectionGate)
+            or not layer1_hc.gate.outputs_mxfp8
+            or layer1_hc.down.weight.ndim != 2
+            or layer1_hc.down.weight.shape[0] < 260
+            or layer1_hc.down.weight.shape[1] != 4 * self.hidden_size
+            or layer1_hc.down.weight.dtype != torch.bfloat16
+            or not layer1_hc.down.weight.is_contiguous()
+        ):
+            self._ple_down_spec = None
+            return False
+        self._ple_down_spec = warmup_ple_combine_down_no_norm(
+            self.tokens,
+            self.hidden_size,
+            layer1_hc.norm_gain,
+            layer1_hc.down.weight,
+            eps=layer1_hc.eps,
+            device=self.device,
+        )
+        return True
+
+    @property
+    def has_residual_down_mix(self) -> bool:
+        return getattr(self, "_ple_down_spec", None) is not None
+
+    def add_to_residual_and_mix(self, residual: torch.Tensor, metadata, partitions, layer1_hc):
+        from hyperflare_recipes.components.hyperconnection_combine import launch_ple_combine_down_no_norm
+
+        embedding = self.embedding_lookup(residual, metadata)
+        key_raw = self.key_projection(embedding)
+        value = self.value_projection(embedding)
+        src_flat = residual.view(self.tokens, self.residual_width)
+        sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=residual.device)
+        normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
+        torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
+            key_raw,
+            value,
+            src_flat,
+            self._w_key,
+            self._w_query,
+            self._w_conv,
+            metadata.query_start_loc,
+            metadata.convolution_slots,
+            metadata.num_seqs,
+            metadata.num_tokens,
+            sig_gate,
+            normalized,
+            **self._gate_options,
+        )
+        convolved = self._run_convolve(normalized, metadata, partitions)
+        out, inv_rms, bottleneck, next_inj = launch_ple_combine_down_no_norm(
+            src_flat,
+            convolved,
+            value,
+            sig_gate,
+            layer1_hc.norm_gain,
+            layer1_hc.down.weight,
+            spec=self._ple_down_spec,
+        )
+        mixed, encoded = layer1_hc.gate.call_from_combined_mxfp8(bottleneck, out, inv_rms, layer1_hc.norm_gain)
+        return out, mixed, encoded, next_inj
 
     def prepare_residual_norm(self, norm_gain: torch.Tensor, *, eps: float) -> None:
         """Warm up fused residual addition + following layer grouped RMSNorm."""

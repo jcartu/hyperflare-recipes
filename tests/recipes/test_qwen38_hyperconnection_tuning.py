@@ -354,7 +354,7 @@ def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
     with pytest.raises(ValueError, match="shared_gate"):
         launch_combine_norm(
             state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
-            shared_projected=shared_proj, shared_gate=noncontig_gate,
+            shared_projected=shared_proj, shared_gate=shared_gate[: tokens - 1],
         )
 
     spec_plain = (cn_grid, {"FUSE_MLP": False}, (1, 1, 1), {}, 324, tokens)

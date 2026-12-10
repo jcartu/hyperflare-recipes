@@ -51,7 +51,7 @@ class PreparedLoopLayer(PreparedLayer):
         del source, routes, mode, session, workspace, name, example
         return PreparedSiTUExperts(weights.experts, tokens=tokens, top_k=self.text.experts_per_token)
 
-    def forward(self, state, metadata, cross_pass=None):
+    def forward(self, state, metadata, cross_pass=None, verify_batch=None):
         t, m = self.text, metadata
         if cross_pass is None:
             streams = (tuple(norm(state.partial) for norm in self.input_norms) if self.input_mix is None
@@ -81,14 +81,13 @@ class PreparedLoopLayer(PreparedLayer):
             else:
                 streams = tuple(gate(dest, n0, n1, probs)
                                 for gate, dest in zip(self.gates[:3], dests, strict=True))
-        _, attention_partial, attention_values = self.attention.attend(streams, m)
+        _, attention_partial, attention_values = self.attention.attend(streams, m, verify_batch=verify_batch)
         attention_raw = self._reduce_hidden(attention_partial)
         fused_decode = self.mode == "decode" and attention_raw.shape[0] == m.state_rows.numel()
-        if fused_decode:
-            attention = self.attention_convolution.forward_and_commit(attention_raw, m)
-            attention_previous = None
-        else:
-            attention, attention_previous = self.attention_convolution(attention_raw, m)
+        attention, attention_previous = self._apply_hidden_conv(
+            self.attention_convolution, attention_raw, m,
+            fused_decode=fused_decode, verify_batch=verify_batch, slot_offset=0,
+        )
         sources = (*state.blocks, state.partial, attention) if self.layer % t.residual_block == 0 else (*state.blocks, state.partial)
         options = {} if self.layer % t.residual_block == 0 else dict(addend=attention)
         if cross_pass is None:
@@ -96,28 +95,10 @@ class PreparedLoopLayer(PreparedLayer):
         else:
             n0, n1, probs = cross_pass
             mlp_input = self.gates[3](self.mlp_mix.mix(sources, **options)[0], n0, n1, probs)
-        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
-        expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
-        mlp_raw = self._reduce_hidden(expert_partial)
-        if self.layer % t.residual_block == 0:
-            if fused_decode:
-                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=attention)
-                mlp_previous = None
-            else:
-                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=attention)
-            state = ResidualState((*state.blocks, state.partial), next_partial)
-        else:
-            if fused_decode:
-                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=state.partial, addend1=attention)
-                mlp_previous = None
-            else:
-                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=state.partial, addend1=attention)
-            state = ResidualState(state.blocks, next_partial)
-        if not fused_decode and self.mode != "verify":
-            self.attention_convolution.commit(attention_previous, attention_raw, m)
-            self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
-        records = (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
-        return state, records
+        return self._finish_mlp_layer(
+            state, mlp_input, attention, attention_raw, attention_previous, attention_values, m,
+            fused_decode=fused_decode, verify_batch=verify_batch,
+        )
 
 
 class PreparedLoopDecoder(PreparedDecoder):
@@ -202,6 +183,7 @@ class PreparedLoopDecoder(PreparedDecoder):
                 eps=text.eps, session=session, name=name + ".output_mix", examples=examples)
             if self.need_output else None
         )
+        self._verify_batch = self._init_batched_verify_commit(pool, text, metadata, tokens, device, examples)
 
     def __call__(self, metadata):
         w, t, m = self.weights, self.weights.config.text, metadata
@@ -219,6 +201,7 @@ class PreparedLoopDecoder(PreparedDecoder):
         state, records, taps = ResidualState((), hidden), [], []
         capture = self.context_capture.begin(m) if self.context_capture is not None else None
         dflash_taps = () if self.context_capture is None else w.config.draft.target_layers
+        slabs = self._alloc_verify_slabs(hidden.device)
         prelude = cross_pass = None
         for visit, (layer, (index, pass_index)) in enumerate(zip(self.layers, self.visits, strict=True)):
             if t.loop is not None and index == t.loop.core_start:
@@ -233,12 +216,17 @@ class PreparedLoopDecoder(PreparedDecoder):
                     self.context_capture(capture, state.partial, dflash_taps.index(visit) * t.hidden)
             elif w.draft is not None and visit in w.config.draft.taps:
                 taps.append(state.partial)
-            state, record = layer(state, m, cross_pass if pass_index > 0 else None)
-            if self.mode == "verify":
-                records.append(record)
-            del record
+            if slabs is not None:
+                vbatch = slabs.for_layer(visit, self._verify_batch.local_indices[visit])
+                state, _ = layer(state, m, cross_pass if pass_index > 0 else None, verify_batch=vbatch)
+            else:
+                state, record = layer(state, m, cross_pass if pass_index > 0 else None)
+                if self.mode == "verify":
+                    records.append(record)
+                del record
+        commit_records = slabs if slabs is not None else tuple(records)
         if not self.need_output:
-            return None, None, None, tuple(records)
+            return None, None, None, commit_records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
         if self.context_capture is not None:
             final_tap = len(self.visits)
@@ -250,10 +238,10 @@ class PreparedLoopDecoder(PreparedDecoder):
                 taps.append(normalized)
             auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
-            return None, None, auxiliary, tuple(records)
+            return None, None, auxiliary, commit_records
         if self.compact_logits:
             local = self.logits(normalized)
-            return normalized, local, auxiliary, tuple(records)
+            return normalized, local, auxiliary, commit_records
         sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         if self.vocabulary_parallel:
@@ -262,4 +250,4 @@ class PreparedLoopDecoder(PreparedDecoder):
             logits = local[:, :t.valid_vocabulary].contiguous()
         else:
             logits = self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
-        return sampled_hidden, logits, auxiliary, tuple(records)
+        return sampled_hidden, logits, auxiliary, commit_records

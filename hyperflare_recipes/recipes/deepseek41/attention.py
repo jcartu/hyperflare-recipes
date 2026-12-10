@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
+from b12x.gemm import wo_projection
 from b12x.quantization import mla_norm_mxfp8, mxfp8
 import triton
 import triton.language as tl
@@ -16,7 +17,11 @@ from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
-from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter, PreparedCompressedMLA
+from hyperflare_recipes.components.compressed_mla import (
+    PreparedCompressedCacheWriter,
+    PreparedCompressedMLA,
+    supports_fused_mxfp8_wo,
+)
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.dense_epilogues import (
     register_dense_gemm_rope,
@@ -710,12 +715,30 @@ def _should_use_request_page_table(
     )
 
 
+def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
+    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+    return (
+        mode == "prefill"
+        and mla_tokens > 32
+        and heads % 8 == 0
+        and angles is not None
+        and angles.split
+        and isinstance(output_weight, wo_projection.Weights)
+        and output_weight.group_width % 512 == 0
+        and output_weight.groups * (output_weight.group_width // 512) == heads
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+        and supports_fused_mxfp8_wo()
+    )
+
+
 class PreparedAttention:
     q_b_fused_rope = False
     q_b_dense_rope = False
     index_query_fused_rope = False
     index_query_dense_rope = False
     use_request_page_table = False
+    fused_mxfp8_wo = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -846,8 +869,7 @@ class PreparedAttention:
         if self.row_shard_attention:
             query_buf = declaration_tensor(
                 examples, "row_shard.attn_query", (prefix_tokens, num_heads, head_dim), torch.bfloat16, device)
-            attended_buf = declaration_tensor(
-                examples, "row_shard.attn_attended", (mla_tokens, num_heads, head_dim), torch.bfloat16, device)
+            attended_buf = None
         elif sharded:
             rep = replicated_weights if replicated_weights is not None else weights
             if (not isinstance(rep, Mapping)
@@ -864,6 +886,28 @@ class PreparedAttention:
             sink_weight = weights["sink"]
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
+        local_heads = int(query_buf.shape[1])
+        self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=mla_tokens, heads=local_heads,
+            output_weight=output_weight, angles=self.angles, device=device,
+        )
+        attended_mxfp8_bases = None
+        if self.fused_mxfp8_wo:
+            val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(
+                mla_tokens, output_weight.groups, output_weight.group_width)
+            prefix = "row_shard.attn_attended_mxfp8" if self.row_shard_attention else "attn.attended_mxfp8"
+            def alloc_mxfp8(suffix, shape, dtype):
+                if examples is not None:
+                    return declaration_tensor(examples, prefix + suffix, shape, dtype, device)
+                return torch.zeros(shape, dtype=dtype, device=device)
+            attended_mxfp8_bases = (
+                alloc_mxfp8(".values", val_shape, torch.float8_e4m3fn),
+                alloc_mxfp8(".scale_rows", sr_shape, torch.uint8),
+                alloc_mxfp8(".scale_mma", sm_shape, torch.uint8),
+            )
+        elif self.row_shard_attention:
+            attended_buf = declaration_tensor(
+                examples, "row_shard.attn_attended", (mla_tokens, num_heads, head_dim), torch.bfloat16, device)
         use_b12x_mxfp8 = not sm103_projection.is_sm103(device)
         paired_mxfp8 = use_b12x_mxfp8 and all(
             isinstance(getattr(w, "weight", None), mxfp8.MXFP8Rows)
@@ -930,6 +974,11 @@ class PreparedAttention:
             self.output_projection = PreparedBF16GroupedOutputProjection(
                 attended_buf, output_weight, scratch.output[:mla_tokens],
                 session=session, name=name + ".output", angles=self.angles)
+        elif self.fused_mxfp8_wo:
+            self.output_projection = PreparedGroupedOutputProjection(
+                attended_mxfp8_bases, output_weight, scratch.output[:mla_tokens],
+                session=session, name=name + ".output", workspace=workspace,
+                prequantized=True)
         else:
             self.output_projection = PreparedGroupedOutputProjection(
                 attended_buf, output_weight, scratch.output[:mla_tokens],
@@ -1021,9 +1070,19 @@ class PreparedAttention:
             indexed_indices=scratch.selected[:mla_tokens], indexed_lengths=self.index_lengths[:mla_tokens],
             page_table=self.page_table[:mla_tokens],
             indexed_page_size=128 // (1 if self.dfly_indexed else self.ratio)))
+        mla_fused_kwargs = (
+            dict(
+                mxfp8_wo_bases=attended_mxfp8_bases,
+                positions=self.token_offsets[:mla_tokens],
+                cos_sin_cache=self.angles.values[:mla_tokens],
+                mxfp8_heads_per_group=output_weight.group_width // 512,
+            )
+            if self.fused_mxfp8_wo
+            else {}
+        )
         self.attention = PreparedCompressedMLA(query_buf[:mla_tokens], self.window_cache,
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
-            attended_buf,
+            None if self.fused_mxfp8_wo else attended_buf,
             window_page_size=self.window_page_size,
             # Speculative rows use explicit indices into staged caches. Their
             # prepared row bound belongs to the decode contract, including
@@ -1031,7 +1090,7 @@ class PreparedAttention:
             mode="decode" if mode in ("decode", "verify", "draft") else "extend",
             decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
             session=session, name=f"{name}.attention",
-            workspace=workspace, compute_mode=mla_compute_mode, **indexed)
+            workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
         self.concurrent_query = None
         overlap_indexer = False
         if (mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
@@ -1281,6 +1340,24 @@ class PreparedAttention:
             iq_sh = iw_sh = None
         return query, kv_pack_sh, iq_sh, iw_sh, layer_angles
 
+    def _attend_and_project(self, query, window_indices, window_lengths, *,
+                            indexed_indices, indexed_lengths, page_table, window,
+                            positions, layer_angles):
+        if self.fused_mxfp8_wo:
+            attended = self.attention(
+                query, window_indices, window_lengths,
+                indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,
+                page_table=page_table, window=window,
+                positions=positions, cos_sin_cache=layer_angles,
+            )
+            return attended, self.output_projection(attended)
+        attended = self.attention(
+            query, window_indices, window_lengths,
+            indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,
+            page_table=page_table, window=window,
+        )
+        return attended, self.output_projection(attended, positions=positions, cos_sin_cache=layer_angles)
+
     def run_shard_mla_wo(self, query_shard, window_values_full, metadata, selection, *,
                          indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA + Wo."""
@@ -1319,15 +1396,16 @@ class PreparedAttention:
             )
         else:
             idx_sel = idx_len = pt_sh = None
-        attended = self.attention(
+        _, output = self._attend_and_project(
             query_shard, win_idx, win_len,
             indexed_indices=idx_sel,
             indexed_lengths=idx_len,
             page_table=pt_sh,
             window=window_cache,
+            positions=self.token_offsets[:self.shard_tokens],
+            layer_angles=layer_angles,
         )
-        return self.output_projection(
-            attended, positions=self.token_offsets[:self.shard_tokens], cos_sin_cache=layer_angles)
+        return output
 
     def run_shard_mla_wo_source(self, query_shard, kv_pack_full, iq_sh, iw_sh, metadata, selection, *,
                                 indices, window_cache, half_idx, shard_rows, layer_angles,
@@ -1419,11 +1497,16 @@ class PreparedAttention:
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
         selected, _, _ = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
-        attended = self.attention(query, indices.window_indices[sl], indices.window_lengths[sl],
+        _, output = self._attend_and_project(
+            query, indices.window_indices[sl], indices.window_lengths[sl],
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-            page_table=m.token_page_table[sl] if self.ratio else None, window=window_cache)
-        return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles)
+            page_table=m.token_page_table[sl] if self.ratio else None,
+            window=window_cache,
+            positions=self.token_offsets[:h],
+            layer_angles=layer_angles,
+        )
+        return output
 
     def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
@@ -1491,11 +1574,16 @@ class PreparedAttention:
         selected, _, _ = selection
         h = self.half_tokens
         sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
-        attended = self.attention(query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+        _, output = self._attend_and_project(
+            query[sl], indices.window_indices[sl], indices.window_lengths[sl],
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-            page_table=metadata.token_page_table[sl] if self.ratio else None, window=window_cache)
-        return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
+            page_table=metadata.token_page_table[sl] if self.ratio else None,
+            window=window_cache,
+            positions=self.token_offsets[:h],
+            layer_angles=layer_angles[sl],
+        )
+        return output
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  shard_inputs=None, qkv_encoded_bases=None):
@@ -1673,16 +1761,15 @@ class PreparedAttention:
                 dependency = selected
         if self.concurrent_query is not None:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
-        if self.dfly_indexed:
-            attended = self.attention(query, window_indices, window_lengths,
-                indexed_indices=selected, indexed_lengths=candidates,
-                page_table=page_table, window=window_cache)
-        else:
-            attended = self.attention(query, window_indices, window_lengths,
-                indexed_indices=selected if self.ratio else None,
-                indexed_lengths=index_lengths if self.ratio else None,
-                page_table=page_table if self.ratio else None, window=window_cache)
-        output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
+        attended, output = self._attend_and_project(
+            query, window_indices, window_lengths,
+            indexed_indices=selected if (self.dfly_indexed or self.ratio) else None,
+            indexed_lengths=candidates if self.dfly_indexed else (index_lengths if self.ratio else None),
+            page_table=page_table if (self.dfly_indexed or self.ratio) else None,
+            window=window_cache,
+            positions=self.token_offsets,
+            layer_angles=layer_angles,
+        )
         record = window_cache, records
         if self.mode == "prefill":
             self.commit(m.lengths, record, m)

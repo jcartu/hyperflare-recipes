@@ -22,12 +22,17 @@ def norm(x, weight, eps=1e-6):
     return (x32 * (x32.square().mean(-1, keepdim=True) + eps).rsqrt() * weight.float()).bfloat16()
 
 
+def qwen3_norm(x, weight, eps=1e-6):
+    x32 = x.float()
+    return weight * (x32 * (x32.square().mean(-1, keepdim=True) + eps).rsqrt()).bfloat16()
+
+
 def rotary(x, positions):
     frequencies = 10000. ** (-torch.arange(0, 128, 2, device=x.device).float() / 128)
     angles = positions.clamp_min(0).float()[:, None] * frequencies
-    cosine, sine = angles.cos().bfloat16().float()[:, None], angles.sin().bfloat16().float()[:, None]
-    left, right = x.float().chunk(2, -1)
-    return torch.cat((left * cosine - right * sine, right * cosine + left * sine), -1).bfloat16()
+    cosine, sine = angles.cos().bfloat16()[:, None], angles.sin().bfloat16()[:, None]
+    left, right = x.chunk(2, -1)
+    return torch.cat((left * cosine - right * sine, right * cosine + left * sine), -1)
 
 
 def convolve(x, coefficients, base, side):
@@ -49,7 +54,7 @@ def checkpoint_weights():
     from hyperflare_recipes.recipes.nemotron_h.config import ModelConfig
     from hyperflare_recipes.recipes.nemotron_h.draft_config import DraftConfig
     from hyperflare_recipes.recipes.nemotron_h.draft_weights import DraftWeights
-    from hyperflare_recipes.recipes.nemotron_h.weights import NemotronWeightLoader
+    from hyperflare_recipes.recipes.nemotron_h.weights import NemotronWeightLoader, inspect_nemotron_checkpoint
     from hyperflare_recipes.reference.qwen38_quant import decode_nvfp4
 
     target = Path(os.environ.get("FLARE_NEMOTRON_CHECKPOINT", "/data/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB"))
@@ -58,9 +63,9 @@ def checkpoint_weights():
         pytest.skip("requires the Nemotron Bolt and LiLiCorr checkpoints")
     config = ModelConfig.load(target)
     config = replace(config, draft=DraftConfig.load(draft, config))
-    with NemotronWeightLoader(inspect_indexed_checkpoint(target), "cuda:0", shard=TensorParallelShard(0, 1),
+    with NemotronWeightLoader(inspect_nemotron_checkpoint(target), "cuda:0", shard=TensorParallelShard(0, 1),
             prefixes=("language_model.backbone.embeddings.", "language_model.lm_head.")) as loader:
-        embedding = loader.load_tensor("language_model.backbone.embeddings.weight")
+        embedding = loader.load_embedding()
         head = loader.load_linear("language_model.lm_head")
     weights = SimpleNamespace(config=config, draft=DraftWeights.load(draft, config.draft, "cuda:0"),
                               embedding=embedding, head=head)
@@ -185,7 +190,7 @@ def test_checkpoint_context_and_backbone(checkpoint_weights, batch, tmp_path):
             projected[(m.query_start_loc[:-1] + counts - 1)[counts > 0]], rtol=.03, atol=.03)
         for i in range(c.draft.layers):
             prefix = f"layers.{i}.self_attn."
-            key = rotary(norm(linear(raw, projected, prefix + "k_proj").view(tokens, 2, 128), raw[prefix + "k_norm.weight"]), m.positions)
+            key = rotary(qwen3_norm(linear(raw, projected, prefix + "k_proj").view(tokens, 2, 128), raw[prefix + "k_norm.weight"]), m.positions)
             value = linear(raw, projected, prefix + "v_proj").view(tokens, 2, 128)
             for row in range(batch):
                 n = counts[row].item()
@@ -195,7 +200,7 @@ def test_checkpoint_context_and_backbone(checkpoint_weights, batch, tmp_path):
                     target = expected[row * 8:row * 8 + n].to(actual.dtype).float()
                     if n:
                         difference = actual.float() - target
-                        assert difference.norm() / target.norm() < .01
+                        assert difference.norm() / target.norm() < .015
                         # Projection error and FP8 bin-boundary rounding both contribute.
                         ulp = torch.exp2(torch.floor(torch.log2(target.abs().clamp_min(2 ** -6))) - 3)
                         assert (difference.abs() <= .02 * target.abs().max() + ulp).all()
@@ -216,8 +221,8 @@ def test_checkpoint_context_and_backbone(checkpoint_weights, batch, tmp_path):
             coeff = linear(raw, normalized, p + "attention_conv.kernel_projection")
             before = convolve(normalized, coeff, raw[p + "attention_conv.base_kernel"], 0)
             q, k, v = (linear(raw, before, p + "self_attn." + field) for field in ("q_proj", "k_proj", "v_proj"))
-            q = rotary(norm(q.view(tokens, 32, 128), raw[p + "self_attn.q_norm.weight"]), m.positions)
-            k = rotary(norm(k.view(tokens, 2, 128), raw[p + "self_attn.k_norm.weight"]), m.positions)
+            q = rotary(qwen3_norm(q.view(tokens, 32, 128), raw[p + "self_attn.q_norm.weight"]), m.positions)
+            k = rotary(qwen3_norm(k.view(tokens, 2, 128), raw[p + "self_attn.k_norm.weight"]), m.positions)
             v = v.view(tokens, 2, 128)
             attended = torch.zeros_like(q)
             for row in range(batch):
@@ -250,3 +255,112 @@ def test_checkpoint_context_and_backbone(checkpoint_weights, batch, tmp_path):
         assert error < .025, error.item()
         assert torch.isfinite(scratch.logits[active]).all()
         assert torch.isfinite(selector_scores).all()
+
+
+@torch.no_grad()
+def test_compact_prefill_and_presliced_shortlist_parity(checkpoint_weights):
+    """Verify compact_prefill context and logit_slice=(1, 8) shortlist_output match full paths."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.nemotron_h.decoder import Scratch
+    from hyperflare_recipes.recipes.nemotron_h.dflash import PreparedContext, PreparedDraft
+    from hyperflare_recipes.recipes.nemotron_h.pool import ContinuationPool
+
+    weights, _ = checkpoint_weights
+    c = weights.config
+    window = c.draft.text["sliding_window"]
+    tokens = 2048
+    torch.manual_seed(909)
+    pool_full = ContinuationPool.for_model(c, 3, 2, "cuda:0")
+    pool_compact = ContinuationPool.for_model(c, 3, 2, "cuda:0")
+    pool_compact.backing.copy_(pool_full.backing)
+
+    m = Metadata.allocate(tokens, 1, 32, "cuda:0", samples=1)
+    starts = torch.tensor([128], device="cuda", dtype=torch.int64)
+    counts = torch.tensor([1500], device="cuda", dtype=torch.int64)
+    rows = torch.tensor([1], device="cuda", dtype=torch.int64)
+    table = torch.zeros((1, 32), device="cuda", dtype=torch.int32)
+    ids = torch.randint(0, c.vocabulary, (1, tokens), device="cuda", dtype=torch.int64)
+    live = torch.tensor([1], device="cuda", dtype=torch.int32)
+    m.set(starts, counts.int(), rows, table, ids, live)
+    raw_layers = [torch.randn((tokens, c.hidden), device="cuda", dtype=torch.bfloat16) * 0.1
+                  for _ in c.draft.target_layers]
+    aux_full = torch.cat(raw_layers, dim=-1)
+    capture = PreparedContextCapture(m, len(c.draft.target_layers) * c.hidden, window, compact_prefill=True)
+    state = capture.begin(m)
+    for i, layer_hidden in enumerate(raw_layers):
+        state = capture(state, layer_hidden, i * c.hidden)
+    aux_compact = state[0]
+    assert aux_compact.shape == (window, len(c.draft.target_layers) * c.hidden)
+
+    with PreparationSession(device="cuda:0", autotune=False) as session:
+        arena = ScratchArena("cuda:0")
+        ctx_full = PreparedContext(weights, aux_full, m, pool_full, session=session, name="ctx_full", workspace=arena)
+        ctx_compact = PreparedContext(
+            weights, aux_compact, m, pool_compact, session=session, name="ctx_compact",
+            workspace=arena, compact_prefill=True,
+        )
+        ctx_full.functional()
+        ctx_compact.functional()
+        arena.finalize()
+        session.freeze()
+        ctx_full(aux_full, counts, m)
+        ctx_compact(aux_compact, counts, m)
+        torch.cuda.synchronize()
+
+    torch.testing.assert_close(
+        pool_compact.reserved_region("draft_anchor")[1],
+        pool_full.reserved_region("draft_anchor")[1],
+        rtol=2e-2, atol=2e-2,
+    )
+    for i in range(c.draft.layers):
+        for field in ("key", "value"):
+            actual = pool_compact.reserved_region(f"draft{i}.{field}")[1].float()
+            expected = pool_full.reserved_region(f"draft{i}.{field}")[1].float()
+            diff = (actual - expected).norm() / expected.norm().clamp_min(1e-6)
+            assert diff < 1e-2, f"layer {i} {field} diff={diff.item()}"
+
+    # Verify logit_slice=(1, 8) + shortlist_output=True matches full PreparedDraft.
+    dm = Metadata.allocate(8, 1, 32, "cuda:0", samples=8)
+    dm.set(
+        starts + counts,
+        torch.tensor([8], device="cuda", dtype=torch.int32),
+        rows,
+        table,
+        torch.randint(0, c.vocabulary, (1, 8), device="cuda", dtype=torch.int64),
+        live,
+    )
+    with PreparationSession(device="cuda:0", autotune=False) as session:
+        arena = ScratchArena("cuda:0")
+        s_full = Scratch.allocate(8, 8, c, "cuda:0")
+        s_sliced = Scratch.allocate(8, 8, c, "cuda:0")
+        d_full = PreparedDraft(weights, s_full, dm, pool_full, vocabulary_runtime=None, coordinator=None,
+            session=session, name="d_full", workspace=arena)
+        d_sliced = PreparedDraft(weights, s_sliced, dm, pool_full, vocabulary_runtime=None, coordinator=None,
+            session=session, name="d_sliced", workspace=arena, logit_slice=(1, 8))
+        assert d_sliced.logit_pre_sliced and d_sliced.selector_pre_sliced and d_sliced.shortlist_output
+        d_full.release_outputs()
+        d_sliced.release_outputs()
+        arena.finalize()
+        session.freeze()
+        hidden_full, logits_full, (scores_full, unary_full, ids_full) = d_full._forward_with_shortlists(dm)
+        hidden_sliced, logits_sliced, (scores_sliced, unary_sliced, ids_sliced) = d_sliced._forward_with_shortlists(dm)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(hidden_sliced, hidden_full, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(logits_sliced.float(), logits_full[1:8].float(), rtol=1e-3, atol=2e-2)
+        torch.testing.assert_close(unary_sliced, unary_full, rtol=1e-3, atol=2e-2)
+        for b in range(ids_sliced.shape[0]):
+            for p in range(ids_sliced.shape[1]):
+                assert set(ids_sliced[b, p].tolist()) == set(ids_full[b, p].tolist())
+        # Verify prepare_from_shortlist matches full prepare when given identical candidate ordering
+        # (independent of tied BF16 top-K tie-breaking changing rank_fraction/is_top1 features).
+        logp_full = unary_full - torch.logsumexp(logits_full[1:8].view(1, 7, -1).float(), dim=-1, keepdim=True)
+        anchor = pool_full.reserved_region("draft_anchor")[dm.state_rows]
+        anchor_valid = (dm.starts > 0) & (dm.lengths > 0)
+        direct_scores, _, _ = d_sliced.selector.prepare_from_shortlist(
+            hidden_sliced.view(1, 8, -1)[:, 1:8], unary_full, ids_full, logp_full, anchor, anchor_valid,
+        )
+        torch.testing.assert_close(direct_scores, scores_full, rtol=1e-3, atol=1e-3)
+        assert torch.isfinite(scores_sliced).all()

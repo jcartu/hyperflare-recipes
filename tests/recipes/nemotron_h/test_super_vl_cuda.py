@@ -444,11 +444,11 @@ def test_super_vl_lilicorr_draft_and_own_head():
         direct = draft.selector.score_shortlist(pred, 2, call_features, u_fast, id_fast)
         scattered = draft.selector.apply_shortlist(call_logits.view(batch, 8, -1)[:, 2].float(), pred, 2, call_features, u_fast, id_fast)
         torch.testing.assert_close(direct, scattered.gather(1, id_fast[:, 2]), rtol=0, atol=0)
-        # Verify _stage_draft_kv matches stage_windows bit-for-bit on non-contiguous ContinuationPool
-        # state rows (state_row > 0, where stride(0) spans the full state record) with dirty 0x7F scratch.
+        # Verify PreparedWindowStaging(zero_pad=False) matches stage_windows bit-for-bit on non-contiguous
+        # ContinuationPool state rows (state_row > 0, where stride(0) spans the full state record) with dirty 0x7F scratch.
         from hyperflare_recipes.components.window_attention import stage_windows
+        from hyperflare_recipes.components.window_staging import PreparedWindowStaging
         from hyperflare_recipes.recipes.nemotron_h.config import PAGE_TOKENS
-        from hyperflare_recipes.recipes.nemotron_h.dflash import _stage_draft_kv
 
         hk0, hv0 = pool.reserved_region("draft0.key"), pool.reserved_region("draft0.value")
         assert not hk0.is_contiguous() and hk0.stride(0) > hk0[0].numel()
@@ -473,14 +473,17 @@ def test_super_vl_lilicorr_draft_and_own_head():
         stage_windows(hv0, cv, ref_v, st_m)
         opt_k = torch.full((2 * wpages, PAGE_TOKENS, kh, dim), 0x7F, device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
         opt_v = torch.full_like(opt_k.view(torch.uint8), 0x7F).view(torch.float8_e4m3fn)
-        _stage_draft_kv(hk0, hv0, ck, cv, opt_k, opt_v, st_m.starts, st_m.state_rows, st_m.query_start_loc,
-                        st_m.lengths, win, cap, kh * dim)
-        for row_idx, total in enumerate((567 + 8, 1532 + 8)):
-            pad32 = ((total + 31) // 32) * 32
-            assert torch.equal(opt_k.view(2, cap, kh, dim)[row_idx, :pad32].view(torch.uint8),
-                               ref_k.view(2, cap, kh, dim)[row_idx, :pad32].view(torch.uint8))
-            assert torch.equal(opt_v.view(2, cap, kh, dim)[row_idx, :pad32].view(torch.uint8),
-                               ref_v.view(2, cap, kh, dim)[row_idx, :pad32].view(torch.uint8))
+        staging = PreparedWindowStaging(hk0, hv0, ck, cv, opt_k, opt_v, st_m, zero_pad=False,
+                                        session=None, name="stage_draft_kv")
+        staging()
+        for row_idx, start in enumerate((567, 1532)):
+            live = min(start, win) + 8
+            assert torch.equal(opt_k.view(2, cap, kh, dim)[row_idx, :live].view(torch.uint8),
+                               ref_k.view(2, cap, kh, dim)[row_idx, :live].view(torch.uint8))
+            assert torch.equal(opt_v.view(2, cap, kh, dim)[row_idx, :live].view(torch.uint8),
+                               ref_v.view(2, cap, kh, dim)[row_idx, :live].view(torch.uint8))
+            assert torch.all(opt_k.view(2, cap, kh, dim)[row_idx, live:].view(torch.uint8) == 0x7F)
+            assert torch.all(opt_v.view(2, cap, kh, dim)[row_idx, live:].view(torch.uint8) == 0x7F)
 
         # Verify prefill-size (tokens=1024) PreparedContext on-the-fly NVFP4 dequant + torch.mm matches reference.
         pf_tokens = 1024

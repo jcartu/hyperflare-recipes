@@ -4,7 +4,6 @@
 
 """Prepare MiMo text, DFlash proposals and image encoder graphs for same-host or multi-host TP."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -176,9 +175,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         manifest = inspect_indexed_checkpoint(snapshot)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
     release_unused()
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
     with phase(progress, "Allocate model state and collectives"):
@@ -499,7 +497,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
             f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
         )
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages

@@ -4,7 +4,6 @@
 
 """Prepare Step-5 text, MTP, and image graphs for the shared native runtime."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -151,8 +150,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         expert_scale_compression=config.expert_scale_compression, core_storage=core_storage)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     layout = continuation_layout(weights.config, shard, mtp=config.mtp)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -296,7 +293,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:

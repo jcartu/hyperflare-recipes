@@ -12,7 +12,7 @@ import torch
 
 def _surfaces(monkeypatch, *, abi=11, roce=True):
     """Enable the ABI 11 row-shard surfaces on the module the wrappers test at run time."""
-    from b12x.comm import roce as roce_mod
+    from ignition.components import roce as roce_mod
     from hyperflare_recipes.components import collectives
 
     monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", abi)
@@ -285,7 +285,7 @@ def prepared_dma(monkeypatch):
     ("should_all_gather", False),
 ])
 def test_dma_row_shard_surfaces_require_reduce_scatter_and_all_gather(monkeypatch, prepared_dma, drop, expected):
-    from b12x.comm import roce as roce_mod
+    from ignition.components import roce as roce_mod
     from hyperflare_recipes.components import collectives
 
     # PCIe DMA eligibility is independent of the multi-host RoCE proxy ABI version.
@@ -1194,7 +1194,7 @@ def test_chunked_roce_gather_chains_dependencies_without_inspecting_runtime(monk
     # Compile workers replace RDMA runtimes with _Unavailable placeholders; traced forwards
     # test cached flags without calling _roce() or inspecting part.runtime.
     for part in chunked.parts:
-        part.runtime = _Unavailable("b12x.comm.roce.AllReduce")
+        part.runtime = _Unavailable("ignition.components.roce.AllReduce")
     monkeypatch.setattr(
         collectives,
         "_roce",

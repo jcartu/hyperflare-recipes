@@ -8,7 +8,9 @@ from dataclasses import dataclass
 
 import torch
 import triton
+import triton.language as tl
 
+from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.mamba_speculation import PreparedMambaReplay
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
@@ -18,21 +20,75 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 
 from .attention import PreparedAttention
+from .config import PAGE_TOKENS
 from .mamba import PreparedMamba
 from .moe import PreparedLatentMoE
 from .pool import REPLAY_RING
 
 
-def mamba_metadata(metadata):
+@triton.jit
+def _residual_add2_rmsnorm_kernel(
+    Residual, AddA, AddB, Weight, Out,
+    res_stride, a_stride, b_stride, out_stride,
+    HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    r = tl.load(Residual + row * res_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(AddA + row * a_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(AddB + row * b_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    ab = (a + b).to(tl.bfloat16).to(tl.float32)
+    updated = (r + ab).to(tl.bfloat16)
+    tl.store(Residual + row * res_stride + cols, updated, mask=mask)
+    x = updated.to(tl.float32)
+    w = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + EPS)
+    tl.store(Out + row * out_stride + cols, (x * inv * w).to(tl.bfloat16), mask=mask)
+
+
+def _residual_add2_rmsnorm(residual: torch.Tensor, add_a: torch.Tensor, add_b: torch.Tensor,
+                           weight: torch.Tensor, eps: float) -> torch.Tensor:
+    out = torch.empty_like(residual)
+    hidden = residual.shape[1]
+    block = triton.next_power_of_2(hidden)
+    torch.library.wrap_triton(_residual_add2_rmsnorm_kernel)[(residual.shape[0],)](
+        residual, add_a, add_b, weight, out,
+        residual.stride(0), add_a.stride(0), add_b.stride(0), out.stride(0),
+        HIDDEN=hidden, EPS=float(eps), BLOCK=block, num_warps=8, enable_fp_fusion=False,
+    )
+    return out
+
+
+@triton.jit
+def _split_live_counts_kernel(live_counts_ptr, live_tokens_ptr, live_seqs_ptr):
+    tl.store(live_tokens_ptr, tl.load(live_counts_ptr))
+    tl.store(live_seqs_ptr, tl.load(live_counts_ptr + 1))
+
+
+def _split_live_counts(live_counts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if not live_counts.is_cuda:
+        return live_counts[:1], live_counts[1:]
+    live_tokens = torch.empty((1,), dtype=live_counts.dtype, device=live_counts.device)
+    live_seqs = torch.empty((1,), dtype=live_counts.dtype, device=live_counts.device)
+    torch.library.wrap_triton(_split_live_counts_kernel)[(1,)](
+        live_counts, live_tokens, live_seqs
+    )
+    return live_tokens, live_seqs
+
+
+def mamba_metadata(metadata, *, live_tokens=None, live_seqs=None):
     rows, device = metadata.state_rows.numel(), metadata.state_rows.device
     indices = torch.zeros((rows, metadata.max_query_tokens), dtype=torch.int64, device=device)
     indices[:, 0].copy_(metadata.state_rows)
+    seqs = metadata.live_counts[1:] if live_seqs is None else live_seqs
+    tokens = metadata.live_counts[:1] if live_tokens is None else live_tokens
     return DeltaMetadata(metadata.query_start_loc,
         torch.where(metadata.lengths > 0, metadata.state_rows, -1), metadata.starts == 0,
         torch.ones_like(metadata.lengths), indices,
         torch.where(metadata.starts > 0, metadata.state_rows, 0), metadata.state_rows,
         torch.full_like(metadata.state_rows, -1), torch.zeros_like(metadata.lengths),
-        metadata.live_counts[1:], metadata.live_counts[:1])
+        seqs, tokens)
 
 
 @dataclass(frozen=True)
@@ -74,8 +130,19 @@ class PreparedDecoder:
         self.mode = mode
         self.kv_scale = persistent_copy(torch.ones(1, device=source.device, dtype=torch.float32))
         self.target_layers = () if weights.draft is None else config.draft.target_layers
-        self.auxiliary = None if not self.target_layers else declaration_tensor(examples, "nemotron.target.auxiliary",
-            (source.shape[0], len(self.target_layers) * config.hidden), torch.bfloat16, source.device)
+        self.context_capture = (
+            None
+            if not self.target_layers
+            else PreparedContextCapture(
+                metadata,
+                len(self.target_layers) * config.hidden,
+                config.draft.text["sliding_window"],
+                compact_prefill=(mode == "prefill"),
+            )
+        )
+        self.auxiliary = None if self.context_capture is None else declaration_tensor(
+            examples, "nemotron.target.auxiliary", self.context_capture.shape, torch.bfloat16, source.device
+        )
         self.width = metadata.max_query_tokens if mode == "verify" else 1
         self.replay = None
         if weights.draft is not None:
@@ -89,12 +156,23 @@ class PreparedDecoder:
             convolutions = [pool.layout.region(f"layer{i}.convolution") for i in indices]
             self.convolution_offsets = persistent_copy(torch.tensor([r.offset // 2 for r in convolutions], dtype=torch.int64, device=source.device))
             self.convolution_shape = convolutions[0].shape
+        self.eps = float(config.text["layer_norm_epsilon"])
+        self.attn_token_rows = (
+            persistent_copy(torch.arange(metadata.positions.numel(), device=source.device))
+            if any(kind == "attention" for kind in config.layers)
+            else None
+        )
         self.layers = []
         previous = None
+        previous_returns_pair = False
         for index, w in enumerate(weights.layers):
             prefix, kind = f"{name}.layer{index}", config.layers[index]
-            norm = PreparedRMSNorm(scratch.activations, w["norm"], source,
-                eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=prefix + ".norm")
+            norm = (
+                None
+                if previous_returns_pair
+                else PreparedRMSNorm(scratch.activations, w["norm"], source,
+                    eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=prefix + ".norm")
+            )
             kwargs = dict(session=session, name=prefix, workspace=workspace, shard=shard,
                 runtime=runtime, coordinator=coordinator, examples=examples)
             records = pool.replay_records(index) if mode == "verify" and kind == "mamba" else None
@@ -109,12 +187,20 @@ class PreparedDecoder:
                     key_scale=self.kv_scale, value_scale=self.kv_scale, **kwargs)
             else:
                 block = PreparedLatentMoE(w, source, config, index,
-                    num_valid_tokens=metadata.live_counts[:1], **kwargs)
-            # Every mixer returns a contiguous hidden-width matrix consumed by the following norm.
+                    num_valid_tokens=metadata.live_counts[:1],
+                    return_pair=(runtime is None), **kwargs)
+            # Every mixer returns a contiguous hidden-width matrix consumed by the following norm,
+            # except TP1 unfused MoE blocks which return (routed, shared) for _residual_add2_rmsnorm.
             previous = source
-            self.layers.append((norm, block, index, kind, records))
-        self.final = PreparedRMSNorm(scratch.activations, weights.norm, source,
-            eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=name + ".norm_f")
+            previous_returns_pair = isinstance(block, PreparedLatentMoE) and block.return_pair and not block.fuse_up_add
+            self.layers.append((norm, w["norm"], block, index, kind, records))
+        self.final = (
+            None
+            if previous_returns_pair
+            else PreparedRMSNorm(scratch.activations, weights.norm, source,
+                eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=name + ".norm_f")
+        )
+        self.final_norm_weight = weights.norm
         self.scoring = None if scoring is None else scoring.prepare(scratch.normalized, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
             name=name + ".prompt")
@@ -127,9 +213,9 @@ class PreparedDecoder:
 
     def release_outputs(self):
         self.embedding.functional(session=self.session, dynamic_inputs=True)
-        self.layers = tuple((norm.functional(), block.functional(session=self.session), index, kind, records)
-                            for norm, block, index, kind, records in self.layers)
-        self.final = self.final.functional()
+        self.layers = tuple((None if norm is None else norm.functional(), norm_weight, block.functional(session=self.session), index, kind, records)
+                            for norm, norm_weight, block, index, kind, records in self.layers)
+        self.final = None if self.final is None else self.final.functional()
         if self.head is not None:
             self.head.functional(session=self.session)
         self.scratch = None
@@ -150,33 +236,48 @@ class PreparedDecoder:
         m = metadata
         replay_state = None
         records = {}
-        recurrent_metadata = mamba_metadata(m)
+        live_tokens, live_seqs = _split_live_counts(m.live_counts)
+        recurrent_metadata = mamba_metadata(m, live_tokens=live_tokens, live_seqs=live_seqs)
         if self.replay is not None:
             replay_state = self.replay.prepare(m.state_rows, m.lengths, width=self.width)
             records["mamba_ring"] = replay_state
-        residual, output = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]), None
-        auxiliary = (torch.empty((residual.shape[0], len(self.target_layers) * residual.shape[1]),
-                      dtype=residual.dtype, device=residual.device) if self.target_layers else None)
+        residual, output = self.embedding(token_ids=m.token_ids, num_rows=live_tokens), None
+        aux_state = self.context_capture.begin(m) if self.context_capture is not None else None
         if self.vision_state is not None:
             self.vision_state.inject(m, residual)
-        for index, (norm, block, layer_index, kind, layer_records) in enumerate(self.layers):
-            normalized = norm(residual, output)
+        attn_slots = attn_lengths = None
+        if self.attn_token_rows is not None:
+            positions = m.positions
+            columns = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+            pages = m.token_page_table[self.attn_token_rows, columns]
+            attn_slots = torch.where((positions >= 0) & (pages >= 0),
+                pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
+            attn_lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
+        for index, (norm, norm_weight, block, layer_index, kind, layer_records) in enumerate(self.layers):
+            if isinstance(output, tuple):
+                normalized = _residual_add2_rmsnorm(residual, output[0], output[1], norm_weight, self.eps)
+            else:
+                normalized = norm(residual, output)
             if index - 1 in self.target_layers:
                 offset = self.target_layers.index(index - 1) * residual.shape[1]
-                auxiliary[:, offset:offset + residual.shape[1]].copy_(residual)
+                aux_state = self.context_capture(aux_state, residual, offset)
             if kind == "mamba":
                 state = self.pool.recurrent(layer_index)
                 recurrent_records = None if layer_records is None else layer_records
                 output = block(normalized, recurrent_metadata, state, records=recurrent_records, replay_state=replay_state)
             elif kind == "attention":
                 key, value = self.pool.attention(layer_index, self.weights.config, shard=getattr(self.weights, "shard", None))
-                output = block(normalized, m, key, value)
+                output = block(normalized, m, key, value, slots=attn_slots, lengths=attn_lengths)
             else:
-                output = block(normalized, m)
-        normalized = self.final(residual, output)
+                output = block(normalized, m, live_tokens=live_tokens)
+        if isinstance(output, tuple):
+            normalized = _residual_add2_rmsnorm(residual, output[0], output[1], self.final_norm_weight, self.eps)
+        else:
+            normalized = self.final(residual, output)
         if len(self.layers) - 1 in self.target_layers:
             offset = self.target_layers.index(len(self.layers) - 1) * residual.shape[1]
-            auxiliary[:, offset:offset + residual.shape[1]].copy_(residual)
+            aux_state = self.context_capture(aux_state, residual, offset)
+        auxiliary = None if aux_state is None else aux_state[0]
         if self.scoring is not None:
             self.scoring(normalized)
         if not self.sample:

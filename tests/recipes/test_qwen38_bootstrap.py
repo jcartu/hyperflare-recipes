@@ -993,3 +993,54 @@ def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
     assert events["hc_triton_gate"]["sm121_r320.layer0.attn_hc"] is expected_flag
     assert events["hc_triton_gate"]["sm121_r320.layer0.mlp_hc"] is expected_flag
     assert events["hc_triton_gate"]["sm121_r320.final_mixer"] is expected_flag
+
+
+def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypatch):
+    """TP>1 tiered MoE offload skips Copy Engine DmaAllReduce so AsyncTransfer channels do not deadlock."""
+    from dataclasses import replace
+    import hyperflare_recipes.components.collectives as collectives_mod
+    import hyperflare_recipes.recipes.qwen38.bootstrap as bootstrap_mod
+
+    dma_calls: list[dict] = []
+    ar_calls: list[dict] = []
+
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "create_all_reduce_runtime",
+        lambda group, device, **kw: (ar_calls.append(kw), "ar-rt")[1],
+    )
+    monkeypatch.setattr(
+        collectives_mod,
+        "create_dma_all_reduce_runtime",
+        lambda group, device, **kw: (dma_calls.append(kw), "dma-rt")[1],
+    )
+    monkeypatch.setattr(bootstrap_mod, "create_all_gather_runtime", lambda *a, **kw: "ag-rt")
+    monkeypatch.setattr(bootstrap_mod, "create_result_broadcast_runtime", lambda *a, **kw: "res-rt")
+
+    base_params = bootstrap_mod.PreparationConfig().parameters
+    resident_cfg = bootstrap_mod.PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(base_params, prefill_chunk=4096),
+    )
+    res_rt = bootstrap_mod._collective_runtimes(
+        resident_cfg, object(), torch.device("cpu"), coordinator=None, core_storage=None
+    )
+    assert res_rt.prefill == "dma-rt"
+    assert len(dma_calls) == 1
+
+    dma_calls.clear()
+    offload_cfg = bootstrap_mod.PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(
+            base_params,
+            prefill_chunk=4096,
+            tiered_moe_offload=replace(base_params.tiered_moe_offload, enabled=True),
+        ),
+    )
+    off_rt = bootstrap_mod._collective_runtimes(
+        offload_cfg, object(), torch.device("cpu"), coordinator=None, core_storage=None
+    )
+    assert off_rt.prefill is None
+    assert off_rt.collective == "ar-rt"
+    assert dma_calls == []
+    assert ar_calls[-1]["max_tokens"] >= 4096

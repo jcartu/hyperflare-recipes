@@ -28,10 +28,10 @@ from hyperflare_recipes.components.lora import (
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
-OPCODE_HOST_TO_DEV = 2
-OPCODE_DISK_TO_DEV = 3
-STATE_RUNNING = 1
-BOUNCE_HOST_OFFSET = 0xFFFFFFFFFFFFFFFF
+from ignition.components.async_transfer import (
+    ABI_VERSION, BOUNCE_HOST_OFFSET, COMMAND_BYTES, FLAG_DEVICE_COMPLETIONS, HEADER_BYTES, MIN_ALIGNMENT,
+    OPCODE_DISK_TO_DEV, OPCODE_HOST_TO_DEV, STATE_DRAINING, STATE_FAILED_DRAIN, STATE_RUNNING, STATE_STOPPED,
+)
 
 
 class _MockHeliosAsyncWorker:
@@ -60,18 +60,18 @@ class _MockHeliosAsyncWorker:
 
     def start(self) -> None:
         ctrl = self.rt.control_region.host_view.numpy()
-        flags = 1 if self.use_device_completions else 0
+        flags = FLAG_DEVICE_COMPLETIONS if self.use_device_completions else 0
         dev_comp_base = int(self.rt.device_completions.data_ptr()) if self.use_device_completions else 0
         struct.pack_into(
             "<IIIIIIQQQQQ",
             ctrl,
             0,
-            1,                                               # abi_version
+            ABI_VERSION,
             flags,                                           # flags (bit 0 = device completions)
             self.rt.ring_capacity,                           # ring_capacity
             self.rt.completion_slots,                        # completion_slots
             len(self.dir_entries),                           # extent_count
-            4096,                                            # alignment
+            MIN_ALIGNMENT,
             int(self.rt.device_pool.data_ptr()),             # device_pool_base
             int(self.rt.device_slots * self.rt.slab_bytes),  # device_pool_bytes
             int(self.host_pool_slots * self.rt.slab_bytes),  # host_pool_bytes
@@ -90,7 +90,7 @@ class _MockHeliosAsyncWorker:
         assert st == cu.CUresult.CUDA_SUCCESS
         ctrl = self.rt.control_region.host_view.numpy()
         ring_cap = self.rt.ring_capacity
-        comp_base_off = 256 + ring_cap * 64
+        comp_base_off = HEADER_BYTES + ring_cap * COMMAND_BYTES
         dev_pool_base = int(self.rt.device_pool.data_ptr())
         head = 0
 
@@ -102,7 +102,7 @@ class _MockHeliosAsyncWorker:
                     continue
                 while head < tail:
                     slot = head & (ring_cap - 1)
-                    off = 256 + slot * 64
+                    off = HEADER_BYTES + slot * COMMAND_BYTES
                     opcode, _prio, extent_id, comp_slot, host_off, dev_off, nbytes, _epoch, sig_val, _res = (
                         struct.unpack_from("<IIIIQQQQQQ", ctrl, off)
                     )
@@ -149,16 +149,18 @@ class _MockHeliosAsyncWorker:
                     struct.pack_into("<Q", ctrl, 128, head)
         except BaseException as exc:
             self.worker_error = exc
-            struct.pack_into("<I", ctrl, 136, 3)  # STATE_ERROR so GPU spins terminate cleanly
+            struct.pack_into("<I", ctrl, 136, STATE_FAILED_DRAIN)
         finally:
             cu.cuStreamDestroy(dma_stream)
 
     def stop(self) -> None:
         self.stop_event.set()
         ctrl = self.rt.control_region.host_view.numpy()
-        struct.pack_into("<I", ctrl, 136, 0)
+        struct.pack_into("<I", ctrl, 136, STATE_DRAINING)
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+            assert not self._thread.is_alive()
+        struct.pack_into("<I", ctrl, 136, STATE_STOPPED)
 
 
 def _make_adapters(tmp_path: Path, n_adapters: int = 4):
@@ -394,7 +396,7 @@ def test_tiered_async_transfer_lru_eviction_and_3tier_ram_promotion(tmp_path: Pa
         assert torch.equal(rt.vram_owner, saved_vram_owner)
         struct.pack_into("<Q", ctrl_host, 248, 0)
 
-        comp_off = 256 + rt.ring_capacity * 64
+        comp_off = HEADER_BYTES + rt.ring_capacity * COMMAND_BYTES
         saved_comp0 = struct.unpack_from("<Q", ctrl_host, comp_off)[0]
         struct.pack_into("<Q", ctrl_host, comp_off, (1 << 63) - 1)
         compute_stream.wait_stream(torch.cuda.current_stream(device))

@@ -14,15 +14,16 @@ import struct
 import uuid
 
 import torch
+from ignition.components import async_transfer
 
 from .kernel_ext import _ensure_private_dir, _validate_trusted_ancestors
 from .loader import LoadedLoRAAdapter, LoadedLoRABank, LoRASiteSpec
 
 ALIGN_256 = 256
-ALIGN_4K = 4096
+ALIGN_4K = async_transfer.MIN_ALIGNMENT
 EXTENT_RECORD_FMT = "<IIQQ"  # segment_id: u32, flags: u32, offset: u64, nbytes: u64
 EXTENT_RECORD_BYTES = struct.calcsize(EXTENT_RECORD_FMT)
-assert EXTENT_RECORD_BYTES == 24
+assert EXTENT_RECORD_BYTES == async_transfer.EXTENT_ENTRY_BYTES
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -254,7 +255,7 @@ def write_lora_extents(
     _atomic_write_bytes(dir_path, dir_bytes)
 
     manifest = {
-        "abi_version": 1,
+        "abi_version": async_transfer.ABI_VERSION,
         "bank_sha256": bank.bank_sha256,
         "world_size": world_size,
         "rank": rank,

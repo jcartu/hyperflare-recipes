@@ -150,3 +150,65 @@ def test_verification_history_snapshot_survives_until_separate_commit(heads):
     assert torch.equal(output.cpu(), expected)
     assert torch.equal(previous.cpu(), snapshot)
     assert torch.equal(history.cpu(), updated)
+
+
+@pytest.mark.parametrize("counts_list", [[0, 0, 0, 0], [1, 0, 2, 3], [4, 2, 1, 8], [1, 3, 0, 2]])
+@pytest.mark.parametrize("heads", [0, 8])
+def test_batched_verify_commit_inplace_matches_per_layer_bit_exact(counts_list, heads):
+    """forward_save_raw + batched_commit_inplace matches per-layer __call__ + commit bit-for-bit."""
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, batched_commit_inplace
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(303 + sum(counts_list) + heads)
+    n_convs, slots, tokens, channels = 6, 8, 32, 256
+    # Contiguous packed backing with padded row stride, matching ContinuationPool.reserved_backing layout.
+    row_elems = n_convs * 3 * channels + 64
+    backing_ref = torch.randn((slots, row_elems), dtype=torch.bfloat16, device=device)
+    backing_got = backing_ref.clone()
+    offsets = [c * 3 * channels for c in range(n_convs)]
+    offsets_t = torch.tensor(offsets, dtype=torch.int64, device=device)
+
+    starts = torch.tensor([0, 1, 2, 17], dtype=torch.int32, device=device)
+    lengths = torch.tensor([4, 3, 2, 8], dtype=torch.int32, device=device)
+    qstarts = torch.tensor([0, 4, 7, 9, 17], dtype=torch.int32, device=device)
+    state_rows = torch.tensor([5, 0, 1, 3], dtype=torch.int32, device=device)
+    requests = torch.full((tokens,), -1, dtype=torch.int32, device=device)
+    positions = torch.full((tokens,), -1, dtype=torch.int32, device=device)
+    for req in range(4):
+        s, l, q = int(starts[req]), int(lengths[req]), int(qstarts[req])
+        requests[q:q + l] = req
+        positions[q:q + l] = torch.arange(s, s + l, dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(
+        requests=requests, positions=positions, query_start_loc=qstarts,
+        state_rows=state_rows, starts=starts, lengths=lengths,
+    )
+    counts = torch.tensor(counts_list, dtype=torch.int32, device=device)
+
+    raw_slab = torch.empty((n_convs, tokens, channels), dtype=torch.bfloat16, device=device)
+    for c in range(n_convs):
+        src = torch.randn((tokens, channels + 16), dtype=torch.bfloat16, device=device)[:, :channels]
+        weight = torch.randn((4, channels) if heads else (channels, 1, 4), dtype=torch.float32, device=device)
+        dyn = torch.randn((tokens, heads, 4), dtype=torch.bfloat16, device=device) if heads else None
+        h_ref = backing_ref[:, offsets[c]:offsets[c] + 3 * channels].view(slots, 3, channels)
+        h_got = backing_got[:, offsets[c]:offsets[c] + 3 * channels].view(slots, 3, channels)
+        op_ref = PreparedCausalConvolution(weight, h_ref, dynamic_heads=heads)
+        op_got = PreparedCausalConvolution(weight, h_got, dynamic_heads=heads)
+        y_ref, prev = op_ref(src, metadata, dynamic=dyn)
+        y_got = op_got.forward_save_raw(src, metadata, raw_slab, c, dynamic=dyn)
+        assert torch.equal(y_got, y_ref)
+        op_ref.commit(prev, src, metadata, counts=counts)
+
+    batched_commit_inplace(raw_slab, backing_got, offsets_t, metadata, counts, row_stride_elems=row_elems)
+    torch.cuda.synchronize()
+    assert torch.equal(backing_got, backing_ref)
+
+    # Inactive negative slots must be ignored without mutating any row.
+    neg_meta = SimpleNamespace(
+        requests=requests, positions=positions, query_start_loc=qstarts,
+        state_rows=torch.full((4,), -1, dtype=torch.int32, device=device), starts=starts, lengths=lengths,
+    )
+    snap = backing_got.clone()
+    batched_commit_inplace(raw_slab, backing_got, offsets_t, neg_meta, torch.ones_like(counts),
+                           row_stride_elems=row_elems)
+    torch.cuda.synchronize()
+    assert torch.equal(backing_got, snap)

@@ -162,6 +162,7 @@ class CombineNormMlpPdl:
         sg_stride: Int64,
     ):
         if cutlass.const_expr(self.use_pdl):
+            _pdl_wait()
             _pdl_launch()
 
         tok_x, s_x, _ = cute.arch.block_idx()
@@ -719,7 +720,7 @@ def _get_compiled(
                 CombineNormMlpPdl(hidden_size, 4, fuse_mlp, use_pdl),
                 p_bf, p_bf, p_bf, p_bf, p_bf, p_f32, p_bf, p_bf,
                 Float32(eps), Int32(tokens), Int64(4), Int64(1), current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 2, key_cn),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 3, key_cn),
             )
         _CACHE[key_cn] = k_cn
 

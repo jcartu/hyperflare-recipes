@@ -9,6 +9,7 @@ import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+from ignition.preparation.persistent import persistent_cat, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -46,9 +47,10 @@ class DraftWeights:
         manifest = inspect_indexed_checkpoint(snapshot)
         layers, context = [], []
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
-            def matrix(name, rows=None, columns=None):
+            def matrix(name, rows=None, columns=None, *, temporary=False):
                 value = loader.load_tensor(name + ".weight", extent=(slice(*(rows or (None, None))),
-                                                                     slice(*(columns or (None, None)))))
+                                                                     slice(*(columns or (None, None)))),
+                                           temporary=temporary)
                 if value.dtype != torch.bfloat16 or value.ndim != 2:
                     raise ValueError(f"DFlash requires BF16 matrices: {name}")
                 return value
@@ -57,8 +59,8 @@ class DraftWeights:
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
             for i in range(config.layers):
                 prefix = f"layers.{i}"
-                qkv = torch.cat([matrix(prefix + ".self_attn." + name, rows=rows)
-                                 for name, rows in (("q_proj", q_range), ("k_proj", k_range), ("v_proj", v_range))])
+                qkv = persistent_cat([matrix(prefix + ".self_attn." + name, rows=rows, temporary=True)
+                                      for name, rows in (("q_proj", q_range), ("k_proj", k_range), ("v_proj", v_range))])
                 q_rows = q_range[1] - q_range[0]
                 context.append(qkv[q_rows:])
                 output = matrix(prefix + ".self_attn.o_proj",
@@ -68,8 +70,8 @@ class DraftWeights:
                      ".post_attention_layernorm.weight")))
                 sink = loader.load_tensor(prefix + ".self_attn.attention_sink_bias", dtype=torch.float32,
                     extent=slice(*shard.partition(a.heads))) if a.sinks else None
-                mlp = MLPWeights(torch.cat([matrix(prefix + ".mlp." + name, rows=intermediate)
-                                           for name in ("gate_proj", "up_proj")]),
+                mlp = MLPWeights(persistent_cat([matrix(prefix + ".mlp." + name, rows=intermediate, temporary=True)
+                                                 for name in ("gate_proj", "up_proj")]),
                                  matrix(prefix + ".mlp.down_proj", columns=intermediate))
                 layers.append(DraftLayerWeights(qkv, output, query_norm, key_norm, sink, input_norm, post_norm, mlp))
         mask = torch.load(snapshot / "mask_embedding.pt", map_location="cpu", weights_only=True)
@@ -78,4 +80,7 @@ class DraftWeights:
                 or mask["embedding"].shape != (c["hidden_size"],)
                 or mask["embedding"].dtype != torch.bfloat16):
             raise ValueError("DFlash mask_embedding.pt disagrees with the draft configuration")
-        return cls(projection, hidden_norm, torch.cat(context), norm, mask["embedding"].to(device), tuple(layers))
+        mask_embedding = persistent_empty(mask["embedding"].shape, mask["embedding"].dtype, device).copy_(
+            mask["embedding"]
+        )
+        return cls(projection, hidden_norm, persistent_cat(context), norm, mask_embedding, tuple(layers))

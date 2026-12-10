@@ -1,0 +1,770 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CUDA parity and CPU validation tests for no-norm HC combine-down and SM121 from-combined MXFP8 gate."""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+from b12x.quantization import mxfp8
+
+from hyperflare_recipes.components.hyperconnection_combine import (
+    launch_tiled_combine_down,
+    launch_tiled_combine_down_no_norm,
+    warmup_tiled_combine_down,
+    warmup_tiled_combine_down_no_norm,
+)
+from hyperflare_recipes.components.hyperconnection_gate import (
+    PreparedHyperconnectionGate,
+)
+
+
+def _require_sm121(rank: int):
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and an explicitly assigned CUDA_VISIBLE_DEVICES")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda:0")
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 1):
+        pytest.skip("from-combined no-norm HC path is scoped to SM121")
+    if rank != 256:
+        pytest.skip("SM121 Triton hyperconnection gate is scoped to rank=256")
+    return device
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,rows",
+    [
+        (2048, 256, 256),
+        (2048, 256, 1024),
+        (2048, 256, 8192),
+    ],
+)
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+def test_no_norm_combine_down_and_from_combined_gate_match_reference(
+    hidden: int, rank: int, rows: int, fuse_mlp: bool
+):
+    device = _require_sm121(rank)
+    torch.manual_seed(42 + hidden + rows + int(fuse_mlp))
+    streams = 4
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((rank + 4, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+    gate_w = torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device) * 0.05
+
+    if fuse_mlp:
+        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        # Strided shared_gate (as produced by slicing packed router_and_gate)
+        packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
+        shared_gate = packed_buf[:, 256:257]
+    else:
+        shared_proj = None
+        shared_gate = None
+
+    comb_d = torch.empty_like(state)
+    norm_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    out_d = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    ws_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+
+    ref_spec = warmup_tiled_combine_down(
+        state, block, inj, gain, down_w, comb_d, norm_d, bot_d,
+        eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb_d, bot_d,
+        eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
+    )
+    assert len(nn_spec) == 6 and not callable(nn_spec[0])
+
+    ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
+        state, block, inj, gain, down_w, spec=ref_spec,
+        shared_projected=shared_proj, shared_gate=shared_gate,
+    )
+    nn_comb, nn_inv_rms, nn_bot, nn_inj = launch_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, spec=nn_spec,
+        shared_projected=shared_proj, shared_gate=shared_gate,
+    )
+
+    # Independent PyTorch reference (avoiding circular comparison against only the sibling Triton wrapper).
+    if fuse_mlp:
+        sg = torch.sigmoid(shared_gate.float()).to(torch.bfloat16).float()
+        blk_eff = (block.float() + (shared_proj.float() * sg).to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    else:
+        blk_eff = block.float()
+    inj_s = 2.0 * torch.sigmoid(inj.float() * (1.0 / streams))
+    pt_comb = (
+        state.float().view(rows, streams, hidden) + inj_s[:, :, None] * blk_eff[:, None, :]
+    ).to(torch.bfloat16)
+    pt_inv_rms = torch.rsqrt(pt_comb.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+    pt_norm = (pt_comb.float() * pt_inv_rms * gain.view(1, streams, hidden)).to(torch.bfloat16).view(rows, streams * hidden)
+    pt_down = (pt_norm.float() @ down_w.float().t()).to(torch.bfloat16)
+    pt_scaled = (pt_down[:, :rank].float() * (1.0 / streams)).to(torch.bfloat16).float()
+    pt_bot = (pt_scaled * torch.sigmoid(pt_scaled)).to(torch.bfloat16)
+    pt_inj = pt_down[:, rank:].contiguous()
+    torch.testing.assert_close(nn_comb, pt_comb.view_as(nn_comb), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(nn_bot, pt_bot, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(nn_inj, pt_inj, atol=2e-2, rtol=2e-2)
+
+    torch.testing.assert_close(nn_comb, ref_comb, atol=0.0, rtol=0.0)
+    reconstructed_norm = (
+        nn_comb.float().view(rows, streams, hidden)
+        * nn_inv_rms[:, :, None]
+        * gain.view(1, streams, hidden)
+    ).to(torch.bfloat16).view_as(ref_norm)
+    torch.testing.assert_close(reconstructed_norm, ref_norm, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_bot, ref_bot, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj, ref_inj, atol=0.0, rtol=0.0)
+
+    from b12x.gemm import blockscaled
+    from hyperflare_recipes.components.linear import QuantizedProjection
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    proj_out_features = 256
+    proj_w = blockscaled.pack_weight(
+        (torch.randn((proj_out_features, hidden), device=device) * 0.5).to(torch.float8_e4m3fn),
+        torch.full((proj_out_features, hidden // 32), 127, dtype=torch.uint8, device=device),
+        recipe="mxfp8",
+    )
+    proj_out_d = torch.empty((rows, proj_out_features), dtype=torch.bfloat16, device=device)
+    enc_shapes = mxfp8.dense_rows_storage_shapes(rows, hidden)
+    encoded_tpl = mxfp8.dense_rows_from_bases(
+        torch.empty(enc_shapes[0], dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(enc_shapes[1], dtype=torch.uint8, device=device),
+        torch.empty(enc_shapes[2], dtype=torch.uint8, device=device),
+    )
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-no-norm-mxfp8-{rows}-{int(fuse_mlp)}",
+        workload_schema="hc-no-norm-mxfp8",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        gate = PreparedHyperconnectionGate(
+            bot_d, gate_w, norm_d, out_d, ws_d,
+            session=session, name="hc_gate",
+            allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+        )
+        gate_no_sr = PreparedHyperconnectionGate(
+            bot_d, gate_w, norm_d, out_d, ws_d,
+            session=session, name="hc_gate_no_sr",
+            allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+            emit_mxfp8_scale_rows=False,
+        )
+        preenc_proj = QuantizedProjection(
+            out_d, proj_w, proj_out_d,
+            session=session, name="preenc_proj",
+            workspace=arena, activation_mode="quantized",
+            encoded=encoded_tpl,
+        )
+        ref_proj = QuantizedProjection(
+            out_d, proj_w, proj_out_d,
+            session=session, name="ref_proj",
+            workspace=arena, activation_mode="quantized",
+        )
+        assert gate.supports_from_combined and gate.outputs_mxfp8
+        assert gate_no_sr.supports_from_combined and gate_no_sr.outputs_mxfp8
+        gate.functional(session=session)
+        gate_no_sr.functional(session=session)
+        preenc_proj.functional(session=session)
+        ref_proj.functional(session=session)
+        session.tune(show_progress=False)
+
+        # Pass the actual computed nn_bot (not ref_bot) through the composed gate path.
+        ref_mixed = gate(ref_bot, ref_norm)
+        fc_mixed = gate.call_from_combined(nn_bot, nn_comb, nn_inv_rms, gain)
+        torch.testing.assert_close(fc_mixed, ref_mixed, atol=2e-2, rtol=2e-2)
+
+        # mxfp8_only mode -> enable_bf16_output -> bf16_and_mxfp8 mode (with and without scale_rows).
+        _, enc_only = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        _, enc_no_sr = gate_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        gate.enable_bf16_output()
+        gate_no_sr.enable_bf16_output()
+        mx_bf16, enc_both = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        mx_no_sr_bf16, enc_no_sr_both = gate_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+
+        assert enc_no_sr[1] is None
+        assert enc_no_sr_both[1] is None
+        torch.testing.assert_close(mx_bf16, fc_mixed, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(mx_no_sr_bf16, fc_mixed, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_both[0].view(torch.uint8), enc_only[0].view(torch.uint8), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_both[1], enc_only[1], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_both[2], enc_only[2], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr[0].view(torch.uint8), enc_both[0].view(torch.uint8), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr[2], enc_both[2], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr_both[0].view(torch.uint8), enc_both[0].view(torch.uint8), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr_both[2], enc_both[2], atol=0.0, rtol=0.0)
+
+        # Feed scale_rows=None encoded tuple into a real preencoded QuantizedProjection.
+        y_no_sr = preenc_proj(mx_no_sr_bf16, encoded_bases=enc_no_sr)
+        y_both = preenc_proj(mx_bf16, encoded_bases=enc_both)
+        y_ref = ref_proj(mx_bf16)
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(y_no_sr, y_both, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(y_no_sr, y_ref, atol=1e-2, rtol=1e-2)
+
+        # Compare fused MXFP8 quantization (values, scale_rows, scale_mma) against b12x reference.
+        ref_mx = mxfp8.quantize_mxfp8_rows_torch(mx_bf16)
+        torch.testing.assert_close(
+            enc_both[0].view(torch.uint8), ref_mx.values.view(torch.uint8), atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            enc_both[1], ref_mx.scale_rows.view(torch.uint8), atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            enc_both[2].permute(3, 4, 1, 5, 2, 0), ref_mx.scale_mma.view(torch.uint8), atol=0.0, rtol=0.0
+        )
+
+
+def test_no_norm_combine_down_preserves_cancellation_boundaries():
+    device = _require_sm121(256)
+    rows, hidden, streams, rank, eps = 1024, 2048, 4, 256, 1e-6
+
+    comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    norm_d = torch.empty_like(comb_d)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    block = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    inj = torch.zeros((rows, streams), dtype=torch.bfloat16, device=device)
+
+    # Case 1: BF16 normalization boundary cancellation (residual=1.5, alternating gain 1+7/2048 & 1,
+    # alternating +1/-1 injection weights in stream 0 -> reference logit is 0).
+    state1 = torch.full((rows, streams * hidden), 1.5, dtype=torch.bfloat16, device=device)
+    gain1 = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    gain1[0:hidden:2] = 1.0 + 7.0 / 2048.0
+    down_w1 = torch.zeros((rank + 4, streams * hidden), dtype=torch.bfloat16, device=device)
+    down_w1[rank, 0:hidden:2] = 1.0
+    down_w1[rank, 1:hidden:2] = -1.0
+
+    ref_spec = warmup_tiled_combine_down(
+        state1, block, inj, gain1, down_w1, comb_d, norm_d, bot_d, eps=eps, has_next_injection=True
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
+    )
+    _, _, ref_bot1, ref_inj1 = launch_tiled_combine_down(state1, block, inj, gain1, down_w1, spec=ref_spec)
+    _, _, nn_bot1, nn_inj1 = launch_tiled_combine_down_no_norm(state1, block, inj, gain1, down_w1, spec=nn_spec)
+    torch.testing.assert_close(nn_bot1, ref_bot1, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj1, ref_inj1, atol=0.0, rtol=0.0)
+    assert torch.all(nn_inj1[:, 0] == 0.0)
+
+    # Case 2: Cross-stream FP32 partial cancellation (257 unit weights in stream 0 and 256 -1 weights
+    # in stream 1 -> reference logit is 1, whereas BF16 partials would round 257 -> 256 and cancel to 0).
+    state2 = torch.ones((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    gain2 = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    down_w2 = torch.zeros((rank + 4, streams * hidden), dtype=torch.bfloat16, device=device)
+    down_w2[rank, :257] = 1.0
+    down_w2[rank, hidden : hidden + 256] = -1.0
+
+    _, _, ref_bot2, ref_inj2 = launch_tiled_combine_down(state2, block, inj, gain2, down_w2, spec=ref_spec)
+    _, _, nn_bot2, nn_inj2 = launch_tiled_combine_down_no_norm(state2, block, inj, gain2, down_w2, spec=nn_spec)
+    torch.testing.assert_close(nn_bot2, ref_bot2, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj2, ref_inj2, atol=0.0, rtol=0.0)
+    assert torch.all(nn_inj2[:, 0] == 1.0)
+
+
+def test_no_norm_launch_and_gate_from_combined_validate_operands():
+    tokens, hidden, rank = 128, 512, 256
+    state = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16)
+    block = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    inj = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+    gain = torch.ones((4 * hidden,), dtype=torch.float32)
+    down_w = torch.zeros((rank + 4, 4 * hidden), dtype=torch.bfloat16)
+    valid_spec = (
+        (1, 1, 1),
+        {"H": hidden, "S": 4, "DOWN_ROWS": rank + 4, "FUSE_MLP": False},
+        (1, 1, 1),
+        {"R": rank},
+        rank + 4,
+        tokens,
+    )
+    with pytest.raises(ValueError, match="contiguous BF16"):
+        launch_tiled_combine_down_no_norm(state[: tokens - 1], block, inj, gain, down_w, spec=valid_spec)
+
+    gate = PreparedHyperconnectionGate.__new__(PreparedHyperconnectionGate)
+    # Uninitialized gate fixture (matching test_qwen4_fused_triton_prefill's __new__ stub) must not raise.
+    assert gate.supports_from_combined is False
+    assert gate.outputs_mxfp8 is False
+    gate.implementation = "triton_bptr_4acc"
+    gate._fc_grid = (1, 1, 1)
+    gate._fc_options = {}
+    gate._mxfp8_mode = "mxfp8_only"
+    gate._mxfp8_options = {"WRITE_BF16": False, "WRITE_SCALE_ROWS": False}
+    gate._mxfp8_layout = ()
+    gate.rows, gate.rank, gate.hidden, gate.streams = tokens, rank, hidden, 4
+    src = torch.zeros((tokens, rank), dtype=torch.bfloat16)
+    inv_rms = torch.ones((tokens, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="source"):
+        gate.call_from_combined(src[: tokens - 1], state, inv_rms, gain)
+    with pytest.raises(ValueError, match="inv_rms"):
+        gate.call_from_combined_mxfp8(src, state, inv_rms.to(torch.bfloat16), gain)
+
+
+def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38.staged import _decoder_can_stage
+
+    def _make_decoder(outputs_mxfp8: bool):
+        layer = (
+            SimpleNamespace(gate=SimpleNamespace(outputs_mxfp8=False)),
+            object(),
+            SimpleNamespace(gate=SimpleNamespace(outputs_mxfp8=outputs_mxfp8)),
+            object(),
+        )
+        return SimpleNamespace(
+            _functional_requested=True,
+            row_shard_dma=False,
+            pipelined_prefill=False,
+            layer_outputs=None,
+            context_capture=None,
+            state=SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object()),
+            weights=SimpleNamespace(steering=None),
+            layers=[layer] * 4,
+        )
+
+    assert _decoder_can_stage(_make_decoder(False)) is True
+    assert _decoder_can_stage(_make_decoder(True)) is False
+
+    # Verify SM120 stays on its qualified non-from-combined gate dispatch while SM121 enables it.
+    from hyperflare_recipes.components import hyperconnection_gate as hc_gate
+
+    warmed: list[object] = []
+    monkeypatch.setattr(hc_gate, "warmup_triton", lambda fn, *a, **kw: warmed.append(fn))
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+
+        def is_contiguous(self):
+            return True
+
+    source = _FakeCudaTensor((4224, 256))
+    weight = _FakeCudaTensor((4 * 512, 256))
+    norm = _FakeCudaTensor((4224, 4 * 512))
+    out = _FakeCudaTensor((4224, 512))
+    ws = _FakeCudaTensor((4224, 4 * 512))
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    gate_sm120 = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws, session=None, name="g120", allow_triton_gate=True
+    )
+    assert gate_sm120.supports_from_combined is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(torch, "ones", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    gate_sm121 = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws, session=None, name="g121", allow_triton_gate=True
+    )
+    assert gate_sm121.supports_from_combined is True
+    assert gate_sm121._fc_options["WRITE_MXFP8"] is False
+    assert gate_sm121._fc_options["WRITE_BF16"] is True
+
+    # Small SM121 buckets (<= 4096) without MXFP8 skip unused from-combined warmup.
+    gate_sm121_small = PreparedHyperconnectionGate(
+        _FakeCudaTensor((128, 256)), weight, _FakeCudaTensor((128, 4 * 512)),
+        _FakeCudaTensor((128, 512)), _FakeCudaTensor((128, 4 * 512)),
+        session=None, name="g121_small", allow_triton_gate=True,
+    )
+    assert gate_sm121_small.supports_from_combined is False
+
+    # hidden % 128 != 0 must not enable mxfp8_output_mode (avoids unwritten K-padding in scale_mma).
+    out_192 = _FakeCudaTensor((4224, 192))
+    w_192 = _FakeCudaTensor((4 * 192, 256))
+    norm_192 = _FakeCudaTensor((4224, 4 * 192))
+    ws_192 = _FakeCudaTensor((4224, 4 * 192))
+    gate_unaligned_h = PreparedHyperconnectionGate(
+        source, w_192, norm_192, out_192, ws_192,
+        session=None, name="g121_192", allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+    )
+    assert gate_unaligned_h.supports_from_combined is True
+    assert gate_unaligned_h.outputs_mxfp8 is False
+
+    # emit_mxfp8_scale_rows=False disables WRITE_SCALE_ROWS and avoids full scale_rows allocation.
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+
+    monkeypatch.setattr(
+        b12x_mxfp8,
+        "dense_rows_storage_shapes",
+        lambda r, h: ((r, h), (r, h // 32), (r // 128, h // 128, 32, 4, 4)),
+    )
+    gate_no_sr = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws,
+        session=None, name="g121_nosr", allow_triton_gate=True,
+        mxfp8_output_mode="mxfp8_only", emit_mxfp8_scale_rows=False,
+    )
+    assert gate_no_sr.outputs_mxfp8 is True
+    assert gate_no_sr._mxfp8_options["WRITE_MXFP8"] is True
+    assert gate_no_sr._mxfp8_options["WRITE_BF16"] is False
+    assert gate_no_sr._mxfp8_options["WRITE_SCALE_ROWS"] is False
+    gate_no_sr.enable_bf16_output()
+    assert gate_no_sr._mxfp8_mode == "bf16_and_mxfp8"
+    assert gate_no_sr._mxfp8_options["WRITE_BF16"] is True
+
+
+def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+    from hyperflare_recipes.recipes.qwen38 import moe as moe_mod
+
+    # 1. PreparedHyperconnection.combine_mix_mxfp8_runtime & combine_mix_mlp_mxfp8_runtime wiring.
+    seen_calls = []
+
+    def fake_launch_no_norm(state, block, inj, gain, down_w, *, spec, shared_projected=None, shared_gate=None):
+        seen_calls.append(("no_norm", shared_projected is not None, shared_gate is not None))
+        return state, torch.ones((4, 4)), torch.zeros((4, 256)), inj
+
+    monkeypatch.setattr(hc_mod, "launch_tiled_combine_down_no_norm", fake_launch_no_norm)
+
+    gate_calls = []
+
+    class _FakeGate:
+        outputs_mxfp8 = True
+
+        def call_from_combined_mxfp8(self, bot, comb, inv_rms, gain):
+            gate_calls.append((bot.shape, comb.shape, inv_rms.shape))
+            return torch.zeros((4, 128), dtype=torch.bfloat16), ("v", "sr", "sm")
+
+    following = SimpleNamespace(
+        norm_gain=torch.ones(512),
+        down=SimpleNamespace(weight=torch.zeros((260, 512), dtype=torch.bfloat16)),
+        gate=_FakeGate(),
+    )
+    hc_attn = object.__new__(hc_mod.PreparedHyperconnection)
+    hc_attn.following = following
+    hc_attn._triton_tiled_combine_down_no_norm = ("spec",)
+    hc_attn._triton_tiled_combine_down_no_norm_mlp = None
+
+    assert hc_attn.produces_mxfp8_mix is True
+    assert hc_attn.produces_mxfp8_mix_mlp is False
+    res, mixed, enc, next_inj = hc_attn.combine_mix_mxfp8_runtime(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.bfloat16),
+    )
+    assert enc == ("v", "sr", "sm")
+    assert seen_calls[-1] == ("no_norm", False, False)
+    with pytest.raises(RuntimeError, match="combine_mix_mlp_mxfp8_runtime"):
+        hc_attn.combine_mix_mlp_mxfp8_runtime(
+            torch.zeros((4, 512), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 1), dtype=torch.bfloat16),
+            torch.zeros((4, 4), dtype=torch.bfloat16),
+        )
+
+    hc_mlp = object.__new__(hc_mod.PreparedHyperconnection)
+    hc_mlp.following = following
+    hc_mlp._triton_tiled_combine_down_no_norm = None
+    hc_mlp._triton_tiled_combine_down_no_norm_mlp = ("spec_mlp",)
+
+    assert hc_mlp.produces_mxfp8_mix is False
+    assert hc_mlp.produces_mxfp8_mix_mlp is True
+    res2, mixed2, enc2, next_inj2 = hc_mlp.combine_mix_mlp_mxfp8_runtime(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 1), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.bfloat16),
+    )
+    assert enc2 == ("v", "sr", "sm")
+    assert seen_calls[-1] == ("no_norm", True, True)
+    with pytest.raises(RuntimeError, match="combine_mix_mxfp8_runtime"):
+        hc_mlp.combine_mix_mxfp8_runtime(
+            torch.zeros((4, 512), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 4), dtype=torch.bfloat16),
+        )
+    assert len(gate_calls) == 2
+
+    # 2. PreparedQwenMoe forwards shared_encoded_bases to shared.project_runtime when accepts_encoded.
+    seen_shared_enc = []
+    moe = object.__new__(moe_mod.PreparedQwenMoe)
+    moe.concurrent_shared = None
+    moe.router_projection = lambda x: torch.zeros((4, 8), dtype=torch.bfloat16)
+    moe.routing = lambda logits, **_kw: SimpleNamespace(ids=torch.zeros((4, 2), dtype=torch.int32), weights=torch.ones((4, 2)))
+    moe.experts = lambda x, _ids, _w, **_kw: torch.ones_like(x)
+    moe.shared = SimpleNamespace(
+        accepts_encoded=True,
+        project_runtime=lambda src, *, encoded_bases=None: (
+            seen_shared_enc.append(encoded_bases) or torch.zeros_like(src),
+            torch.zeros((4, 1), dtype=torch.bfloat16),
+        ),
+        finish_runtime=lambda proj, gate, routed=None: routed if routed is not None else proj,
+    )
+    src = torch.zeros((4, 128), dtype=torch.bfloat16)
+    moe.parts_runtime(src, shared_encoded_bases=("v", "sr", "sm"))
+    moe(src, shared_encoded_bases=("v2", "sr2", "sm2"))
+    assert seen_shared_enc == [("v", "sr", "sm"), ("v2", "sr2", "sm2")]
+
+
+def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatch):
+    """PreparedDecoder wires SM121 HC MXFP8 modes, layer-0/1 shared encoding, tiered cache-only, and DFlash2 taps."""
+    import b12x.gemm.blockscaled as blockscaled_mod
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+    import hyperflare_recipes.components.dflash2 as dflash2_mod
+    import hyperflare_recipes.components.embedding as emb_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+    import hyperflare_recipes.components.hyperconnection_gate as gate_mod
+    import hyperflare_recipes.components.tiered_moe_offload as tiered_mod
+    import hyperflare_recipes.recipes.qwen38.attention as attn_mod
+    import hyperflare_recipes.recipes.qwen38.decoder as dec_mod
+    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
+    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
+    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
+    import ignition.components.sampling as sampling_mod
+    import ignition.preparation.examples as examples_mod
+
+    class _FakeMXFP8Weight:
+        pass
+
+    monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
+    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: True)
+    monkeypatch.setattr(
+        b12x_mxfp8,
+        "dense_rows_storage_shapes",
+        lambda rows, cols: ((rows, cols), (rows, cols // 32), (rows, cols // 32)),
+    )
+    monkeypatch.setattr(b12x_mxfp8, "dense_rows_from_bases", lambda v, sr, sm: ("mxfp8_example", v.shape))
+
+    records: dict[str, list] = {"hc": [], "attn": [], "moe": [], "enable_bf16": []}
+
+    class _FakeGateObj:
+        def __init__(self, name, mode):
+            self.name = name
+            self.mode = mode
+            self.outputs_mxfp8 = mode is not None
+
+        def enable_bf16_output(self):
+            records["enable_bf16"].append(self.name)
+            if self.mode == "mxfp8_only":
+                self.mode = "bf16_and_mxfp8"
+
+    class _FakeHC:
+        def __init__(self, module, scratch, *, name, mxfp8_output_mode=None, emit_mxfp8_scale_rows=True, **_kw):
+            self.name = name
+            self.norm_gain = torch.ones(512)
+            self.eps = 1e-6
+            self.gate = _FakeGateObj(name, mxfp8_output_mode)
+            records["hc"].append((name, mxfp8_output_mode, emit_mxfp8_scale_rows))
+
+        def prepare_combine_norm(self, following, **_kw):
+            self.following = following
+
+        def prepare_embed_init(self):
+            return False
+
+        def prepare_combine_only_mlp(self):
+            return False
+
+    all_inputs_encoded_flag = {"value": True}
+
+    class _FakeAttn:
+        def __init__(self, *_args, name, input_encoded=None, cache_only=False, **_kw):
+            self.name = name
+            self.all_inputs_encoded = all_inputs_encoded_flag["value"]
+            self.accepts_input_encoded = True
+            records["attn"].append((name, input_encoded is not None, cache_only))
+
+    class _FakeMoe:
+        def __init__(self, *_args, name, shared_encoding=None, **_kw):
+            self.name = name
+            self.experts = SimpleNamespace(reduces_into_shared=False)
+            records["moe"].append((name, shared_encoding is not None))
+
+    class _FakePLE:
+        def __init__(self, *_args, **_kw):
+            pass
+
+        def prepare_residual_down_mix(self, *_args, **_kw):
+            return False
+
+        def prepare_residual_norm(self, *_args, **_kw):
+            pass
+
+    class _FakeCompletion:
+        def __init__(self, *_args, **_kw):
+            pass
+
+        def prepare(self):
+            pass
+
+    class _FakeContextCapture:
+        def __init__(self, _meta, width, window, **_kw):
+            self.shape = (window, width)
+            self.device = torch.device("cpu")
+
+    monkeypatch.setattr(emb_mod, "PreparedEmbedding", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(gdn_mod, "PreparedGDN", _FakeAttn)
+    monkeypatch.setattr(attn_mod, "PreparedAttention", _FakeAttn)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", _FakeHC)
+    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _FakeMoe)
+    monkeypatch.setattr(ple_mod, "PreparedPLE", _FakePLE)
+    monkeypatch.setattr(sampling_mod, "PreparedCompletion", _FakeCompletion)
+    monkeypatch.setattr(dflash2_mod, "PreparedContextCapture", _FakeContextCapture)
+    monkeypatch.setattr(
+        examples_mod,
+        "declaration_tensor",
+        lambda _ex, _k, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev),
+    )
+
+    tokens, hidden, lowrank = 8192, 128, 256
+    geometry = SimpleNamespace(
+        num_hidden_layers=4,
+        hidden_size=hidden,
+        residual_width=4 * hidden,
+        hc_lowrank=lowrank,
+        hc_count=4,
+        linear_num_value_heads=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=128,
+        vocab_size=256,
+        dflash_capture_mixed_input=True,
+    )
+
+    def _make_inputs(tiered_runtime):
+        monkeypatch.setattr(tiered_mod.TieredMoeRuntime, "from_weights", staticmethod(lambda _w: tiered_runtime))
+        fake_layers = []
+        fake_layer_weights = []
+        for idx in range(4):
+            hc_mod_stub = SimpleNamespace(input_mix_weight_down=SimpleNamespace(weight=torch.zeros((lowrank, 4 * hidden))))
+            ple_stub = SimpleNamespace(
+                key_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+                value_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+            )
+            fake_layers.append(
+                SimpleNamespace(
+                    attn_hyper_connection=hc_mod_stub,
+                    mlp_hyper_connection=hc_mod_stub,
+                    self_attn=SimpleNamespace(),
+                    linear_attn=SimpleNamespace(),
+                    ple=ple_stub,
+                )
+            )
+            if idx % 4 == 3:
+                attn_w = {"qkv_proj": _FakeMXFP8Weight(), "indexer.index_qk_proj": _FakeMXFP8Weight()}
+            else:
+                attn_w = {"qkv_proj": _FakeMXFP8Weight(), "out_proj": object()}
+            moe_w = SimpleNamespace(shared=SimpleNamespace(gate_up=_FakeMXFP8Weight()))
+            fake_layer_weights.append(SimpleNamespace(attention=attn_w, moe=moe_w))
+
+        weights = SimpleNamespace(
+            geometry=geometry,
+            shard=None,
+            layers=fake_layer_weights,
+            tree=SimpleNamespace(
+                model=SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        layers=fake_layers,
+                        embed_tokens=SimpleNamespace(weight=torch.zeros((16, hidden))),
+                        hyper_connection_mixer=SimpleNamespace(),
+                    )
+                ),
+                lm_head=SimpleNamespace(weight=torch.zeros((16, hidden))),
+            ),
+        )
+        scratch = SimpleNamespace(
+            hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            sample_hidden=torch.zeros((1, hidden), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16),
+            embedding=SimpleNamespace(),
+            ple=SimpleNamespace(),
+            qsa=SimpleNamespace(),
+            gdn=SimpleNamespace(),
+            moe=SimpleNamespace(),
+            hyperconnection=SimpleNamespace(block_input=torch.zeros((tokens, hidden), dtype=torch.bfloat16)),
+        )
+        state = SimpleNamespace(
+            mode="prefill",
+            tokens=tokens,
+            rows=1,
+            ple=SimpleNamespace(
+                token_ids=torch.zeros((tokens,), dtype=torch.int32),
+                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            ),
+            gdn=SimpleNamespace(num_tokens=torch.tensor([tokens], dtype=torch.int32)),
+            qsa=SimpleNamespace(),
+            pool=SimpleNamespace(
+                gdn=[None] * 4,
+                ple_convolution=None,
+                layout=SimpleNamespace(speculative_tokens=0),
+            ),
+            requests=None,
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.zeros((1,), dtype=torch.int32),
+                row_generations=torch.zeros((1,), dtype=torch.int32),
+                live_rows=torch.ones((1,), dtype=torch.int32),
+                sample_enabled=torch.zeros((1,), dtype=torch.int32),
+            ),
+            prepare_rope_delta=lambda: None,
+            prepare_residual=lambda *_a, **_kw: None,
+        )
+        return weights, scratch, state
+
+    # Case 1: tiered_moe active -> layer 3 (cache_only) attn_hc promotes to bf16_and_mxfp8;
+    # layers 0/1 skip attention encoding but still prepare mlp_hc bf16_and_mxfp8 + shared_encoding.
+    w1, s1, st1 = _make_inputs(tiered_runtime=object())
+    dec1 = dec_mod.PreparedDecoder(
+        w1, s1, st1, [None] * 4, None, None, SimpleNamespace(overlap=False),
+        None, None, None, session=None, name="dec", sample=False,
+    )
+    assert dec1.last_layer_cache_only is True
+    assert records["hc"] == [
+        ("dec.layer0.attn_hc", None, False),
+        ("dec.layer0.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer1.attn_hc", None, False),
+        ("dec.layer1.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer2.attn_hc", "mxfp8_only", False),
+        ("dec.layer2.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer3.attn_hc", "bf16_and_mxfp8", False),
+    ]
+    assert records["attn"] == [
+        ("dec.layer0.gdn", False, False),
+        ("dec.layer1.gdn", False, False),
+        ("dec.layer2.gdn", True, False),
+        ("dec.layer3.qsa", True, True),
+    ]
+    assert records["moe"] == [
+        ("dec.layer0.moe", True),
+        ("dec.layer1.moe", True),
+        ("dec.layer2.moe", True),
+    ]
+
+    # Case 2: DFlash2 mixed-input capture_context promotes layers[tap + 1][0].gate from mxfp8_only.
+    draft_cfg = SimpleNamespace(target_layers=(1,), attention=SimpleNamespace(window=16))
+    dec1.capture_context(None, draft_cfg)
+    assert records["enable_bf16"] == ["dec.layer2.attn_hc"]
+    assert dec1.layers[2][0].gate.mode == "bf16_and_mxfp8"
+
+    # Case 3: tiered_moe=None -> layer 3 cache_only stays mxfp8_only.
+    for bucket in records.values():
+        bucket.clear()
+    w2, s2, st2 = _make_inputs(tiered_runtime=None)
+    dec_mod.PreparedDecoder(
+        w2, s2, st2, [None] * 4, None, None, SimpleNamespace(overlap=False),
+        None, None, None, session=None, name="dec2", sample=False,
+    )
+    assert ("dec2.layer3.attn_hc", "mxfp8_only", False) in records["hc"]
+
+    # Case 4: attention.all_inputs_encoded=False raises RuntimeError when attn_mxfp8_mode is set.
+    all_inputs_encoded_flag["value"] = False
+    w3, s3, st3 = _make_inputs(tiered_runtime=None)
+    with pytest.raises(RuntimeError, match="requires attention.all_inputs_encoded=True"):
+        dec_mod.PreparedDecoder(
+            w3, s3, st3, [None] * 4, None, None, SimpleNamespace(overlap=False),
+            None, None, None, session=None, name="dec3", sample=False,
+        )

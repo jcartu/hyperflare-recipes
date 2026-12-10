@@ -570,4 +570,24 @@ void tiered_moe_unpack_trellismx_from_atoms(
     int hidden_size
 );
 
+void tiered_moe_mask_csf_active_ids(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor out_ids,
+    int s_active
+);
+
+void tiered_moe_gather_csf_scales(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor exp_w1s,
+    torch::Tensor exp_w2s,
+    torch::Tensor stg_w1s,
+    torch::Tensor stg_w2s,
+    int num_experts,
+    int s_active
+);
+
 }  // namespace tiered_moe

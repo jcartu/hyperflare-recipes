@@ -172,11 +172,14 @@ def test_native_combine_adapter_membership(tmp_path, metadata, monkeypatch):
     from hyperflare_recipes.recipes import ResolvedModel
     from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE as recipe
 
+    import os
     import ignition
 
-    core_tests = Path(ignition.__file__).resolve().parent.parent / "tests" / "preparation"
+    root = Path(os.environ.get("FLARE_TEST_ENGINE_ROOT", Path(ignition.__file__).resolve().parents[1]))
+    core_tests = root / "tests" / "preparation"
     if not (core_tests / "payload_fixture.py").is_file():
         pytest.skip("requires the NVIDIA/hyperflare-inference host-only rank source fixture")
+    monkeypatch.syspath_prepend(str(root))
     monkeypatch.syspath_prepend(str(core_tests))
     from payload_fixture import rank_source
     from helios.tests.signing import publisher
@@ -1112,9 +1115,10 @@ def test_lora_runtime_enforces_capture_handoff_and_refuses_busy_worker_close(tmp
         def close(self):
             self.closed = True
 
+    from ignition.components import async_transfer
+
     reg = _MockRegion()
     buf = reg.host_view.numpy()
-    struct.pack_into("<I", buf, 136, 1)  # STATE_RUNNING
 
     rt2 = LoRARuntime.__new__(LoRARuntime)
     rt2._state_lock = threading.RLock()
@@ -1129,18 +1133,20 @@ def test_lora_runtime_enforces_capture_handoff_and_refuses_busy_worker_close(tmp
     rt2._graph_captured = False
     rt2._has_step_event = False
 
-    with pytest.raises(RuntimeError, match="still running or has in-flight transfers"):
-        rt2.close()
-    assert not reg.closed
-    assert rt2.control_region is reg
-    assert staging.exists()
+    for state in (async_transfer.STATE_RUNNING, async_transfer.STATE_DRAINING, async_transfer.STATE_FAILED_DRAIN):
+        struct.pack_into("<I", buf, 136, state)
+        with pytest.raises(RuntimeError, match="still running or has in-flight transfers"):
+            rt2.close()
+        assert not reg.closed
+        assert rt2.control_region is reg
+        assert staging.exists()
 
     # Busy-worker refusal must leave runtime open & retryable.
     assert not getattr(rt2, "_closed", False)
 
     # Stopped worker with empty ring and zero inflight, but unretired commands (submitted != retired),
     # must STILL refuse teardown and remain open & retryable.
-    struct.pack_into("<I", buf, 136, 0)  # STATE_STOPPED
+    struct.pack_into("<I", buf, 136, async_transfer.STATE_STOPPED)
     struct.pack_into("<Q", buf, 192, 3)  # submitted_cmds = 3
     struct.pack_into("<Q", buf, 200, 2)  # completed_cmds = 2
     with pytest.raises(RuntimeError, match="still running or has in-flight transfers"):
@@ -1364,6 +1370,7 @@ def test_qwen38_parameters_validate_and_runtime_enforce_slot_capacity_and_packag
     dec.context_capture = None
     dec.weights = SimpleNamespace(steering=None)
     dec.pipelined_prefill = True
+    dec.reductions = ()
     dec._lora = _StubLora()
     dec.row_shard_dma = dec._allow_row_shard_dma(TensorParallelShard(rank=0, world_size=4), None, 40)
     assert dec.row_shard_dma is False

@@ -1202,6 +1202,15 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
                 inflight_slot[idx] = -1;
                 inflight_is_bypass[idx] = 0;
                 if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
+            } else {
+                if (vram_owner[v_inf] == e || vram_owner[v_inf] == idx) vram_owner[v_inf] = -1;
+                if (vram_slot_comp[v_inf] == inflight_comp[idx]) {
+                    vram_slot_comp[v_inf] = -1;
+                    if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[v_inf] = 0;
+                }
+                inflight_slot[idx] = -1;
+                inflight_is_bypass[idx] = 0;
+                if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
             }
         }
         if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;

@@ -29,6 +29,7 @@ from ignition.components.capacity import (
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.parameters import (
@@ -801,31 +802,30 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         with core_storage.transient(allow_pinned=True):
             parameters = ReferenceParameters(checkpoint)
             parameters.load_ordinary(device)
-            with core_storage.transient(allow_pinned=True):
-                sequence = torch.zeros(1, dtype=torch.int64, device=device)
-                frame = torch.zeros(1, dtype=torch.int32, device=device)
-                delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
-                    capacity=max(config.prefill_chunk_size, config.decode_tokens),
-                    sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
-                verification_samples = (config.request_capacity * max(config.speculative_widths)
-                                        if config.packed_verification else config.decode_tokens)
-                execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
-                    yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
-                    index_memory_limit=max(256 << 20, config.context * 1024),
-                    sampler_topk=0, confidence_temperature=1.)
-                model = ReferenceModel(parameters, None, delivery, execution=execution,
-                    context=config.context, request_capacity=config.request_capacity,
-                    prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
-                    yoco_keep_tokens=yoco_keep_tokens)
-            del parameters
-            gc.collect()
-            release_unused()
-            with core_storage.transient():
-                _bind_reference_draft_heads(model, config)
-                if config.sm103.host_embed_tokens:
-                    from .reference_model import relocate_embed_tokens_to_host
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
+            capacity=max(config.prefill_chunk_size, config.decode_tokens),
+            sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
+        verification_samples = (config.request_capacity * max(config.speculative_widths)
+                                if config.packed_verification else config.decode_tokens)
+        execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
+            yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
+            index_memory_limit=max(256 << 20, config.context * 1024),
+            sampler_topk=0, confidence_temperature=1.)
+        model = ReferenceModel(parameters, None, delivery, execution=execution,
+            context=config.context, request_capacity=config.request_capacity,
+            prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
+            yoco_keep_tokens=yoco_keep_tokens)
+        del parameters
+        gc.collect()
+        release_unused()
+        with core_storage.transient():
+            _bind_reference_draft_heads(model, config)
+            if config.sm103.host_embed_tokens:
+                from .reference_model import relocate_embed_tokens_to_host
 
-                    relocate_embed_tokens_to_host(model, core_storage)
+                relocate_embed_tokens_to_host(model, core_storage)
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
@@ -882,8 +882,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     with core_storage.transient():
         _bind_reference_draft_heads(model, config)
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
 
     target_small_rows = sorted({
@@ -1136,7 +1134,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
 
-    transient.close()
     release_unused()
     torch.cuda.empty_cache()
     if progress is not None:
@@ -1168,9 +1165,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        # Materialized serving plan bindings and preparation workspaces intentionally survive
-        # tuning pool retirement until arena.release_preparation() and serving teardown.
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
@@ -1494,7 +1489,7 @@ def _capture_w4a8_resident_repack(
 
     # Materialize every kernel before graph capture while repack_needed == 0 so live prepared GPU
     # weights stay untouched and stream capture never triggers lazy module loading.
-    transient_ctx = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    transient_ctx = transient_storage_context(core_storage)
     with torch.cuda.device(device), transient_ctx:
         caller_stream = torch.cuda.current_stream(device)
         stream.wait_stream(caller_stream)
@@ -1621,8 +1616,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         lcm_shards=lcm_shards,
     )
     dfly_identity = None
-    # Weight loading retains CSF scale scratch and decoder buffers alongside temporary staging.
-    with core_storage.transient(allow_pinned=True):
+    with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                     dspark=config.dspark and not config.is_dfly2,
                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
@@ -1670,9 +1664,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
-    transient = contextlib.ExitStack()
-    # Model state construction retains serving buffers while retiring construction temporaries.
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
@@ -1996,7 +1987,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         capacity=capacity, admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    transient.close()
     release_unused()
     torch.cuda.empty_cache()
     if progress is not None:
@@ -2012,9 +2002,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        # Materialized serving plan bindings and preparation workspaces intentionally survive
-        # tuning pool retirement until arena.release_preparation() and serving teardown.
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id

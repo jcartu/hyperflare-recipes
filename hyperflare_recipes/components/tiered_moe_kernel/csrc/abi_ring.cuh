@@ -5,6 +5,7 @@
 // parallel SMEM reductions, and persistent directory metadata layout.
 #pragma once
 
+#include <async_transfer_abi.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -16,73 +17,11 @@
 
 namespace tiered_moe {
 
-// ==================== Helios AsyncTransfer ABI v1 (matches helios/src/async_transfer/ring.rs) ====================
+using namespace flare::async_transfer;
 
-constexpr uint32_t ABI_VERSION = 1;
-constexpr uint32_t OPCODE_DISK_TO_HOST = 1;
-constexpr uint32_t OPCODE_HOST_TO_DEV = 2;
-constexpr uint32_t OPCODE_DISK_TO_DEV = 3;
-constexpr uint32_t OPCODE_CANCEL_EPOCH = 4;
-constexpr uint32_t OPCODE_DEV_TO_HOST = 5;
-
-constexpr uint32_t PRIO_DEMAND = 0;
-constexpr uint32_t PRIO_PREFETCH = 1;
-constexpr uint32_t PRIO_WARM = 2;
-
-constexpr uint32_t STATE_RUNNING = 1;
-constexpr uint32_t FLAG_DEVICE_COMPLETIONS = 1u << 0;
-constexpr uint64_t BOUNCE_HOST_OFFSET = 0xffffffffffffffffULL;
-
-constexpr int SMEM_CAP = 1024;
-constexpr int MAX_STAGING_SLOTS = 256;
-constexpr int MAX_DEPTH_SLOTS = 136;
-
-struct alignas(64) ControlHeader {
-    // Cache line 0 (0..64): startup geometry populated by Helios before tuning graphs run.
-    uint32_t abi_version;
-    uint32_t flags;
-    uint32_t ring_capacity;
-    uint32_t completion_slots;
-    uint32_t extent_count;
-    uint32_t alignment;
-    uint64_t device_pool_base;
-    uint64_t device_pool_bytes;
-    uint64_t host_pool_bytes;
-    uint64_t device_completions_base;
-    uint64_t _pad0;
-    // Cache line 1 (64..128): GPU producer doorbells.
-    uint64_t cmd_tail;
-    uint64_t active_epoch;
-    uint64_t _pad1[6];
-    // Cache line 2 (128..192): host consumer progress and status.
-    uint64_t cmd_head;
-    uint32_t worker_state;
-    uint32_t last_error;
-    uint64_t _pad2[6];
-    // Cache line 3 (192..256): host telemetry counters.
-    uint64_t submitted_cmds;
-    uint64_t completed_cmds;
-    uint64_t canceled_cmds;
-    uint64_t rejected_cmds;
-    uint64_t bytes_disk_to_host;
-    uint64_t bytes_host_to_dev;
-    uint64_t bytes_disk_to_dev;
-    uint64_t active_inflight;
-};
+// Consumer-side ABI layout guards: stage_cmd serializes TransferCommand as eight raw u64 words,
+// and ring_ptr / completions_ptr / runtime.py assume fixed header and command byte strides.
 static_assert(sizeof(ControlHeader) == 256, "ControlHeader ABI size mismatch");
-
-struct alignas(64) TransferCommand {
-    uint32_t opcode;
-    uint32_t priority;
-    uint32_t extent_id;
-    uint32_t completion_slot;
-    uint64_t host_offset;
-    uint64_t device_offset;
-    uint64_t nbytes;
-    uint64_t epoch;
-    uint64_t signal_value;
-    uint64_t _reserved;
-};
 static_assert(sizeof(TransferCommand) == 64, "TransferCommand ABI size mismatch");
 static_assert(offsetof(TransferCommand, opcode) == 0, "TransferCommand::opcode offset mismatch");
 static_assert(offsetof(TransferCommand, priority) == 4, "TransferCommand::priority offset mismatch");
@@ -94,6 +33,10 @@ static_assert(offsetof(TransferCommand, nbytes) == 32, "TransferCommand::nbytes 
 static_assert(offsetof(TransferCommand, epoch) == 40, "TransferCommand::epoch offset mismatch");
 static_assert(offsetof(TransferCommand, signal_value) == 48, "TransferCommand::signal_value offset mismatch");
 static_assert(offsetof(TransferCommand, _reserved) == 56, "TransferCommand::_reserved offset mismatch");
+
+constexpr int SMEM_CAP = 1024;
+constexpr int MAX_STAGING_SLOTS = 256;
+constexpr int MAX_DEPTH_SLOTS = 136;
 
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
     uint64_t v;
@@ -109,6 +52,10 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 
 __device__ __forceinline__ uint64_t ld_comp_u64(const uint64_t* ptr, bool is_dev) {
     return is_dev ? ld_acquire_gpu_u64(ptr) : ld_acquire_sys_u64(ptr);
+}
+
+__device__ __forceinline__ bool comp_is_error(uint64_t val) {
+    return (val & COMPLETION_ERROR_BIT) != 0ULL;
 }
 
 __device__ __forceinline__ uint64_t shfl_down_u64(uint64_t v, int off) {
@@ -139,11 +86,13 @@ __device__ __forceinline__ uint64_t* completions_ptr(ControlHeader* hdr, uint64_
         return dev_comp;
     }
     return reinterpret_cast<uint64_t*>(
-        reinterpret_cast<uint8_t*>(hdr) + 256 + static_cast<size_t>(hdr->ring_capacity) * 64);
+        reinterpret_cast<uint8_t*>(hdr) + sizeof(ControlHeader)
+        + static_cast<size_t>(hdr->ring_capacity) * sizeof(TransferCommand));
 }
 
 __device__ __forceinline__ TransferCommand* ring_ptr(ControlHeader* hdr) {
-    return reinterpret_cast<TransferCommand*>(reinterpret_cast<uint8_t*>(hdr) + 256);
+    return reinterpret_cast<TransferCommand*>(
+        reinterpret_cast<uint8_t*>(hdr) + sizeof(ControlHeader));
 }
 
 __device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail);
@@ -252,7 +201,14 @@ __device__ __forceinline__ bool wait_cookie(
     bool is_dev
 ) {
     uint32_t spins = 0;
-    while (ld_comp_u64(comp + slot, is_dev) < expected) {
+    while (true) {
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val)) {
+            return false;
+        }
+        if (val >= expected) {
+            return true;
+        }
         if ((++spins & 0x3ffffu) == 0u) {
             if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
         }
@@ -260,7 +216,6 @@ __device__ __forceinline__ bool wait_cookie(
         __nanosleep(64);
 #endif
     }
-    return true;
 }
 
 // Parallel 256-thread argmin over SMEM u64 array `scores[0..cap)`.
@@ -575,26 +530,32 @@ __device__ __forceinline__ bool acquire_cookie_group(
     if (cur >= part_len) cur = 0;
     const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
 
-    if (comp_slot_expected != nullptr) {
+    if (comp != nullptr) {
         const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
         const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
         bool flushed = false;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t slot = comp_group_slot(comp_slots, base, k);
-            const uint64_t prev = comp_slot_expected[slot];
-            const bool prev_live = (prev > 0)
-                && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
-                && (prev <= cur_cookie);
-            if (prev_live && ld_comp_u64(comp + slot, is_dev) < prev) {
-                if (!blocking) {
-                    return false;
-                }
-                if (!flushed) {
-                    commit_ring_tail(hdr, ring_cap, tail);
-                    flushed = true;
-                }
-                if (!wait_cookie(hdr, comp, slot, prev, is_dev)) {
-                    return false;
+            const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+            if (comp_is_error(val)) {
+                return false;
+            }
+            if (comp_slot_expected != nullptr) {
+                const uint64_t prev = comp_slot_expected[slot];
+                const bool prev_live = (prev > 0)
+                    && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
+                    && (prev <= cur_cookie);
+                if (prev_live && val < prev) {
+                    if (!blocking) {
+                        return false;
+                    }
+                    if (!flushed) {
+                        commit_ring_tail(hdr, ring_cap, tail);
+                        flushed = true;
+                    }
+                    if (!wait_cookie(hdr, comp, slot, prev, is_dev)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -621,7 +582,8 @@ __device__ __forceinline__ bool acquire_cookie_group(
 }
 
 // Check that all `n_cmds` contiguous completion slots starting at `base` (within its partition)
-// reached `>= cookie`, handling out-of-order io_uring completions across multi-extent reads.
+// reached `>= cookie` without a bit-63 fault sentinel, handling out-of-order io_uring completions
+// across multi-extent reads.
 __device__ __forceinline__ bool slot_group_done(
     const uint64_t* comp,
     uint32_t comp_slots,
@@ -634,7 +596,8 @@ __device__ __forceinline__ bool slot_group_done(
     const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t slot = comp_group_slot(comp_slots, static_cast<uint32_t>(base), k);
-        if (ld_comp_u64(comp + slot, is_dev) < cookie) {
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val) || val < cookie) {
             return false;
         }
     }

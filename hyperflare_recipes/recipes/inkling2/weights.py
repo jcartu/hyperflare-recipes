@@ -8,7 +8,7 @@ from functools import cached_property
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader
+from hyperflare_recipes.components.weights import DirectWeightLoader, retained_storage_context
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 from .attention import AttentionWeights, attention_weights
@@ -172,10 +172,11 @@ class InklingWeightLoader(DirectWeightLoader):
         local = last - first
         w13_rows = (2 * local + 127) // 128 * 128
         w2_cols = (local // 16 + 3) // 4 * 4
-        return tuple(
-            torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
-            for shape in ((c.experts, w13_rows, c.hidden // 16), (c.experts, c.hidden, w2_cols))
-        )
+        with retained_storage_context():
+            return tuple(
+                torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
+                for shape in ((c.experts, w13_rows, c.hidden // 16), (c.experts, c.hidden, w2_cols))
+            )
 
     @cached_property
     def quantization(self):

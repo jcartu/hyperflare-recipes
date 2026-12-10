@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, retained_storage_context
 from ignition.preparation.checkpoint import IndexedCheckpoint
 from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
 from ignition.preparation.rebuild_manifest import weight_container
@@ -323,8 +323,9 @@ class GlmWeightLoader(DirectWeightLoader):
         if type(expert_count) is not int or not 1 <= expert_count <= 288:
             raise ValueError("GLM expert count must be in [1, 288]")
         local = 2048 // self.shard.world_size
-        return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
-            (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
+        with retained_storage_context():
+            return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
+                (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
 
     def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
         prefix = self._layer(45)

@@ -1265,3 +1265,238 @@ def fused_selector_draft_walk(
         RUNNING, has_active_limits, compact,
         num_warps=num_warps, enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _fused_lattice_draft_walk(
+    Scores, ShortlistIds, InitialPred,
+    Histogram, Slots, Generations, LiveRows, Generation, Status, TopK, Params,
+    GrammarMask, GrammarEnabled, Seed, BaseOffset, Active, Limits,
+    OutSupportIds, OutSupportProbs, OutSampled, OutValid,
+    scores_b_stride, scores_t_stride, scores_p_stride,
+    id_b_stride, id_t_stride,
+    hist_stride, mask_stride,
+    V: tl.constexpr,
+    CAPACITY: tl.constexpr, BATCH: tl.constexpr, BATCH_PAD: tl.constexpr,
+    DEPTH: tl.constexpr, D_PAD: tl.constexpr,
+    SUPPORT: tl.constexpr, K_PAD: tl.constexpr, K_OUT: tl.constexpr,
+    RUNNING_VAL: tl.constexpr,
+    HAS_ACTIVE_LIMITS: tl.constexpr,
+    COMPACT_OUT: tl.constexpr,
+):
+    """Single per-request walk over a precomputed [B, D, K, K] transition lattice."""
+    row = tl.program_id(0)
+    row_i64 = row.to(tl.int64)
+    live, safe = _row_is_live(
+        Slots, Generations, LiveRows, Generation, Status,
+        row, CAPACITY, BATCH, BATCH_PAD, RUNNING_VAL,
+    )
+    row_active = (tl.load(Active + row) != 0) if HAS_ACTIVE_LIMITS else True
+    row_limit = tl.load(Limits + row) if HAS_ACTIVE_LIMITS else (DEPTH + 1)
+
+    temperature = tl.load(Params + safe * 6)
+    top_p = tl.load(Params + safe * 6 + 1)
+    min_p = tl.load(Params + safe * 6 + 2)
+    repetition = tl.load(Params + safe * 6 + 3)
+    presence = tl.load(Params + safe * 6 + 4)
+    frequency = tl.load(Params + safe * 6 + 5)
+    neutral = (
+        (repetition == 1.0)
+        & (presence.to(tl.int32, bitcast=True) == 0)
+        & (frequency.to(tl.int32, bitcast=True) == 0)
+    )
+    grammar_enabled = tl.load(GrammarEnabled + safe) != 0
+    raw_top_k = tl.load(TopK + safe)
+    top_k = tl.minimum(tl.maximum(tl.where(raw_top_k > 0, raw_top_k, V), 1), 64)
+    temp_divisor = tl.where(temperature > 0.0, temperature, 1.0)
+    seed = tl.load(Seed + row)
+    base_offset = tl.load(BaseOffset + row)
+
+    k_offs = tl.arange(0, K_PAD)
+    is_support = k_offs < SUPPORT
+    d_offs = tl.arange(0, D_PAD)
+    prev_token = tl.load(InitialPred + row).to(tl.int64)
+    prev_ids = tl.zeros((K_PAD,), dtype=tl.int64)
+    prefix_tokens = tl.full((D_PAD,), -1, dtype=tl.int32)
+
+    for t in range(DEPTH):
+        raw_ids = tl.load(
+            ShortlistIds + row_i64 * id_b_stride + t * id_t_stride + k_offs,
+            mask=is_support, other=0,
+        ).to(tl.int64)
+        if t == 0:
+            prev_idx = tl.full((), 0, dtype=tl.int32)
+        else:
+            prev_idx = tl.argmax((is_support & (prev_ids == prev_token)).to(tl.int32), axis=0, tie_break_left=True)
+        score = tl.load(
+            Scores + row_i64 * scores_b_stride + t * scores_t_stride
+            + prev_idx.to(tl.int64) * scores_p_stride + k_offs,
+            mask=is_support, other=-float("inf"),
+        ).to(tl.float32)
+
+        present = is_support & (raw_ids >= 0) & (raw_ids < V)
+        token_i32 = raw_ids.to(tl.int32)
+        if not neutral:
+            count = tl.load(Histogram + safe * hist_stride + token_i32, mask=present, other=0)
+            matches = (
+                (token_i32[:, None] == prefix_tokens[None, :])
+                & (d_offs[None, :] < t)
+                & (prefix_tokens[None, :] >= 0)
+                & (prefix_tokens[None, :] < V)
+            )
+            count += tl.sum(matches.to(tl.int32), axis=1)
+            score = tl.where(count > 0, tl.where(score > 0.0, tl.math.div_rn(score, repetition), score * repetition), score)
+            score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
+        score = tl.math.div_rn(score, temp_divisor)
+        if grammar_enabled:
+            word = tl.load(GrammarMask + safe * mask_stride + token_i32 // 32, mask=present, other=0)
+            score = tl.where(((word >> (token_i32 % 32)) & 1) != 0, score, -float("inf"))
+
+        has_nan = tl.max((present & (score != score)).to(tl.int32), axis=0)
+        max_pre = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(present, score, -float("inf")), axis=0))
+        valid_pre = live & (max_pre == max_pre) & (tl.abs(max_pre) < float("inf"))
+
+        keys = tl.where(
+            present,
+            (_orderable(score).to(tl.int64) << 32) | (2147483647 - token_i32).to(tl.int64),
+            tl.full((K_PAD,), -9223372036854775808, dtype=tl.int64),
+        )
+        sorted_keys = tl.sort(keys, descending=True)
+        s_ordered = (sorted_keys >> 32).to(tl.int32)
+        s_scores = tl.where(s_ordered < 0, s_ordered ^ 2147483647, s_ordered).to(tl.float32, bitcast=True)
+        s_tokens = 2147483647 - (sorted_keys & 2147483647).to(tl.int32)
+        s_present = sorted_keys != -9223372036854775808
+        s_finite = s_present & (s_scores == s_scores) & (s_scores != float("inf")) & (s_scores != -float("inf"))
+
+        pivot = tl.max(tl.where((k_offs == top_k - 1) & s_present, s_scores, -float("inf")), axis=0)
+        kept = s_finite & (s_scores >= pivot)
+        max_kept = tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)
+        weights = tl.where(kept, tl.exp(s_scores - max_kept), 0.0)
+        probs = weights / tl.sum(weights, axis=0)
+        before_prob = tl.cumsum(probs, axis=0) - probs
+        cutoff = tl.min(tl.where(kept & (before_prob < top_p), probs, float("inf")), axis=0)
+        kept &= probs >= cutoff
+        probs = tl.where(kept, probs, 0.0)
+        probs = probs / tl.sum(probs, axis=0)
+        kept &= (probs > 0.0) & (probs >= tl.max(probs, axis=0) * min_p)
+        probs = tl.where(kept, probs, 0.0)
+        mass = tl.sum(probs, axis=0)
+        valid = valid_pre & (mass > 0.0) & (mass == mass) & (mass != float("inf"))
+        probs = probs / tl.where(mass > 0.0, mass, 1.0)
+
+        step_offset = ((base_offset + (4 * t).to(tl.int64)) & tl.full((), 4294967295, dtype=tl.int64)).to(tl.uint32)
+        uniform = tl.rand(seed, step_offset)
+        cumulative = tl.cumsum(probs, axis=0)
+        last_kept = tl.max(tl.where(kept, k_offs, 0), axis=0)
+        chosen = tl.minimum(tl.sum(((cumulative <= uniform) & kept).to(tl.int32), axis=0), last_kept)
+        sampled_token = tl.sum(tl.where(k_offs == chosen, s_tokens, 0), axis=0)
+        sampled = tl.where(valid, sampled_token, 0)
+
+        step_idx = (row_i64 * DEPTH + t) if COMPACT_OUT else (t * BATCH + row_i64)
+        sup_base = step_idx * K_OUT
+        sup_ids = tl.where(valid & kept, s_tokens, 0).to(tl.int64)
+        if COMPACT_OUT:
+            sup_probs = tl.where(valid, tl.where(kept, probs, 0.0), tl.where(k_offs == 0, 1.0, 0.0))
+        else:
+            zero_prob = tl.sum(tl.where(kept & (s_tokens == 0), probs, 0.0), axis=0)
+            pad_prob = tl.where(valid, zero_prob, 1.0)
+            sup_probs = tl.where(valid, tl.where(kept, probs, zero_prob), 1.0)
+            if K_OUT > K_PAD:
+                for tail in tl.static_range(K_PAD, K_OUT, K_PAD):
+                    tl.store(OutSupportIds + sup_base + tail + k_offs, tl.zeros((K_PAD,), dtype=tl.int64))
+                    tl.store(OutSupportProbs + sup_base + tail + k_offs, tl.full((K_PAD,), pad_prob, dtype=tl.float32))
+        tl.store(OutSupportIds + sup_base + k_offs, sup_ids, mask=k_offs < K_OUT)
+        tl.store(OutSupportProbs + sup_base + k_offs, sup_probs, mask=k_offs < K_OUT)
+        tl.store(OutSampled + step_idx, sampled.to(tl.int64))
+        tl.store(OutValid + step_idx, (valid & row_active & (t < row_limit - 1)) if HAS_ACTIVE_LIMITS else valid)
+
+        prev_ids = raw_ids
+        prev_token = sampled.to(tl.int64)
+        prefix_tokens = tl.where(d_offs == t, sampled, prefix_tokens)
+
+
+def can_fused_lattice_draft_walk(
+    scores, shortlist_ids, initial_pred,
+    requests, slots, generations, live_rows, seed, base_offset, block_state,
+    *, active=None, limits=None, compact: bool = False,
+) -> bool:
+    """Return True when a [B, D, K, K] transition lattice satisfies the fused walk contract."""
+    if not isinstance(scores, torch.Tensor) or not scores.is_cuda or scores.ndim != 4:
+        return False
+    device = scores.device
+    vocab = getattr(requests, "vocab_size", 0)
+    cap = getattr(requests, "capacity", 0)
+    if not 0 < vocab < 2**31 or cap <= 0 or block_state is None or (active is None) != (limits is None):
+        return False
+    if compact and (active is None or limits is None):
+        return False
+    batch, depth, prev_k, support = scores.shape
+    if (prev_k != support
+            or not (1 <= batch <= _MAX_FUSED_WALK_BATCH and 1 <= depth <= _MAX_FUSED_WALK_DEPTH
+                    and 1 <= support <= _MAX_FUSED_WALK_SUPPORT)
+            or not _tensor_ok(scores, device, None, (torch.float32, torch.bfloat16), contig=False)
+            or not _tensor_ok(shortlist_ids, device, (batch, depth, support), (torch.int64,), contig=False)):
+        return False
+    int_t = (torch.int32, torch.int64)
+    checks = [
+        (requests.histogram, (cap, vocab), (torch.int32,), False),
+        (requests.grammar_mask, (cap, triton.cdiv(vocab, 32)), (torch.int32,), False),
+        (requests.parameters, (cap, 6), (torch.float32,), True),
+        (requests.generation, (cap,), int_t, True),
+        (requests.status, (cap,), int_t, True),
+        (requests.top_k, (cap,), int_t, True),
+        (requests.grammar_enabled, (cap,), (torch.bool, torch.uint8, *int_t), True),
+        (initial_pred, (batch,), (torch.int64,), True),
+        (slots, (batch,), int_t, True),
+        (generations, (batch,), (requests.generation.dtype,), True),
+        (live_rows, (1,), int_t, True),
+        (seed, (batch,), (torch.int64,), True),
+        (base_offset, (batch,), (torch.int64,), True),
+    ]
+    if active is not None:
+        checks.extend([
+            (active, (batch,), (torch.bool,), True),
+            (limits, (batch,), int_t, True),
+        ])
+    if any(not _tensor_ok(t, device, sh, dt, contig=cg) for t, sh, dt, cg in checks):
+        return False
+    expected = PreparedDraftBlockBroadcast.broadcast_layout(
+        batch, depth, support_width=support if compact else DRAFT_CANDIDATES, compact=compact,
+    )
+    return all(key in block_state and _tensor_ok(block_state[key], device, sh, (dt,)) for key, (sh, dt) in expected.items())
+
+
+def fused_lattice_draft_walk(
+    scores, shortlist_ids, initial_pred,
+    requests, slots, generations, live_rows, seed, base_offset, block_state,
+    *, active=None, limits=None, compact: bool = False,
+) -> None:
+    """Execute a full sequential LiLiCorr transition-lattice sampling walk in one kernel launch."""
+    from ignition.components.sampling import RUNNING
+
+    batch, depth, _, support = scores.shape
+    batch_pad = max(2, triton.next_power_of_2(batch))
+    d_pad = max(2, triton.next_power_of_2(depth))
+    k_pad = max(2, triton.next_power_of_2(support))
+    k_out = support if compact else DRAFT_CANDIDATES
+    has_active_limits = active is not None and limits is not None
+    if compact and not has_active_limits:
+        raise ValueError("compact fused lattice draft walk requires active and limits tensors")
+    torch.library.wrap_triton(_fused_lattice_draft_walk)[(batch,)](
+        scores, shortlist_ids, initial_pred,
+        requests.histogram, slots, generations, live_rows,
+        requests.generation, requests.status, requests.top_k, requests.parameters,
+        requests.grammar_mask, requests.grammar_enabled, seed, base_offset,
+        active if has_active_limits else requests.grammar_enabled,
+        limits if has_active_limits else slots,
+        block_state["support_ids"], block_state["support_probabilities"],
+        block_state["sampled"], block_state["valid"],
+        scores.stride(0), scores.stride(1), scores.stride(2),
+        shortlist_ids.stride(0), shortlist_ids.stride(1),
+        requests.histogram.stride(0), requests.grammar_mask.stride(0),
+        int(requests.vocab_size), int(requests.capacity),
+        batch, batch_pad, depth, d_pad,
+        support, k_pad, k_out,
+        RUNNING, has_active_limits, compact,
+        num_warps=2, enable_fp_fusion=False,
+    )

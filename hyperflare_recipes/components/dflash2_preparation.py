@@ -22,7 +22,7 @@ class DFlash2Preparation:
                  vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
                  final_logit_softcapping=None, selector_softcap_mode="before_correction",
                  valid_vocabulary=None, embedding_norm_weight=None,
-                 ):
+                 head_activation_mode="a16", lora_runtime=None):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
             raise ValueError("DFlash2 verification capacity must be an integer in [1,16]")
@@ -41,7 +41,8 @@ class DFlash2Preparation:
         self.logprob_runtime = logprob_runtime
         self.markov_runtime = None
         self.owners = []
-        lora_runtime = getattr(weights, "lora", None)
+        if lora_runtime is None:
+            lora_runtime = getattr(weights, "lora", None)
         self.forwards = SimpleNamespace(decoder=decoder,
             context=partial(PreparedContext, runtime=gather_runtime, coordinator=coordinator, examples=self.examples),
             draft=partial(PreparedDraft, embedding=embedding, head=head,
@@ -50,7 +51,7 @@ class DFlash2Preparation:
                 embedding_norm_weight=embedding_norm_weight,
                 embedding_runtime=gather_runtime, examples=self.examples,
                 shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime,
-                lora_runtime=lora_runtime), markov=None)
+                head_activation_mode=head_activation_mode, lora_runtime=lora_runtime), markov=None)
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
         block_size = width if block_size is None else block_size

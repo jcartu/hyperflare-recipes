@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 from torch.utils.cpp_extension import load
+from ignition.components import async_transfer
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _SOURCES = ("bindings.cpp", "lora_swap.cu", "lora_kernels.cu")
@@ -30,6 +31,7 @@ def _csrc_digest() -> str:
         h.update(b"\0")
         h.update((_CSRC_DIR / name).read_bytes())
         h.update(b"\0")
+    h.update(b"async_transfer_abi.h\0" + async_transfer.header_path().read_bytes())
     h.update(f"{torch.__version__}|{torch.version.cuda}".encode("utf-8"))
     return h.hexdigest()[:16]
 
@@ -98,7 +100,7 @@ def _build(cache_dir: Path, sm_major: int, sm_minor: int, digest: str) -> Any:
     return load(
         name=f"flare_lora_swap_ext_{sm_major}{sm_minor}_{digest}",
         sources=[str(_CSRC_DIR / s) for s in _SOURCES],
-        extra_include_paths=[str(_CSRC_DIR)],
+        extra_include_paths=[str(_CSRC_DIR), str(async_transfer.include_dir())],
         extra_cflags=["-O3", "-std=c++20"],
         extra_cuda_cflags=[
             "-O3",

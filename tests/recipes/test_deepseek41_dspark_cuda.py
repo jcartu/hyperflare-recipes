@@ -11,7 +11,7 @@ import torch
 from b12x.preparation import PreparationSession
 from b12x.sequence import engram
 from b12x.sequence.engram.reference import hash_reference
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 
 from ignition.components.engram import EngramInputs, PreparedEngramRequests
 from ignition.components.readiness import ReadinessTimings

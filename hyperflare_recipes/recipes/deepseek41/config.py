@@ -8,6 +8,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from hyperflare_recipes.parameters import mxfp8_packed_bytes
+
 
 @dataclass(frozen=True)
 class CacheSource:
@@ -86,13 +88,6 @@ def row_shard_attention_encoder_layers(config):
     return tuple(range(stop))
 
 
-def _mxfp8_packed_bytes(rows: int, cols: int) -> int:
-    if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
-        raise ValueError("replicated MXFP8 attention projections require positive 128-aligned dimensions")
-    values = rows * cols
-    return values + 2 * (values // 32)
-
-
 def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     """Per-rank device bytes for one layer's replicated MXFP8 projections and FP32 sinks.
 
@@ -103,9 +98,9 @@ def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     heads_dim = text["num_attention_heads"] * text["head_dim"]
     groups_rank = text["o_groups"] * text["o_lora_rank"]
     group_width = heads_dim // text["o_groups"]
-    q_b_bytes = _mxfp8_packed_bytes(heads_dim, text["q_lora_rank"])
-    wo_a_bytes = _mxfp8_packed_bytes(groups_rank, group_width)
-    wo_b_bytes = _mxfp8_packed_bytes(text["hidden_size"], groups_rank)
+    q_b_bytes = mxfp8_packed_bytes(heads_dim, text["q_lora_rank"])
+    wo_a_bytes = mxfp8_packed_bytes(groups_rank, group_width)
+    wo_b_bytes = mxfp8_packed_bytes(text["hidden_size"], groups_rank)
     sink_bytes = text["num_attention_heads"] * 4
     return q_b_bytes + wo_a_bytes + wo_b_bytes + sink_bytes
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import itertools
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -1258,3 +1259,191 @@ def _op_add_bf16_if_active(
 @_op_add_bf16_if_active.register_fake
 def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
     pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_expand_csf_scales",
+    mutates_args=("valid_active_ids", "stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
+)
+def _op_expand_csf_scales(
+    csf_w1s_view: torch.Tensor,
+    csf_w2s_view: torch.Tensor,
+    active_count: torch.Tensor,
+    active_expert_ids: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    valid_active_ids: torch.Tensor,
+    stg_w1s: torch.Tensor,
+    stg_w2s: torch.Tensor,
+    exp_w1s: torch.Tensor,
+    exp_w2s: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    s_active: int,
+    cache_dir: str,
+) -> None:
+    from b12x._lib.quant.csf_blocks import (
+        BlockStorageLayout,
+        CsfBlockPayload,
+        Nvfp4CompactBlockPlane,
+    )
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair, decode_nvfp4_csf_pair
+
+    def _full_plane(view: torch.Tensor, rows: int, cols: int) -> Nvfp4CompactBlockPlane:
+        layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
+        storage = view.untyped_storage()
+        avail = storage.nbytes() - view.storage_offset()
+        # Expose the full exception tail beyond the uniform prefix view and fail closed above 1 GiB.
+        max_len = min(avail, layout.source_records + num_experts * rows * cols * 3)
+        if max_len > (1 << 30):
+            raise ValueError(f"CSF scale plane byte length {max_len} exceeds 1 GiB limit ({1 << 30})")
+        full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
+            storage, view.storage_offset(), (max_len,)
+        )
+        return Nvfp4CompactBlockPlane(
+            CsfBlockPayload(
+                full,
+                rows=rows,
+                columns=cols,
+                num_experts=num_experts,
+                quantization="nvfp4",
+                native_codes=True,
+                group_record_bytes=3,
+                destination=0,
+                sections=1,
+            )
+        )
+
+    mod = _kernel_mod(cache_dir)
+    mod.tiered_moe_mask_csf_active_ids(
+        active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
+    )
+    p1 = _full_plane(csf_w1s_view, 2 * intermediate_size, hidden_size // 16)
+    p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
+    prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+    decode_nvfp4_csf_pair(p1, p2, valid_active_ids[:s_active], exp_w1s, exp_w2s, mode=1, program=prog)
+    mod.tiered_moe_gather_csf_scales(
+        active_count,
+        active_expert_ids,
+        gather_src_slots,
+        exp_w1s,
+        exp_w2s,
+        stg_w1s,
+        stg_w2s,
+        num_experts,
+        s_active,
+    )
+
+
+@_op_expand_csf_scales.register_fake
+def _fake_expand_csf_scales(
+    csf_w1s_view,
+    csf_w2s_view,
+    active_count,
+    active_expert_ids,
+    gather_src_slots,
+    valid_active_ids,
+    stg_w1s,
+    stg_w2s,
+    exp_w1s,
+    exp_w2s,
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    s_active,
+    cache_dir,
+) -> None:
+    pass
+
+
+class _RetainedProgramHandle:
+    """Picklable wrapper holding retained compiled programs for staged CSF expansion."""
+
+    def __init__(self, retained: Any) -> None:
+        self._retained = retained
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"_retained": None}
+
+
+def validate_and_slice_resident_csf(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate resident CSF scale allocations and return uniform-shape prefix views."""
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
+
+    validate_nvfp4_decode_tc_csf_storage(
+        w1_csf,
+        rows=2 * inter,
+        columns=hidden // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w1_csf",
+    )
+    validate_nvfp4_decode_tc_csf_storage(
+        w2_csf,
+        rows=hidden,
+        columns=inter // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w2_csf",
+    )
+    csf1_layout = BlockStorageLayout(
+        2 * inter, hidden // 16, num_experts, "nvfp4", group_records=True
+    )
+    csf2_layout = BlockStorageLayout(
+        hidden, inter // 16, num_experts, "nvfp4", group_records=True
+    )
+    return w1_csf[: csf1_layout.source_records], w2_csf[: csf2_layout.source_records]
+
+
+def precompile_staged_csf_scales(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+) -> _RetainedProgramHandle:
+    """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
+    from b12x._lib.compile_plan import retain_compiled_programs
+    from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+    p1 = Nvfp4CompactBlockPlane(
+        CsfBlockPayload(
+            w1_csf,
+            rows=2 * inter,
+            columns=hidden // 16,
+            num_experts=num_experts,
+            quantization="nvfp4",
+            native_codes=True,
+            group_record_bytes=3,
+            destination=0,
+            sections=1,
+        )
+    )
+    p2 = Nvfp4CompactBlockPlane(
+        CsfBlockPayload(
+            w2_csf,
+            rows=hidden,
+            columns=inter // 16,
+            num_experts=num_experts,
+            quantization="nvfp4",
+            native_codes=True,
+            group_record_bytes=3,
+            destination=0,
+            sections=1,
+        )
+    )
+    with retain_compiled_programs() as retained:
+        prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+        retained.owners[id(prog)] = prog
+    return _RetainedProgramHandle(retained)

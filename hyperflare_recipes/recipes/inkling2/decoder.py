@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
-from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, batched_commit_inplace
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedChunkedAllReduce, _roce
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
@@ -24,8 +24,11 @@ from hyperflare_recipes.components.row_shards import (
     row_sharding_fits,
 )
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .attention import LayerCache, PreparedAttention
+from .attention import LayerCache, PreparedAttention, VerifyBatchSlabs, batched_retain_kv_fp8
+from .pool import KV_DTYPE
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
@@ -59,6 +62,26 @@ class ResidualState:
     partial: torch.Tensor
 
 
+@dataclass(frozen=True)
+class VerifyBatchPlan:
+    """Compile-time reserved-backing offset tables and layer layout for batched verify commit."""
+
+    tokens: int
+    kv_channels: int
+    hidden: int
+    n_convs: int
+    n_local: int
+    ring: int
+    row_bytes: int
+    row_stride_bf16: int
+    retain_w: int
+    kv_conv_offsets: torch.Tensor
+    hidden_conv_offsets: torch.Tensor
+    local_k_offsets: torch.Tensor | None
+    local_v_offsets: torch.Tensor | None
+    local_indices: tuple[int, ...]
+
+
 class PreparedLayer(torch.nn.Module):
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
                  session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None):
@@ -67,6 +90,7 @@ class PreparedLayer(torch.nn.Module):
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
         self.rows, self.route_gather = rows, route_gather
         cache_layer = layer if cache_layer is None else cache_layer
+        self.cache_layer = cache_layer
         attn_out_dtype = torch.bfloat16 if reduction is None else reduction_dtype
         self.attention = PreparedAttention(layer, weights.attention, text, LayerCache.of(pool, cache_layer), metadata,
             mode=mode, tokens=tokens, session=session, workspace=workspace, name=name + ".attention", examples=examples,
@@ -117,7 +141,44 @@ class PreparedLayer(torch.nn.Module):
         reduced = self.reduction(partial if partial.dtype == self.reduction_dtype else partial.to(self.reduction_dtype))
         return reduced if reduced.dtype == torch.bfloat16 else reduced.to(torch.bfloat16)
 
-    def forward(self, state, metadata, shard=None):
+    def _apply_hidden_conv(self, conv, raw, metadata, *, fused_decode, verify_batch, slot_offset,
+                           addend0=None, addend1=None):
+        if verify_batch is not None:
+            return conv.forward_save_raw(
+                raw, metadata, verify_batch.hidden_raw, verify_batch.conv_slot + slot_offset,
+                addend0=addend0, addend1=addend1,
+            ), None
+        if fused_decode:
+            return conv.forward_and_commit(raw, metadata, addend0=addend0, addend1=addend1), None
+        return conv(raw, metadata, addend0=addend0, addend1=addend1)
+
+    def _finish_mlp_layer(self, state, mlp_input, attention, attention_raw, attention_previous,
+                          attention_values, metadata, *, fused_decode, verify_batch):
+        t, m = self.text, metadata
+        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
+        expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
+        mlp_raw = self._reduce_hidden(expert_partial)
+        if self.layer % t.residual_block == 0:
+            next_partial, mlp_previous = self._apply_hidden_conv(
+                self.mlp_convolution, mlp_raw, m,
+                fused_decode=fused_decode, verify_batch=verify_batch, slot_offset=1, addend0=attention,
+            )
+            state = ResidualState((*state.blocks, state.partial), next_partial)
+        else:
+            next_partial, mlp_previous = self._apply_hidden_conv(
+                self.mlp_convolution, mlp_raw, m,
+                fused_decode=fused_decode, verify_batch=verify_batch, slot_offset=1,
+                addend0=state.partial, addend1=attention,
+            )
+            state = ResidualState(state.blocks, next_partial)
+        if verify_batch is not None:
+            return state, None
+        if not fused_decode and self.mode != "verify":
+            self.attention_convolution.commit(attention_previous, attention_raw, m)
+            self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
+        return state, (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
+
+    def forward(self, state, metadata, shard=None, *, verify_batch=None):
         t, m = self.text, metadata
         streams = (tuple(norm(state.partial) for norm in self.input_norms) if self.input_mix is None
                    else self.input_mix((*state.blocks, state.partial)))
@@ -152,40 +213,21 @@ class PreparedLayer(torch.nn.Module):
                 state = ResidualState(state.blocks, (state.partial.float() + attention.float() + mlp.float()).to(torch.bfloat16))
             return state, None
 
-        _, attention_partial, attention_values = self.attention.attend(streams, m)
+        _, attention_partial, attention_values = self.attention.attend(streams, m, verify_batch=verify_batch)
         attention_raw = self._reduce_hidden(attention_partial)
         fused_decode = self.mode == "decode" and attention_raw.shape[0] == m.state_rows.numel()
-        if fused_decode:
-            attention = self.attention_convolution.forward_and_commit(attention_raw, m)
-            attention_previous = None
-        else:
-            attention, attention_previous = self.attention_convolution(attention_raw, m)
+        attention, attention_previous = self._apply_hidden_conv(
+            self.attention_convolution, attention_raw, m,
+            fused_decode=fused_decode, verify_batch=verify_batch, slot_offset=0,
+        )
         if self.layer % t.residual_block == 0:
             mlp_input = self.mlp_mix((*state.blocks, state.partial, attention))[0]
         else:
             mlp_input = self.mlp_mix((*state.blocks, state.partial), addend=attention)[0]
-        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
-        expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
-        mlp_raw = self._reduce_hidden(expert_partial)
-        if self.layer % t.residual_block == 0:
-            if fused_decode:
-                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=attention)
-                mlp_previous = None
-            else:
-                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=attention)
-            state = ResidualState((*state.blocks, state.partial), next_partial)
-        else:
-            if fused_decode:
-                next_partial = self.mlp_convolution.forward_and_commit(mlp_raw, m, addend0=state.partial, addend1=attention)
-                mlp_previous = None
-            else:
-                next_partial, mlp_previous = self.mlp_convolution(mlp_raw, m, addend0=state.partial, addend1=attention)
-            state = ResidualState(state.blocks, next_partial)
-        if not fused_decode and self.mode != "verify":
-            self.attention_convolution.commit(attention_previous, attention_raw, m)
-            self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
-        records = (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
-        return state, records
+        return self._finish_mlp_layer(
+            state, mlp_input, attention, attention_raw, attention_previous, attention_values, m,
+            fused_decode=fused_decode, verify_batch=verify_batch,
+        )
 
     def commit(self, records, counts, metadata):
         values, attention_previous, attention_raw, mlp_previous, mlp_raw = records
@@ -195,6 +237,8 @@ class PreparedLayer(torch.nn.Module):
 
 
 class PreparedDecoder:
+    _verify_batch: VerifyBatchPlan | None = None
+
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
                  vocabulary_parallel=False, compact_logits=False, sample=True, row_shard_prefill=False, **kwargs):
@@ -261,6 +305,88 @@ class PreparedDecoder:
                 eps=text.eps, session=session, name=name + ".output_mix", examples=examples)
             if self.need_output else None
         )
+        self._verify_batch = self._init_batched_verify_commit(pool, text, metadata, tokens, device, examples)
+
+    def _init_batched_verify_commit(self, pool, text, metadata, tokens, device, examples=None):
+        """Build compile-time offset tables for 3-launch batched verify commit in pool.reserved_backing."""
+        if (self.mode != "verify" or device.type != "cuda" or not self.layers
+                or text.convolution_width != 4 or KV_DTYPE.itemsize != 1
+                or pool.reserved_backing.ndim != 2 or not pool.reserved_backing.is_contiguous()
+                or pool.reserved_backing.shape[1] != pool.layout.row_bytes
+                or pool.layout.row_bytes % 2 != 0):
+            return None
+        kv_ch = self.layers[0].attention.kv_heads * self.layers[0].attention.dim
+        hid_ch = text.hidden
+        ring = pool.geometry.ring
+        kv_offs, hid_offs, lk_offs, lv_offs, local_indices = [], [], [], [], []
+        local_idx = 0
+        for layer_obj in self.layers:
+            if layer_obj.attention.kv_heads * layer_obj.attention.dim != kv_ch:
+                return None
+            cl = layer_obj.cache_layer
+            r_kc = pool.layout.region(f"layer{cl}.key_convolution")
+            r_vc = pool.layout.region(f"layer{cl}.value_convolution")
+            r_ac = pool.layout.region(f"layer{cl}.attention_convolution")
+            r_mc = pool.layout.region(f"layer{cl}.mlp_convolution")
+            if r_kc.offset % 2 or r_vc.offset % 2 or r_ac.offset % 2 or r_mc.offset % 2:
+                return None
+            kv_offs.extend((r_kc.offset // 2, r_vc.offset // 2))
+            hid_offs.extend((r_ac.offset // 2, r_mc.offset // 2))
+            if layer_obj.attention.local:
+                r_k = pool.layout.region(f"layer{cl}.key")
+                r_v = pool.layout.region(f"layer{cl}.value")
+                lk_offs.append(r_k.offset)
+                lv_offs.append(r_v.offset)
+                local_indices.append(local_idx)
+                local_idx += 1
+            else:
+                local_indices.append(-1)
+        cache_key = ("inkling.decoder.verify_batch_offsets", id(pool.layout), len(self.layers), device)
+        cached = None if examples is None else examples.get(cache_key)
+        if cached is not None and cached[0] is pool.layout:
+            kv_t, hid_t, lk_t, lv_t = cached[1]
+        else:
+            kv_t = persistent_copy(torch.tensor(kv_offs, dtype=torch.int64, device=device))
+            hid_t = persistent_copy(torch.tensor(hid_offs, dtype=torch.int64, device=device))
+            record_numeric_tensor(kv_t)
+            record_numeric_tensor(hid_t)
+            if local_idx:
+                lk_t = persistent_copy(torch.tensor(lk_offs, dtype=torch.int64, device=device))
+                lv_t = persistent_copy(torch.tensor(lv_offs, dtype=torch.int64, device=device))
+                record_numeric_tensor(lk_t)
+                record_numeric_tensor(lv_t)
+            else:
+                lk_t = lv_t = None
+            if examples is not None:
+                examples[cache_key] = (pool.layout, (kv_t, hid_t, lk_t, lv_t))
+        return VerifyBatchPlan(
+            tokens=tokens,
+            kv_channels=kv_ch,
+            hidden=hid_ch,
+            n_convs=2 * len(self.layers),
+            n_local=local_idx,
+            ring=ring,
+            row_bytes=pool.layout.row_bytes,
+            row_stride_bf16=pool.layout.row_bytes // 2,
+            retain_w=min(metadata.max_query_tokens, ring),
+            kv_conv_offsets=kv_t,
+            hidden_conv_offsets=hid_t,
+            local_k_offsets=lk_t,
+            local_v_offsets=lv_t,
+            local_indices=tuple(local_indices),
+        )
+
+    def _alloc_verify_slabs(self, device):
+        vb = self._verify_batch
+        if vb is None:
+            return None
+        kv_raw = torch.empty((vb.n_convs, vb.tokens, vb.kv_channels), dtype=torch.bfloat16, device=device)
+        hid_raw = torch.empty((vb.n_convs, vb.tokens, vb.hidden), dtype=torch.bfloat16, device=device)
+        lk_fp8 = (torch.empty((vb.n_local, vb.tokens, vb.kv_channels), dtype=KV_DTYPE, device=device)
+                  if vb.n_local else None)
+        lv_fp8 = (torch.empty((vb.n_local, vb.tokens, vb.kv_channels), dtype=KV_DTYPE, device=device)
+                  if vb.n_local else None)
+        return VerifyBatchSlabs(kv_raw=kv_raw, hidden_raw=hid_raw, local_k_fp8=lk_fp8, local_v_fp8=lv_fp8)
 
     def release_outputs(self):
         self.scratch = self.local_logits = self.auxiliary = None
@@ -285,15 +411,20 @@ class PreparedDecoder:
         else:
             state = ResidualState((), hidden)
         records, taps = [], []
+        slabs = self._alloc_verify_slabs(hidden.device)
         for index, layer in enumerate(self.layers):
             if w.draft is not None and index in w.config.draft.taps:
                 taps.append(state.partial if self.rows is None else self.rows.gather(state.partial))
-            state, record = layer(state, m, shard)
-            if self.mode == "verify":
-                records.append(record)
-            del record
+            if slabs is not None:
+                state, _ = layer(state, m, verify_batch=slabs.for_layer(index, self._verify_batch.local_indices[index]))
+            else:
+                state, record = layer(state, m, shard)
+                if self.mode == "verify":
+                    records.append(record)
+                del record
+        commit_records = slabs if slabs is not None else tuple(records)
         if not self.need_output:
-            return None, None, None, tuple(records)
+            return None, None, None, commit_records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
         if self.rows is not None:
             normalized = self.rows.gather(normalized)
@@ -301,10 +432,10 @@ class PreparedDecoder:
             taps.append(normalized)
         auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
-            return None, None, auxiliary, tuple(records)
+            return None, None, auxiliary, commit_records
         if self.compact_logits:
             local = self.logits(normalized)
-            return normalized, local, auxiliary, tuple(records)
+            return normalized, local, auxiliary, commit_records
         sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         if self.vocabulary_parallel:
@@ -313,8 +444,26 @@ class PreparedDecoder:
             logits = local[:, :t.valid_vocabulary].contiguous()
         else:
             logits = self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
-        return sampled_hidden, logits, auxiliary, tuple(records)
+        return sampled_hidden, logits, auxiliary, commit_records
 
     def commit(self, counts, records, metadata):
+        vb = self._verify_batch
+        if vb is not None:
+            backing_bf16 = self.pool.reserved_backing.view(torch.bfloat16)
+            batched_commit_inplace(
+                records.kv_raw, backing_bf16, vb.kv_conv_offsets, metadata, counts,
+                row_stride_elems=vb.row_stride_bf16,
+            )
+            batched_commit_inplace(
+                records.hidden_raw, backing_bf16, vb.hidden_conv_offsets, metadata, counts,
+                row_stride_elems=vb.row_stride_bf16,
+            )
+            if vb.n_local:
+                batched_retain_kv_fp8(
+                    records.local_k_fp8, records.local_v_fp8, self.pool.reserved_backing.view(KV_DTYPE),
+                    vb.local_k_offsets, vb.local_v_offsets, counts, metadata,
+                    ring_len=vb.ring, ring_row_stride=vb.row_bytes, retain_w=vb.retain_w,
+                )
+            return
         for layer, record in zip(self.layers, records, strict=True):
             layer.commit(record, counts, metadata)

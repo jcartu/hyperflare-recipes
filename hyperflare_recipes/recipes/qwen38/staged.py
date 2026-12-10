@@ -202,6 +202,8 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
         exp.is_tiled_prefill,
         exp._use_direct_pool_decode,
         exp._use_direct_pool_prefill,
+        getattr(exp, "_csf_resident", False),
+        getattr(exp, "_is_layer_zero", False),
         exp._direct_pool_prefill_share_a1,
         exp._direct_pool_prefill_k_max,
         exp._has_tl_dma,
@@ -563,7 +565,12 @@ class _SpeculativeBeginStage:
         raw_backup = tuple(getattr(self.mtp_cache, name).clone() for name in DRAFT_RAW_FIELDS)
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
         draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
-        draft_probabilities = torch.empty((b, w - 1, requests.vocab_size), dtype=torch.float32, device=slots.device)
+        draft_steps = len(self.proposals)
+        draft_probabilities = (
+            torch.zeros((b, w - 1, requests.vocab_size), dtype=torch.float32, device=slots.device)
+            if draft_steps < w - 1
+            else torch.empty((b, w - 1, requests.vocab_size), dtype=torch.float32, device=slots.device)
+        )
         base_offset = torch.where(
             self.draft_rng_generation[safe] == requests.generation[safe],
             self.draft_rng_offset[safe],
@@ -598,12 +605,12 @@ class _SpeculativeBeginStage:
             draft_probabilities[:, index].copy_(probabilities[:, 0])
             drafts[:, index].copy_(sampled)
             draft_valid[:, index].copy_(proposal_scratch["valid"][:, 0])
-        if w > 1:
+        if draft_steps > 0:
             slot_ids = torch.arange(requests.capacity, device=slots.device)
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
             matched = match.any(1)
             base = torch.where(match, base_offset[None, :], 0).sum(1)
-            self.draft_rng_offset.copy_(torch.where(matched, base + 4 * (w - 1), self.draft_rng_offset))
+            self.draft_rng_offset.copy_(torch.where(matched, base + 4 * draft_steps, self.draft_rng_offset))
             self.draft_rng_generation.copy_(torch.where(matched, requests.generation, self.draft_rng_generation))
         if token_limits is not None:
             drafts.masked_fill_(columns[None, :-1] >= token_limits[:, None] - 1, 0)
@@ -1154,6 +1161,12 @@ def _decoder_can_stage(decoder) -> bool:
         and getattr(decoder.state, "inputs", None) is not None
         and decoder.weights.steering is None
         and getattr(decoder, "_lora", None) is None
+        and not any(
+            getattr(getattr(hc, "gate", None), "outputs_mxfp8", False)
+            for attn_hc, _attn, mlp_hc, _moe in decoder.layers
+            for hc in (attn_hc, mlp_hc)
+            if hc is not None
+        )
         and len(decoder.layers) >= 4
     )
 
@@ -1505,7 +1518,8 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         ("tail_meta", len(tail_meta_specs)),
         ("spec_tail", len(spec_tail_specs)),
     ) + ((("gdn_records", 3),) if has_gdn_records else ())
-    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, pages, has_gdn_records)
+    draft_steps = len(spec_round.operations[1])
+    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records)
     begin_stage = CompiledStage(
         key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),

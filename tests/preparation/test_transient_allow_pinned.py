@@ -94,8 +94,8 @@ def test_fixture_factories_pass_allow_pinned_true(kind):
     assert unscoped() is not None
 
 
-@pytest.mark.parametrize("compression,expected_allow_pinned", [(None, False), ("csf", True)])
-def test_step5_model_weights_load_derives_allow_pinned_from_compression(
+@pytest.mark.parametrize("compression,expected_allow_pinned", [(None, False), ("csf", False)])
+def test_step5_model_weights_load_keeps_transient_strict_with_or_without_csf(
     monkeypatch, compression, expected_allow_pinned
 ):
     from hyperflare_recipes.recipes.step5 import vision_weights, weights as step5_weights
@@ -203,8 +203,8 @@ def test_muse_spark_model_weights_load_keeps_target_and_draft_strict(monkeypatch
     assert storage.calls == [False, False]
 
 
-@pytest.mark.parametrize("compression,expected_calls", [(None, [False, False]), ("csf", [True, False])])
-def test_minimax_m3_model_weights_load_derives_allow_pinned_from_compression(
+@pytest.mark.parametrize("compression,expected_calls", [(None, [False, False]), ("csf", [False, False])])
+def test_minimax_m3_model_weights_load_keeps_transient_strict_with_or_without_csf(
     monkeypatch, compression, expected_calls
 ):
     from hyperflare_recipes.recipes.minimax_m3 import weights as mm_weights
@@ -321,7 +321,7 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     monkeypatch.setattr(step5_weights, "allocated_tensor_bytes", lambda _device: 0)
     monkeypatch.setattr(muse_weights, "allocated_tensor_bytes", lambda _device: 0)
 
-    # 1. Step-5 lm_head uses persistent_zeros while mutable scale_scratch survives allow_pinned=True retirement
+    # 1. Step-5 lm_head uses persistent_zeros while mutable scale_scratch survives strict transient exit
     s_loader = step5_weights.Step5WeightLoader.__new__(step5_weights.Step5WeightLoader)
     s_loader.device = torch.device("cpu")
     s_loader.shard = SimpleNamespace()
@@ -335,7 +335,7 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     assert torch.equal(s_head[:4], src_head)
     assert torch.all(s_head[4:] == 0)
 
-    # Verify Step-5 ModelWeights.load retains mutable scale_scratch across allow_pinned=True pool exit
+    # Verify Step-5 ModelWeights.load retains mutable scale_scratch across strict transient exit
     class _Step5Stub:
         def __init__(self, manifest, device, *, shard, progress=None, mtp=True, expert_scale_compression=None):
             self.config = SimpleNamespace(hidden=8, layers=0, text={"num_nextn_predict_layers": 0})
@@ -367,7 +367,7 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
         expert_scale_compression="csf",
         core_storage=s_storage,
     )
-    assert s_storage.calls == [True]
+    assert s_storage.calls == [False]
     assert len(s_loaded.scale_scratch) == 1 and int(s_loaded.scale_scratch[0].sum()) == 16
 
     # 2. Step-5 VisionWeights QKV weight and bias use persistent_empty
@@ -537,12 +537,11 @@ def test_deepseek41_assemble_reference_binds_draft_heads_under_strict_transient(
         )
 
     # Production _assemble_reference_prepared_model must enter & exit strict transient(allow_pinned=False)
-    # around _bind_reference_draft_heads BEFORE entering permissive transient(allow_pinned=True) for serving setup.
-    assert events[:4] == [
+    # around _bind_reference_draft_heads without wrapping serving setup in transient(allow_pinned=True).
+    assert events == [
         ("enter_transient", False),
         ("bind_draft_heads", True),
         ("exit_transient", False),
-        ("enter_transient", True),
     ]
     assert torch.equal(model.draft_head, model.lm_head.weight * 2)
     assert model.target_head is model.draft_head
@@ -780,3 +779,194 @@ def test_muse_spark_bf16_residual_gates_load_directly_as_fp32(monkeypatch):
         f"{muse_weights.PREFIX}.layers.0.post_attention_residual_gate.gate": torch.float32,
         f"{muse_weights.PREFIX}.layers.0.post_feedforward_residual_gate.gate": torch.float32,
     }
+
+
+def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(monkeypatch, tmp_path):
+    """MiMo V2 VisionWeights.load and DraftWeights.load keep retained tensors out of transient pools."""
+    from hyperflare_recipes.recipes.mimo_v2 import draft_weights as mimo_draft
+    from hyperflare_recipes.recipes.mimo_v2 import vision_weights as mimo_vision
+
+    vision_loads: list[tuple[str, bool]] = []
+    vision_cat_shapes: list[tuple[int, ...]] = []
+    vision_copy_shapes: list[tuple[int, ...]] = []
+
+    class _StubVisionLoader:
+        def __init__(self, manifest, device, *, prefixes=None, progress=None, progress_label=None):
+            self.device = device
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_tensor(self, name, *, extent=None, temporary=False):
+            vision_loads.append((name, temporary))
+            if name == "visual.patch_embed.proj.weight":
+                return torch.ones((1280, 3, 2, 16, 16), dtype=torch.bfloat16)
+            if name.endswith(".attn.qkv.weight"):
+                rows = extent[0].stop - extent[0].start
+                return torch.ones((rows, 1280), dtype=torch.bfloat16)
+            if name.endswith(".attn.qkv.bias"):
+                return torch.ones((extent.stop - extent.start,), dtype=torch.bfloat16)
+            if name.endswith(".attn.sinks"):
+                return torch.ones((extent.stop - extent.start,), dtype=torch.bfloat16)
+            if name.endswith(".mlp.gate_proj.weight") or name.endswith(".mlp.up_proj.weight"):
+                return torch.ones((extent[0].stop - extent[0].start, 1280), dtype=torch.bfloat16)
+            if name.endswith(".mlp.down_proj.weight"):
+                return torch.ones((1280, extent[1].stop - extent[1].start), dtype=torch.bfloat16)
+            if name.endswith(".mlp.gate_proj.bias") or name.endswith(".mlp.up_proj.bias"):
+                return torch.ones((extent.stop - extent.start,), dtype=torch.bfloat16)
+            if name.endswith(".attn.proj.weight"):
+                return torch.ones((1280, extent[1].stop - extent[1].start), dtype=torch.bfloat16)
+            if name.endswith(".merger.mlp.0.weight"):
+                return torch.ones((extent[0].stop - extent[0].start, 5120), dtype=torch.bfloat16)
+            if name.endswith(".merger.mlp.2.weight"):
+                return torch.ones((1280, extent[1].stop - extent[1].start), dtype=torch.bfloat16)
+            return torch.ones((1280,), dtype=torch.bfloat16)
+
+    def track_vision_cat(tensors, dim=0):
+        out = torch.cat(tensors, dim=dim)
+        vision_cat_shapes.append(tuple(out.shape))
+        return out
+
+    def track_vision_copy(tensor):
+        out = tensor.clone()
+        vision_copy_shapes.append(tuple(out.shape))
+        return out
+
+    monkeypatch.setattr(mimo_vision, "DirectWeightLoader", _StubVisionLoader)
+    monkeypatch.setattr(mimo_vision, "persistent_cat", track_vision_cat)
+    monkeypatch.setattr(mimo_vision, "persistent_copy", track_vision_copy)
+
+    shard = SimpleNamespace(
+        partition=lambda width, alignment=1: (0, width),
+        replicated_partition=lambda count: (0, count),
+    )
+    vision_cfg = {
+        "hidden_size": 1280,
+        "vision_config": {
+            "hidden_size": 1280,
+            "num_heads": 32,
+            "num_key_value_heads": 8,
+            "qk_channels": 64,
+            "kv_channels": 64,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "patch_size": 16,
+            "out_hidden_size": 1280,
+            "hidden_act": "silu",
+            "intermediate_size": 256,
+            "depth": 1,
+            "use_sink": True,
+            "fullatt_block_indexes": [],
+        },
+    }
+    vw = mimo_vision.VisionWeights.load(object(), vision_cfg, torch.device("cpu"), shard)
+    assert vw.layers[0].qkv.shape == (3072, 1280)
+    assert vw.layers[0].qkv_bias.shape == (3072,)
+    assert vw.layers[0].sink.shape == (32,) and vw.layers[0].sink.dtype == torch.float32
+    assert vw.layers[0].mlp.gate_up.shape == (512, 1280)
+    assert vw.layers[0].gate_up_bias.shape == (512,)
+    assert vision_cat_shapes == [(3072, 1280), (3072,), (512, 1280), (512,)]
+    assert vision_copy_shapes == [(32,)]
+    temp_names = {name for name, temporary in vision_loads if temporary}
+    assert temp_names == {
+        "visual.blocks.0.attn.qkv.weight",
+        "visual.blocks.0.attn.qkv.bias",
+        "visual.blocks.0.attn.sinks",
+        "visual.blocks.0.mlp.gate_proj.weight",
+        "visual.blocks.0.mlp.up_proj.weight",
+        "visual.blocks.0.mlp.gate_proj.bias",
+        "visual.blocks.0.mlp.up_proj.bias",
+    }
+
+    draft_loads: list[tuple[str, bool]] = []
+    draft_cat_shapes: list[tuple[int, ...]] = []
+    draft_empty_shapes: list[tuple[int, ...]] = []
+
+    class _StubDraftLoader:
+        def __init__(self, manifest, device, *, progress=None, progress_label=None):
+            self.device = device
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            draft_loads.append((name, temporary))
+            if name.endswith(".attention_sink_bias"):
+                return torch.ones((extent.stop - extent.start,), dtype=dtype or torch.float32)
+            rows = extent[0].stop - extent[0].start if extent[0].start is not None else 64
+            cols = extent[1].stop - extent[1].start if extent[1].start is not None else 64
+            return torch.ones((rows, cols), dtype=torch.bfloat16)
+
+        def load_tensors(self, names):
+            for name in names:
+                draft_loads.append((name, False))
+            return tuple(torch.ones((64,), dtype=torch.bfloat16) for _ in names)
+
+    def track_draft_cat(tensors, dim=0):
+        out = torch.cat(tensors, dim=dim)
+        draft_cat_shapes.append(tuple(out.shape))
+        return out
+
+    def track_draft_empty(shape, dtype, device):
+        draft_empty_shapes.append(tuple(shape))
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    torch.save({"mask_token_id": 7, "embedding": torch.full((64,), 2.0, dtype=torch.bfloat16)}, tmp_path / "mask_embedding.pt")
+    monkeypatch.setattr(mimo_draft, "inspect_indexed_checkpoint", lambda snapshot: object())
+    monkeypatch.setattr(mimo_draft, "DirectWeightLoader", _StubDraftLoader)
+    monkeypatch.setattr(mimo_draft, "persistent_cat", track_draft_cat)
+    monkeypatch.setattr(mimo_draft, "persistent_empty", track_draft_empty)
+
+    draft_cfg = SimpleNamespace(
+        text={"hidden_size": 64, "intermediate_size": 128},
+        attention=SimpleNamespace(heads=2, kv_heads=1, key_dim=16, value_dim=16, sinks=True),
+        layers=1,
+        noise_token=7,
+    )
+    dw = mimo_draft.DraftWeights.load(tmp_path, draft_cfg, torch.device("cpu"), shard)
+    assert dw.layers[0].qkv.shape == (64, 64)
+    assert dw.layers[0].mlp.gate_up.shape == (256, 64)
+    assert dw.context_kv.shape == (32, 64)
+    assert dw.mask_embedding.shape == (64,) and torch.all(dw.mask_embedding == 2.0)
+    assert draft_cat_shapes == [(64, 64), (256, 64), (32, 64)]
+    assert draft_empty_shapes == [(64,)]
+    draft_temp_names = {name for name, temporary in draft_loads if temporary}
+    assert draft_temp_names == {
+        "layers.0.self_attn.q_proj.weight",
+        "layers.0.self_attn.k_proj.weight",
+        "layers.0.self_attn.v_proj.weight",
+        "layers.0.mlp.gate_proj.weight",
+        "layers.0.mlp.up_proj.weight",
+    }
+
+
+def test_retained_storage_context_delegates_to_active_core_storage(monkeypatch):
+    """Shared retained_storage_context() enters CoreStorage.retained_storage() when active."""
+    from hyperflare_recipes.components import weights as shared_weights
+
+    events: list[str] = []
+
+    class _FakeStorage:
+        @contextmanager
+        def retained_storage(self):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+    monkeypatch.setattr(shared_weights, "active_core_storage", lambda: None)
+    with shared_weights.retained_storage_context():
+        events.append("none-body")
+
+    monkeypatch.setattr(shared_weights, "active_core_storage", lambda: _FakeStorage())
+    with shared_weights.retained_storage_context():
+        events.append("active-body")
+
+    assert events == ["none-body", "enter", "active-body", "exit"]

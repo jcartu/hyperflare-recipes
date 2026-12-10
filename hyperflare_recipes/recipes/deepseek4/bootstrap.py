@@ -4,7 +4,6 @@
 
 """Prepare V4 vision, C4/C128 attention, and integrated DSpark graph catalogs."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -240,11 +239,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     metadata_path = manifest.metadata_path
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4")
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
-                                draft_head_quantization=config.draft_head_quantization,
-                                markov_head_quantization=config.markov_head_quantization)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
+                                    draft_head_quantization=config.draft_head_quantization,
+                                    markov_head_quantization=config.markov_head_quantization)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -548,7 +546,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
             f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
         )
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     if speculation is not None:
         speculation.release_examples()

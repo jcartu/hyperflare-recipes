@@ -1,9 +1,21 @@
-[ ] Qualify packed persistent weight routing and retired loading-pool lifetimes
-    on GPU against the locked Ignition revision for Step-5 (uncompressed strict
-    and compressed scale_scratch decoder layers), Muse Spark (BF16 residual
-    gates and strict exit), MiniMax M3 (uncompressed strict and compressed
-    target loading), and MiMo V2 (packed FP8 QKV and grouped projections across
-    pool retirement), including an affected core export and native replay.
+[ ] Tighten the nine paged-attention `session.tune()` `allow_pinned=True`
+    scopes (`ergo`, `gemma4`, `inkling2`, `kimi3`, `mimo_v2`, `minimax_m3`,
+    `muse_spark`, `nemotron_h`, `qwen38_dense` in
+    `hyperflare_recipes/recipes/*/bootstrap.py`) to strict
+    `CoreStorage.transient()` and remove their entries from
+    `_ALLOWED_RECIPE_ALLOW_PINNED_CAPS` in
+    `tests/preparation/test_strict_transient_scoping.py` once
+    `b12x/attention/paged` routes `plan_paged_attention_scratch`,
+    `prepare_graph_replay_state`, and `materialize_paged_resources`
+    allocations out of active transient pools and `uv.lock` advances past that
+    FlashInfer revision. Also complete locked-pin GPU core export and native
+    `flare run` replay for remaining unqualified recipes: Step-5 (uncompressed
+    and CSF `scale_scratch`), Ergo, Inkling 2, Muse Spark, MiniMax M3
+    (uncompressed and CSF), MiMo V2 (text, vision, and DFlash), Nemotron H,
+    Qwen3.8 Dense, Kimi K3, and DeepSeek V4.1 (resident TP4 and TrellisMX
+    tiered MoE offload). Qwen3.8 Flash TP2 (DFlash2, CSF, and online MXFP8
+    all-scope) and Gemma 4 E2B pass full SM120 export and live `flare run`
+    serving on locked `ignition@86018cf1` and `flashinfer-python@0ac499ae`.
 
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
@@ -463,3 +475,27 @@
     `--no-compile`, as compiled export is blocked by pre-existing
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
+
+[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
+    after advancing the FlashInfer pin in uv.lock past
+    local-inference-lab/flashinfer#324. Run matched TP4 SM120 ignition export
+    and native flare run parity, latency, and fixed-VRAM comparisons against
+    unfused prefill, run SM121 hardware qualification, and document the
+    qualified path in docs/models/deepseek.md. Close once the advanced
+    FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
+    qualification pass.
+
+[ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
+    serving on `qwen38` and `qwen4_35b` (for example
+    `local-inference-lab/Qwen4-35B-A3B`) across SM120, SM121, and SM103 at
+    TP1/TP2/TP4 with MTP, DFlash2, resume, and prompt logprobs. Checkpoint
+    validation, weight loading/declaration, projection dispatch, and memory
+    planning are implemented and covered by CPU unit tests; close when full GPU
+    export and serving parity complete.
+
+[ ] Re-verify post-#211 SM121 end-to-end export and native serving for
+    `qwen3.8-flash` with `--target-head-quantization mxfp8` (DFlash2), and
+    qualify the remaining CPU-tested-only configurations: `qwen4-35b-a3b`,
+    classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
+    SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
+    supported target pass exported-core qualification.

@@ -758,6 +758,69 @@ def test_qwen38_dflash_enables_vocabulary_topk_and_local_lm_head():
     assert not hasattr(proj, "gather")
 
 
+@pytest.mark.parametrize("with_lora", [False, True], ids=["base", "down-adapter"])
+@pytest.mark.parametrize("separate_head", [False, True], ids=["shared-target", "draft-head"])
+def test_dflash_head_selection_is_independent_of_draft_down_adapter(monkeypatch, with_lora, separate_head):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components import dflash2, mlp, vocabulary
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.dflash import SpeculativePreparation
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+
+    # Record GPU operator declarations; the recipe, draft and MLP choose the execution plans.
+    class Operator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    head_plans = []
+
+    def head_projection(source, weight, output, *, activation_mode, **kwargs):
+        head_plans.append((weight, activation_mode))
+        return Operator()
+
+    monkeypatch.setattr(vocabulary, "QuantizedProjection", head_projection)
+    for component in ("PreparedShardedEmbedding", "PreparedGroupedConvolution", "PreparedCandidateSelector"):
+        monkeypatch.setattr(dflash2, component, Operator)
+    for component in ("UnquantizedProjection", "QuantizedProjection", "PreparedFusedSwiGLUDown"):
+        monkeypatch.setattr(mlp, component, Operator)
+    monkeypatch.setattr(mlp, "declare", lambda *args, **kwargs: None)
+
+    # With 32 rows and 128-wide MXFP8 weights the down projection qualifies for SwiGLU fusion.
+    width, rows = 128, 32
+    cfg = DFlash2Config(dict(EXPECTED, num_hidden_layers=1, hidden_size=width,
+                             intermediate_size=width, vocab_size=width))
+    batch = rows // cfg.block_size
+    table = torch.ones(width, width, dtype=torch.bfloat16)
+    target_head = MXFP8LinearWeight(None, width, width, width)
+    draft_head = MXFP8LinearWeight(None, width, width, width) if separate_head else None
+    down = MXFP8LinearWeight(None, width, width, width)
+    layer = SimpleNamespace(input_norm=table[0], post_attention_norm=table[0], attention_conv=None,
+                            mlp_conv=None, mlp=mlp.MLPWeights(table.new_empty((2 * width, width)), down))
+    runtime = SimpleNamespace(has_site=lambda i, site: (i, site) == (0, "draft.mlp.down_proj"))
+    weights = SimpleNamespace(geometry=SimpleNamespace(hidden_size=width, vocab_size=width, linear_num_key_heads=1),
+                              shard=TensorParallelShard(0, 1), target_lm_head=target_head,
+                              lora=runtime if with_lora else None)
+    owner = SpeculativePreparation(weights=weights, draft_config=cfg, draft_embedding=table, draft_head=draft_head,
+        draft_weights=SimpleNamespace(layers=[layer], norm=table[0], selector=None),
+        pool=SimpleNamespace(backing=table, gdn={0: SimpleNamespace(recurrent=table[:, :1])}),
+        requests=SimpleNamespace(capacity=batch, generation=torch.zeros(batch, dtype=torch.int64)),
+        inputs=None, scratch=None, workspaces=None, rotary=None, cache=None, table=None, session=None,
+        completion=None, frame=None, sequence=None, context=64, prefill_capacity=64, max_cache_pages=1)
+    metadata = SimpleNamespace(starts=torch.zeros(batch, dtype=torch.int64), token_ids=torch.zeros(rows, dtype=torch.int64),
+                               live_counts=torch.tensor([rows], dtype=torch.int32))
+    draft = owner.forwards.draft(owner.weights, owner.draft_scratch, metadata, owner.pool,
+        **owner.collectives, session=None, name="draft", workspace=None, attention_factory=Operator)
+
+    (head, mode), = head_plans
+    assert head is (draft_head if separate_head else target_head)
+    assert mode == ("a16" if separate_head else "auto")
+    assert (draft.layers[0][-2].fused_swiglu_down is None) == with_lora
+
+
 @pytest.mark.parametrize("width", [1, 8])
 def test_parallel_draft_round_vocabulary_topk_wires_sharded_target_sparse_verify_and_parallel_logprobs(
     monkeypatch, width,

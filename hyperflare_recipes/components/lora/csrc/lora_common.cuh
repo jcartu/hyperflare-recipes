@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Shared Helios AsyncTransfer ABI v1 definitions and PTX memory-order helpers
-// for tiered GPU-resident multi-LoRA swapping.
+// Memory ordering and adapter residency metadata for the Helios transfer ring.
 
 #pragma once
 
+#include <async_transfer_abi.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -17,21 +17,7 @@
 
 namespace flare_lora {
 
-constexpr uint32_t ABI_VERSION = 1u;
-constexpr uint32_t STATE_RUNNING = 1u;
-constexpr uint32_t STATE_STOPPED = 2u;
-constexpr uint32_t STATE_ERROR = 3u;
-
-constexpr uint32_t OPCODE_DISK_TO_HOST = 1u;
-constexpr uint32_t OPCODE_HOST_TO_DEV = 2u;
-constexpr uint32_t OPCODE_DISK_TO_DEV = 3u;
-
-constexpr uint32_t PRIO_DEMAND = 0u;
-constexpr uint32_t PRIO_PREFETCH = 1u;
-
-constexpr uint32_t FLAG_DEVICE_COMPLETIONS = 1u << 0;
-constexpr uint64_t BOUNCE_HOST_OFFSET = ~0ULL;
-constexpr uint64_t COMPLETION_ERROR_BIT = 1ULL << 63;
+using namespace flare::async_transfer;
 
 constexpr int32_t MAX_ADAPTERS = 256;
 constexpr int32_t MAX_PAD_RANK = 2048;
@@ -54,61 +40,6 @@ constexpr int META_STAT_RAM_HITS = 12;   // misses satisfied via HOST_TO_DEV
 constexpr int META_STAT_DISK_LOADS = 13; // misses satisfied via DISK_TO_DEV
 constexpr int META_STAT_EVICTIONS = 14;  // VRAM slot evictions
 constexpr int META_STICKY_ERROR = 15;    // non-zero on fatal worker/DMA/overflow error (fail-closed)
-
-// Exact Helios AsyncTransfer ABI v1 ControlHeader (helios/src/async_transfer/ring.rs).
-struct alignas(64) ControlHeader {
-    // Cache line 0 (bytes 0..64): immutable startup geometry.
-    uint32_t abi_version;             // 0
-    uint32_t flags;                   // 4
-    uint32_t ring_capacity;           // 8
-    uint32_t completion_slots;        // 12
-    uint32_t extent_count;            // 16
-    uint32_t alignment;               // 20
-    uint64_t device_pool_base;        // 24
-    uint64_t device_pool_bytes;       // 32
-    uint64_t host_pool_bytes;         // 40
-    uint64_t device_completions_base; // 48
-    uint64_t _pad0;                   // 56
-
-    // Cache line 1 (bytes 64..128): producer doorbells (GPU -> host).
-    uint64_t cmd_tail;                // 64
-    uint64_t active_epoch;            // 72
-    uint64_t _pad1[6];                // 80..127
-
-    // Cache line 2 (bytes 128..192): consumer state (host -> GPU).
-    uint64_t cmd_head;                // 128
-    uint32_t worker_state;            // 136
-    uint32_t last_error;              // 140
-    uint64_t _pad2[6];                // 144..191
-
-    // Cache line 3 (bytes 192..256): host telemetry counters.
-    uint64_t submitted_cmds;          // 192
-    uint64_t completed_cmds;          // 200
-    uint64_t canceled_cmds;           // 208
-    uint64_t rejected_cmds;           // 216
-    uint64_t bytes_disk_to_host;      // 224
-    uint64_t bytes_host_to_dev;       // 232
-    uint64_t bytes_disk_to_dev;       // 240
-    uint64_t active_inflight;         // 248
-};
-
-static_assert(sizeof(ControlHeader) == 256, "ControlHeader must be 256 bytes");
-
-// Exact Helios AsyncTransfer ABI v1 TransferCommand (helios/src/async_transfer/ring.rs).
-struct alignas(64) TransferCommand {
-    uint32_t opcode;          // 0
-    uint32_t priority;        // 4
-    uint32_t extent_id;       // 8
-    uint32_t completion_slot; // 12
-    uint64_t host_offset;     // 16
-    uint64_t device_offset;   // 24
-    uint64_t nbytes;          // 32
-    uint64_t epoch;           // 40
-    uint64_t signal_value;    // 48
-    uint64_t _reserved;       // 56
-};
-
-static_assert(sizeof(TransferCommand) == 64, "TransferCommand must be 64 bytes");
 
 __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
     uint32_t val;
@@ -137,7 +68,7 @@ __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) 
 }
 
 __device__ __forceinline__ TransferCommand* ring_ptr(ControlHeader* hdr) {
-    return reinterpret_cast<TransferCommand*>(reinterpret_cast<uint8_t*>(hdr) + 256);
+    return reinterpret_cast<TransferCommand*>(reinterpret_cast<uint8_t*>(hdr) + sizeof(ControlHeader));
 }
 
 __device__ __forceinline__ bool is_dev_completions(const ControlHeader* hdr, const uint64_t* dev_comp) {
@@ -151,7 +82,7 @@ __device__ __forceinline__ uint64_t* completions_ptr(ControlHeader* hdr, uint64_
             ? reinterpret_cast<uint64_t*>(hdr->device_completions_base)
             : dev_comp;
     }
-    const size_t comp_off = 256u + static_cast<size_t>(hdr->ring_capacity) * sizeof(TransferCommand);
+    const size_t comp_off = sizeof(ControlHeader) + static_cast<size_t>(hdr->ring_capacity) * sizeof(TransferCommand);
     return reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(hdr) + comp_off);
 }
 

@@ -280,7 +280,7 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
     residual = geometry.residual_width
     compressed = _is_compressed_tensors_map(quantization)
     allow_bf16 = not geometry.strict_frontend_hashes or compressed
-    yield from _linear("lm_head", geometry.vocab_size, hidden)
+    yield from _linear("lm_head", geometry.vocab_size, hidden, quantization=quantization, allow_unquantized=True)
     yield from _linear(f"{TEXT_PREFIX}.embed_tokens", geometry.vocab_size, hidden)
     yield from _hyperconnection(
         f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False, allow_bf16_norm=compressed

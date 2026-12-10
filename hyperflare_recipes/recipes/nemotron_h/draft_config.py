@@ -13,22 +13,41 @@ SUPER_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 SUPER_REVISION = "292bf1efc06ba39567da7351f2ad7a522afa3959"
 
 DRAFT_SOURCES = {
-    "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB": (REPOSITORY, REVISION),
-    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": (SUPER_REPOSITORY, SUPER_REVISION),
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB": (REPOSITORY, REVISION, None),
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": (SUPER_REPOSITORY, SUPER_REVISION, None),
 }
 
 
-def draft_source(repository: str, snapshot: Path | None = None) -> tuple[str, str]:
+def draft_source(repository: str, snapshot: Path | None = None) -> tuple[str, str, str | None]:
     if repository in DRAFT_SOURCES:
         return DRAFT_SOURCES[repository]
     if snapshot is not None:
         raw = json.loads((Path(snapshot) / "config.json").read_text())
         model_type = raw.get("llm_config", {}).get("model_type")
         if model_type == "nemotron_h":
-            return SUPER_REPOSITORY, SUPER_REVISION
+            return SUPER_REPOSITORY, SUPER_REVISION, None
         if model_type == "nemotron_h_puzzle":
-            return REPOSITORY, REVISION
+            return REPOSITORY, REVISION, None
     raise ValueError(f"no pinned LiLiCorr draft checkpoint for {repository}")
+
+
+def download_draft_checkpoint(
+    repository: str,
+    snapshot: Path | None = None,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Resolve or download the pinned LiLiCorr draft checkpoint directory."""
+    from huggingface_hub import snapshot_download
+
+    repo, rev, subdir = draft_source(repository, snapshot)
+    patterns = (
+        (f"{subdir}/config.json", f"{subdir}/model.safetensors")
+        if subdir is not None
+        else ("config.json", "model.safetensors")
+    )
+    root = Path(snapshot_download(repo, revision=rev, cache_dir=cache_dir, allow_patterns=patterns))
+    return root / subdir if subdir is not None else root
 
 
 @dataclass(frozen=True)
@@ -45,10 +64,14 @@ class DraftConfig:
             hidden_size=target.hidden, vocab_size=target.vocabulary, hidden_act="silu",
             attention_bias=False, tie_word_embeddings=False, rope_scaling=None,
             num_attention_heads=32, head_dim=128, num_hidden_layers=5,
-            intermediate_size=12288, use_sliding_window=True, layer_types=["sliding_attention"] * 5)
+            intermediate_size=12288)
         for field, value in expected.items():
             if c.get(field) != value:
                 raise ValueError(f"unsupported LiLiCorr {field}: {c.get(field)!r}")
+        if c.get("use_sliding_window", True) is not True:
+            raise ValueError(f"unsupported LiLiCorr use_sliding_window: {c.get('use_sliding_window')!r}")
+        if c.get("layer_types") not in (["sliding_attention"] * 5, ["full_attention"] * 5):
+            raise ValueError(f"unsupported LiLiCorr layer_types: {c.get('layer_types')!r}")
         kv_heads = c.get("num_key_value_heads")
         window = c.get("sliding_window")
         if (type(kv_heads) is not int or kv_heads <= 0 or c["num_attention_heads"] % kv_heads

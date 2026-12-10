@@ -35,14 +35,17 @@ def initialize(kernel_cache: Path | str):
 def _build(kernel_cache: Path, major: int, minor: int):
     import torch
     from torch.utils.cpp_extension import load
+    from ignition.components import async_transfer
 
     root = Path(__file__).parent
     csrc_dir = root / "csrc"
+    abi_header = async_transfer.header_path()
     digest = hashlib.sha256()
     source_globs = ("*.cu", "*.cuh", "*.cpp", "*.h")
     hashed_paths = sorted({p for pat in source_globs for p in csrc_dir.rglob(pat)})
     for path in hashed_paths:
         digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+    digest.update(b"async_transfer_abi.h\0" + abi_header.read_bytes())
     digest.update(f"{torch.__version__}|{torch.version.cuda}|sm_{major}{minor}".encode())
     build = Path(kernel_cache) / "tiered-moe-offload" / digest.hexdigest()
     build.mkdir(parents=True, exist_ok=True)
@@ -61,7 +64,7 @@ def _build(kernel_cache: Path, major: int, minor: int):
     return load(
         name="flare_tiered_moe_offload",
         sources=sources,
-        extra_include_paths=[str(csrc_dir)],
+        extra_include_paths=[str(csrc_dir), str(async_transfer.include_dir())],
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",

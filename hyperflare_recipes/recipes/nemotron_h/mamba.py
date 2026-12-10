@@ -7,12 +7,14 @@ import torch
 from b12x.sequence import short_conv
 
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
-from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mamba import PreparedMambaScan, PreparedMambaUpdate
 from hyperflare_recipes.components.mamba_speculation import PreparedMambaVerification
+from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding, run_short_conv
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.scratch import ScratchArena
 
 
 def _metadata(metadata):
@@ -34,13 +36,26 @@ class PreparedMamba:
             return declaration_tensor(examples, "nemotron.target.mamba." + role,
                                       (tokens, columns), torch.bfloat16, source.device)
 
-        projected = buffer("projected", width + channels + heads)
-        gate, xbc, dt = projected.split((width, channels, heads), dim=-1)
+        input_weight = weights["input"]
+        self.split_input = isinstance(input_weight, dict)
+        if self.split_input:
+            gate = buffer("gate", width)
+            xbc_dt = buffer("xbc_dt", channels + heads)
+            xbc, dt = xbc_dt.split((channels, heads), dim=-1)
+            self.input = None
+            self.input_gate = prepare_projection(source, input_weight["gate"], gate, session=session,
+                name=name + ".input_gate", activation_mode="auto", workspace=workspace)
+            self.input_xbc_dt = prepare_projection(source, input_weight["xbc_dt"], xbc_dt, session=session,
+                name=name + ".input_xbc_dt", activation_mode="auto", workspace=workspace)
+        else:
+            projected = buffer("projected", width + channels + heads)
+            gate, xbc, dt = projected.split((width, channels, heads), dim=-1)
+            self.input = prepare_projection(source, input_weight, projected, session=session,
+                name=name + ".input", activation_mode="auto", workspace=workspace)
+            self.input_gate = self.input_xbc_dt = None
         mixed, output = buffer("mixed", channels), buffer("output", config.hidden)
         partial = buffer("partial", config.hidden) if runtime is not None else output
         recurrence, gated = buffer("recurrence", width), buffer("gated", width)
-        self.input = prepare_projection(source, weights["input"], projected, session=session,
-            name=name + ".input", activation_mode="auto", workspace=workspace)
         self.output = prepare_projection(gated, weights["output"], partial, session=session,
             name=name + ".output", activation_mode="auto", workspace=workspace)
         self.reduce = None if runtime is None else PreparedAllReduce(
@@ -83,12 +98,29 @@ class PreparedMamba:
             gate.view(tokens, groups, width // groups), weights["output_norm"].view(groups, width // groups),
             gated.view(tokens, groups, width // groups), metadata.num_tokens, eps=c["layer_norm_epsilon"],
             activation="silu", norm_before_gate=False, session=session, name=name + ".gated_norm")
+        self.concurrent_gate = None
+        if (self.split_input and tokens <= 64 and isinstance(workspace, ScratchArena) and workspace.overlap
+                and isinstance(self.input_gate, (QuantizedProjection, UnquantizedProjection))
+                and self.input_gate.bias is None):
+            parallel = [self.input_xbc_dt.plan, self.convolution_plan]
+            if getattr(self.recurrence, "plan", None) is not None:
+                parallel.append(self.recurrence.plan)
+            self.concurrent_gate = ConcurrentProjectionChain(
+                (self.input_gate,), parallel_plans=parallel, session=session, workspace=workspace,
+            )
         self.layer_weights = {key: weights[key] for key in ("convolution", "convolution_bias", "A", "D", "dt_bias")}
         self.heads, self.dim, self.groups, self.dstate = heads, dim, groups, n
         self.width, self.channels = width, channels
 
     def functional(self, *, session):
-        self.input.functional(session=session)
+        if self.split_input:
+            if self.concurrent_gate is not None:
+                self.concurrent_gate.functional(session=session)
+            else:
+                self.input_gate.functional(session=session)
+            self.input_xbc_dt.functional(session=session)
+        else:
+            self.input.functional(session=session)
         self.output.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
@@ -96,15 +128,24 @@ class PreparedMamba:
         return self
 
     def __call__(self, source, metadata, state, *, records=None, replay_state=None):
-        projection = self.input(source)
-        tokens = projection.shape[0]
         c = self.layer_weights
         width, channels, heads, dim = self.width, self.channels, self.heads, self.dim
-        xbc_width = channels
-        gate, xbc, dt = projection.split((width, xbc_width, heads), dim=-1)
-        mixed = torch.empty((tokens, channels), dtype=projection.dtype, device=projection.device)
+        pending_gate = None
+        if self.split_input:
+            if self.concurrent_gate is not None:
+                pending_gate = self.concurrent_gate.start(source)
+            xbc_dt = self.input_xbc_dt(source)
+            tokens = xbc_dt.shape[0]
+            xbc, dt = xbc_dt.split((channels, heads), dim=-1)
+            out_dtype, out_device = xbc_dt.dtype, xbc_dt.device
+        else:
+            projection = self.input(source)
+            tokens = projection.shape[0]
+            gate, xbc, dt = projection.split((width, channels, heads), dim=-1)
+            out_dtype, out_device = projection.dtype, projection.device
+        mixed = torch.empty((tokens, channels), dtype=out_dtype, device=out_device)
         spec, = self.convolution_plan.scratch_specs()
-        scratch = torch.empty(spec.nbytes, dtype=torch.uint8, device=projection.device)
+        scratch = torch.empty(spec.nbytes, dtype=torch.uint8, device=out_device)
         delta = _metadata(metadata)
         run_short_conv(self.convolution_plan, scratch=scratch, x=xbc,
             conv_weight=c["convolution"], conv_bias=c["convolution_bias"],
@@ -114,7 +155,7 @@ class PreparedMamba:
             out=mixed)
         groups, dstate = self.groups, self.dstate
         x, B, C = mixed.split((width, groups * dstate, groups * dstate), dim=-1)
-        recurrence = torch.empty((tokens, heads, dim), dtype=projection.dtype, device=projection.device)
+        recurrence = torch.empty((tokens, heads, dim), dtype=out_dtype, device=out_device)
         recurrence_args = dict(x=x.view(tokens, heads, dim), B=B.view(tokens, groups, dstate),
             C=C.view(tokens, groups, dstate), dt=dt, A=c["A"], D=c["D"], dt_bias=c["dt_bias"],
             recurrent_state=state.recurrent, cu_seqlens=metadata.query_start_loc,
@@ -128,6 +169,9 @@ class PreparedMamba:
                                         delta["final_state_indices"])
         else:
             recurrent = self.recurrence(recurrence_args)
+        if self.split_input:
+            gate = (self.input_gate(source) if pending_gate is None
+                    else self.concurrent_gate.finish(pending_gate, recurrent))
         norm_shape = (tokens, self.groups, width // self.groups)
         gated = self.norm(recurrent.view(norm_shape), gate.view(norm_shape), live=metadata.num_tokens)
         output = self.output(gated.flatten(1))

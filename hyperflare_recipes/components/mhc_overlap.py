@@ -28,7 +28,7 @@ def _is_roce_or_dma_runtime(runtime) -> bool:
     if runtime is None:
         return True
     try:
-        from b12x.comm import roce
+        from ignition.components import roce
 
         if isinstance(runtime, roce.AllReduce):
             return True

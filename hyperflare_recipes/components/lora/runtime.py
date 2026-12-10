@@ -19,6 +19,7 @@ import torch
 from torch._guards import active_fake_mode
 from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
@@ -227,7 +228,7 @@ class LoRARuntime:
         self.channel_name = channel_name
         self.ring_capacity = int(ring_capacity)
         self.completion_slots = int(completion_slots)
-        self.control_bytes = 256 + self.ring_capacity * 64 + self.completion_slots * 8
+        self.control_bytes = async_transfer.HEADER_BYTES + self.ring_capacity * async_transfer.COMMAND_BYTES + self.completion_slots * 8
 
         effective_slots = (
             self.num_adapters
@@ -316,20 +317,9 @@ class LoRARuntime:
                 world_size=world_size,
             )
             if core_storage is not None:
-                import inspect
-
-                alloc_kwargs: dict[str, Any] = {
-                    "shape": (self.device_slots, self.slab_bytes),
-                    "dtype": torch.uint8,
-                    "group": "DEVICE_POOL",
-                    "maximum": self.device_slots,
-                    "units": self.device_slots,
-                }
-                if "minimum" in inspect.signature(core_storage.device_allocate).parameters:
-                    alloc_kwargs["minimum"] = self.device_slots
                 self.device_pool = core_storage.device_allocate(
-                    "lora_device_pool",
-                    **alloc_kwargs,
+                    "lora_device_pool", shape=(self.device_slots, self.slab_bytes), dtype=torch.uint8,
+                    group="DEVICE_POOL", minimum=self.device_slots, maximum=self.device_slots, units=self.device_slots,
                 )
                 self.device_pool.zero_()
                 self.control_region = core_storage.host_allocate(
@@ -341,7 +331,7 @@ class LoRARuntime:
                 self.control_tensor = self.control_region.device_view
                 self._owns_control_region = False
             else:
-                from b12x.sequence import MappedHostAllocation
+                from ignition.preparation.storage_views import MappedHostAllocation
 
                 self.device_pool = persistent_zeros(
                     (self.device_slots, self.slab_bytes), dtype=torch.uint8, device=self.device
@@ -361,7 +351,7 @@ class LoRARuntime:
             for idx, adapter in enumerate(bank.adapters):
                 self.device_pool[idx].copy_(pack_adapter_slab(adapter, self.layout))
             record_numeric_tensor(self.device_pool)
-            self.control_tensor = persistent_zeros((256,), dtype=torch.uint8, device=self.device)
+            self.control_tensor = persistent_zeros((async_transfer.HEADER_BYTES,), dtype=torch.uint8, device=self.device)
 
         self.device_completions = persistent_zeros(
             (self.completion_slots,), dtype=torch.int64, device=self.device
@@ -1014,8 +1004,8 @@ class LoRARuntime:
                 if self._owns_control_region and self.control_region is not None:
                     ctrl_view = getattr(self.control_region, "host_view", None)
                     if ctrl_view is not None:
-                        ctrl_bytes = bytes(ctrl_view.numpy()[:256])
-                        if len(ctrl_bytes) >= 256:
+                        ctrl_bytes = ctrl_view.numpy()[:async_transfer.HEADER_BYTES].tobytes()
+                        if len(ctrl_bytes) >= async_transfer.HEADER_BYTES:
                             cmd_tail = struct.unpack_from("<Q", ctrl_bytes, 64)[0]
                             cmd_head = struct.unpack_from("<Q", ctrl_bytes, 128)[0]
                             worker_state = struct.unpack_from("<I", ctrl_bytes, 136)[0]
@@ -1027,7 +1017,7 @@ class LoRARuntime:
                             )
                             active_inflight = struct.unpack_from("<Q", ctrl_bytes, 248)[0]
                             if (
-                                worker_state == 1
+                                worker_state not in (async_transfer.STATE_IDLE, async_transfer.STATE_STOPPED)
                                 or cmd_tail != cmd_head
                                 or active_inflight != 0
                                 or submitted_cmds != retired_cmds

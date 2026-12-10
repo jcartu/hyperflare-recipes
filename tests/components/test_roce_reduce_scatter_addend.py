@@ -23,15 +23,18 @@ class _Session:
 
 def _roce_runtime(*, world=2, supports_addend=True, pipe_bytes=1 << 26):
     calls = []
+    addend_ptrs = []
 
     if supports_addend:
         def reduce_scatter(inp, *, out, addend=None, plan=None):
             calls.append(("reduce_scatter", inp.clone(), None if addend is None else addend.clone(), out.shape))
+            addend_ptrs.append(None if addend is None else addend.untyped_storage().data_ptr())
             src = inp if addend is None else inp + addend
             out.copy_(src[: out.shape[0]])
     else:
         def reduce_scatter(inp, *, out, plan=None):
             calls.append(("reduce_scatter", inp.clone(), None, out.shape))
+            addend_ptrs.append(None)
             out.copy_(inp[: out.shape[0]])
 
     group = object()
@@ -44,12 +47,13 @@ def _roce_runtime(*, world=2, supports_addend=True, pipe_bytes=1 << 26):
         should_gather_shards=lambda inp: True,
         reduce_scatter=reduce_scatter,
         calls=calls,
+        addend_ptrs=addend_ptrs,
     )
 
 
 @pytest.fixture
 def patched_roce(monkeypatch):
-    from b12x.comm import roce as roce_mod
+    from ignition.components import roce as roce_mod
 
     monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", 11)
     monkeypatch.setattr(collectives, "_roce", lambda runtime: True)
@@ -84,15 +88,21 @@ def test_roce_reduce_scatter_fuses_addend_and_shares_priming_buffer(patched_roce
     assert op_a.fused_addend is True
     assert op_b.fused_addend is True
 
-    # Priming uses the session-scoped shared zero buffer rather than allocating per layer.
+    # Priming uses the session-scoped shared zero buffer rather than allocating per layer,
+    # and does not retain it in PreparedCall.owners past tuning.
     call_a = declared[0].prepare_call(runtime)
     call_b = declared[1].prepare_call(runtime)
-    zero_a = call_a.owners[-1]
-    zero_b = call_b.owners[-1]
-    assert zero_a.untyped_storage().data_ptr() == zero_b.untyped_storage().data_ptr()
     call_a.run()
-    assert runtime.calls[-1][2] is not None
-    assert torch.count_nonzero(runtime.calls[-1][2]) == 0
+    zero_a = runtime.calls[-1][2]
+    ptr_a = runtime.addend_ptrs[-1]
+    call_b.run()
+    zero_b = runtime.calls[-1][2]
+    ptr_b = runtime.addend_ptrs[-1]
+    assert zero_a is not None and zero_b is not None
+    assert ptr_a == ptr_b
+    assert torch.count_nonzero(zero_a) == 0
+    assert all(not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != ptr_a for owner in call_a.owners)
+    assert all(not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != ptr_b for owner in call_b.owners)
 
     # Direct, dependency-ordered, and channel-ordered calls pass addend straight through.
     addend = torch.randn_like(source_a)
@@ -203,12 +213,16 @@ def test_roce_reduce_scatter_unweakrefable_sessions_fall_back_without_aliasing_r
         )
         assert op.fused_addend is True
         call = declared[-1].prepare_call(runtime)
-        zero_buf = call.owners[-1]
+        call.run()
+        zero_buf = runtime.calls[-1][2]
+        zero_ptr = runtime.addend_ptrs[-1]
+        assert zero_buf is not None
         assert zero_buf.shape == source.shape and zero_buf.dtype == source.dtype
         assert torch.count_nonzero(zero_buf) == 0
-        call.run()
-        assert runtime.calls[-1][2] is not None
-        assert torch.count_nonzero(runtime.calls[-1][2]) == 0
+        assert all(
+            not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != zero_ptr
+            for owner in call.owners
+        )
 
     assert runtime not in collectives._ZERO_ADDENDS
     assert runtime not in collectives._ZERO_ADDEND_MAX
@@ -474,8 +488,8 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
 def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
     world_size, ring, ring_open, ring_rs_ag, shape, expect_fused
 ):
-    from b12x.comm.roce import _preparation as roce_prep
-    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
+    from ignition.components.roce import _preparation as roce_prep
+    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
 
     runtime = object.__new__(RoceOneshotAllReduce)
     runtime.world_size = world_size
