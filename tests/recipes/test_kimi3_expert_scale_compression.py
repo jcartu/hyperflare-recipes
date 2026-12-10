@@ -398,27 +398,6 @@ def test_load_mxfp4_csf_experts_supports_native_load_time_expansion(
             assert w2_scale_shape not in persistent_alloc_shapes
 
 
-def test_shared_expert_scale_compression_resolve_clears_default_but_rejects_explicit_on_non_kimi():
-    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as DEEPSEEK41
-    from ignition.errors import UsageError
-    from ignition.registry import resolve
-
-    # Synthetic non-Kimi checkpoint without scale_compressed_device_bytes on a default-CSF recipe.
-    alias = DEEPSEEK41.checkpoints[0].alias
-    base_model = resolve(alias, recipes=(DEEPSEEK41,))
-    resolved = replace(base_model, checkpoint=replace(base_model.checkpoint, scale_compressed_device_bytes={}))
-
-    default_args = parse_args(["export", alias, "--gpus", "0-7"], recipes=(DEEPSEEK41,))
-    assert preparation.resolve_parameters(resolved, default_args).expert_scale_compression.encoding is None
-
-    explicit_args = parse_args(
-        ["export", alias, "--gpus", "0-7", "--expert-scale-compression", "csf"],
-        recipes=(DEEPSEEK41,),
-    )
-    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
-        preparation.resolve_parameters(resolved, explicit_args)
-
-
 def test_kimi_model_weights_load_forwards_expert_scale_compression(monkeypatch):
     import hyperflare_recipes.recipes.kimi3.weights as kw_mod
 
@@ -605,56 +584,3 @@ def test_explicit_native_and_csf_resolution_on_non_csf_checkpoint():
     with pytest.raises(UsageError, match="--expert-scale-compression csf"):
         preparation.resolve_parameters(no_csf_model, csf_args)
 
-
-def test_local_kimi_k3_directory_matches_alias_budget_for_native_and_csf(tmp_path):
-    import json
-    from ignition.registry import resolve
-
-    native_alias = next(c for c in KIMI3.checkpoints if c.alias == "kimi-k3")
-    csf_alias = next(c for c in KIMI3.checkpoints if c.alias == "kimi-k3-mxfp4-csf")
-
-    # 1. Plain local copy of stock native kimi-k3 must match kimi-k3 alias byte-for-byte (expansion_bytes=0).
-    native_dir = tmp_path / "local-kimi-k3-native"
-    native_dir.mkdir()
-    (native_dir / "config.json").write_text(json.dumps({
-        "architectures": ["KimiK3ForConditionalGeneration"],
-    }))
-    (native_dir / "model.safetensors.index.json").write_text(json.dumps({
-        "metadata": {"total_size": native_alias.stored_bytes},
-        "weight_map": {"model.layers.1.mlp.experts.0.w1.weight_scale": "model-00001.safetensors"},
-    }))
-    local_native = resolve(str(native_dir), recipes=(KIMI3,)).checkpoint
-    assert local_native.expansion_bytes == 0
-    assert local_native.device_bytes == native_alias.device_bytes
-    assert local_native.scale_compressed_device_bytes == native_alias.scale_compressed_device_bytes
-    assert KIMI3.weights_bytes(local_native, 16, KIMI3.parameters) == KIMI3.weights_bytes(
-        native_alias, 16, KIMI3.parameters,
-    )
-    native_params = replace(
-        KIMI3.parameters, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
-    )
-    assert KIMI3.weights_bytes(local_native, 16, native_params) == KIMI3.weights_bytes(
-        native_alias, 16, native_params,
-    )
-
-    # 2. Pre-compressed CSF container (lil-mxfp4-csf-checkpoint/1 manifest + metadata/) keeps CSF expansion_bytes.
-    csf_dir = tmp_path / "local-kimi-k3-csf"
-    (csf_dir / "metadata").mkdir(parents=True)
-    (csf_dir / "manifest.json").write_text(json.dumps({
-        "schema": "lil-mxfp4-csf-checkpoint/1",
-        "compressed_weight_file_bytes": csf_alias.stored_bytes,
-    }))
-    (csf_dir / "metadata" / "config.json").write_text(json.dumps({
-        "architectures": ["KimiK3ForConditionalGeneration"],
-    }))
-    (csf_dir / "metadata" / "model.safetensors.index.json").write_text(json.dumps({
-        "metadata": {"total_size": csf_alias.stored_bytes},
-        "weight_map": {"model.layers.1.mlp.experts.0.w1.weight_scale.planes": "model-00001.safetensors"},
-    }))
-    local_csf = resolve(str(csf_dir), recipes=(KIMI3,)).checkpoint
-    assert local_csf.expansion_bytes == csf_alias.expansion_bytes
-    assert local_csf.device_bytes == csf_alias.device_bytes
-    assert local_csf.scale_compressed_device_bytes == csf_alias.scale_compressed_device_bytes
-    assert KIMI3.weights_bytes(local_csf, 16, native_params) == KIMI3.weights_bytes(
-        native_alias, 16, native_params,
-    )

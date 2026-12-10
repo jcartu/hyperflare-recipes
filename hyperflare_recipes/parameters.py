@@ -298,7 +298,8 @@ class ExpertScaleCompressionParameters(ParameterGroup):
             if raw is not None:
                 return replace(resolved, encoding=raw, implicit_default=False)
             return replace(resolved, implicit_default=False) if resolved.implicit_default else resolved
-        if resolved.encoding is not None and not _has_scale_compression(resolved, context):
+        if (resolved.encoding is not None and resolved.is_implicit_default(context)
+                and not _has_scale_compression(resolved, context)):
             return replace(resolved, encoding=None, implicit_default=False)
         return resolved
 

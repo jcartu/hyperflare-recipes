@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SpeculativeMethod
@@ -25,13 +26,14 @@ from hyperflare_recipes.parameters import (
 from hyperflare_recipes.recipes.kimi3.recipe import (
     Kimi3Parameters,
     RECIPE as KIMI3,
-    _inspect_exl3_replacement,
+    _inspect_replacement,
     prepare as prepare_kimi,
     usage,
 )
 from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY, WINDOW_REVISION
 
-_REPLICATED_INDEXER_BYTES = 357_052_416
+# Three replicated BF16 projection matrices and two LayerNorm vectors per DSA layer.
+_REPLICATED_INDEXER_BYTES = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128)
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,7 @@ class Kimi31Parameters(Kimi3Parameters):
         ):
             # Stock K3.1 checkpoints include one copy of the replicated BF16 DSA indexer in
             # stored/device_bytes (EXL3 replacements clear scale_compressed_device_bytes and
-            # already add their replicated indexer copies inside _inspect_exl3_replacement).
+            # already include their replicated indexer allowance).
             # Add the remaining (world_size - 1) copies so every rank budgets one full indexer.
             weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
         return weights_bytes
@@ -115,6 +117,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     )
 
 
+_NATIVE_CHECKPOINT = Checkpoint(
+    alias="kimi-k3.1-pro", repository="moonshotai/Kimi-K3.1-Pro",
+    revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e", architecture="KimiK31ForConditionalGeneration",
+    stored_bytes=1_561_217_377_280, device_bytes=1_561_217_377_280 + 8_558_149_632,
+    draft_bytes=8_558_149_632,
+    scale_compressed_device_bytes={"csf": 1_491_026_420_236 + _REPLICATED_INDEXER_BYTES + 8_558_149_632},
+)
+
+
 RECIPE = Recipe(
     name="kimi31",
     served_model_name="Kimi-K3.1-Pro",
@@ -122,21 +133,7 @@ RECIPE = Recipe(
     usage=usage,
     # https://huggingface.co/moonshotai/Kimi-K3.1-Pro#3-evaluation-results
     sampling_defaults=SamplingDefaults(temperature=1., top_p=.95, top_k=-1),
-    checkpoints=(
-        Checkpoint(
-            alias="kimi-k3.1-pro",
-            repository="moonshotai/Kimi-K3.1-Pro",
-            revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
-            architecture="KimiK31ForConditionalGeneration",
-            stored_bytes=1_561_217_377_280,
-            # K3's matching target layout (native uncompressed scales) plus one stored copy of the 357,052,416-byte
-            # BF16 indexer (additional per-rank copies are added in Kimi31Parameters.adjust_weights_bytes).
-            # Default CSF encoding reduces resident storage by 69,833,904,628 bytes.
-            device_bytes=1_561_217_377_280 + 8_558_149_632,
-            draft_bytes=8_558_149_632,
-            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 357_052_416 + 8_558_149_632},
-        ),
-    ),
+    checkpoints=(_NATIVE_CHECKPOINT,),
     context=1048576,
     page_tokens=128,
     parameters=Kimi31Parameters(
@@ -157,7 +154,7 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    inspect_replacement=_inspect_exl3_replacement,
+    inspect_replacement=partial(_inspect_replacement, native=_NATIVE_CHECKPOINT),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
             8: RankCosts(state_row_bytes=68_710_400, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),

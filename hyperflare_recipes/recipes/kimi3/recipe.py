@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -149,20 +150,28 @@ class Kimi3Parameters(RecipeParameters):
         return super().status_parts(context)
 
 
-def _exl3_quantization(metadata: Path) -> tuple[dict, dict] | None:
+def _checkpoint_config(metadata: Path) -> dict:
     config_path = metadata / "config.json"
     if not config_path.is_file():
-        return None
+        return {}
     raw = json.loads(config_path.read_text())
     if not isinstance(raw, dict):
         raise ValueError("checkpoint configuration must be an object")
+    return raw
+
+
+def _exl3_quantization(raw: dict) -> dict | None:
     text = raw.get("text_config", {})
-    quant = text.get("quantization_config") if isinstance(text, dict) else None
-    if not isinstance(quant, dict) or quant.get("quant_method") != "exl3":
+    if not isinstance(text, dict):
+        raise ValueError("Kimi text_config must be an object")
+    quant = text.get("quantization_config", {})
+    if not isinstance(quant, dict):
+        raise ValueError("Kimi quantization_config must be an object")
+    if quant.get("quant_method") != "exl3":
         return None
     if not isinstance(quant.get("exl3"), dict) or quant["exl3"].get("manifest") != "exl3-manifest.json":
         raise ValueError("EXL3 requires exl3-manifest.json")
-    return raw, quant
+    return quant
 
 
 def _exl3_files(metadata: Path, quant: dict) -> tuple[str, ...]:
@@ -241,65 +250,62 @@ def _exl3_scope_savings_for(checkpoint: Checkpoint) -> dict[str, int]:
         return cached
     repo_path = Path(checkpoint.repository)
     if repo_path.is_dir():
-        parsed = _exl3_quantization(repo_path)
-        if parsed is not None:
-            savings = _exl3_mxfp8_savings(parsed[0])
+        raw = _checkpoint_config(repo_path)
+        if _exl3_quantization(raw) is not None:
+            savings = _exl3_mxfp8_savings(raw)
             _EXL3_SCOPE_SAVINGS[key] = savings
             return savings
     return {}
 
 
-def _is_mxfp4_csf_directory(metadata: Path) -> bool:
-    if metadata.name == "metadata":
-        manifest_path = metadata.parent / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text())
-            except (OSError, ValueError):
-                return False
-            if isinstance(manifest, dict) and manifest.get("schema") == "lil-mxfp4-csf-checkpoint/1":
-                return True
-    index_path = metadata / "model.safetensors.index.json"
-    if index_path.is_file():
-        try:
-            index = json.loads(index_path.read_text())
-        except (OSError, ValueError):
-            return False
-        weight_map = index.get("weight_map")
-        if isinstance(weight_map, dict) and any(
-            ".weight_scale." in key for key in weight_map
-        ):
-            return True
-    return False
+def _mxfp4_storage(metadata: Path, repository: str, raw: dict) -> tuple[bool, int | None]:
+    """Return whether scales are compressed and the logical native size, if recorded."""
+    index = metadata / "model.safetensors.index.json"
+    if metadata.parent == Path(repository):
+        manifest = json.loads((metadata.parent / "manifest.json").read_text())
+        if manifest.get("schema") == "lil-mxfp4-csf-checkpoint/1":
+            # A LiL manifest sizes the physical shards, but its index describes the native source.
+            from ignition.preparation.checkpoint import parse_safetensors_index
+
+            if not index.is_file():
+                return True, None
+            logical, _ = parse_safetensors_index(json.loads(index.read_text()), str(index))
+            return True, logical
+    quant = raw.get("text_config", {}).get("quantization_config")
+    if quant is not None:
+        encoding = quant.get("weight_scale_encoding")
+        if encoding not in (None, "csf_32x2_v1"):
+            raise ValueError(f"unsupported Kimi MXFP4 scale encoding: {encoding!r}")
+        return encoding is not None, None
+    if not index.is_file():
+        return False, None
+    suffixes = (".weight_scale.csf32_bases", ".weight_scale.mxfp4_csf_fixed")
+    weights = json.loads(index.read_text()).get("weight_map") or {}
+    return any(name.endswith(suffixes) for name in weights), None
 
 
-def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    """Size unregistered Kimi replacements (EXL3 or plain native MXFP4 K3 directories)."""
-    parsed = _exl3_quantization(metadata)
-    if parsed is None:
-        # ignition.registry scales unregistered K3 directories from the first declared checkpoint
-        # (kimi-k3-mxfp4-csf, which carries CSF->native expansion_bytes). Plain native K3 copies
-        # already store uncompressed scales and must scale from the native kimi-k3 declaration.
-        if (
-            replacement.architecture == "KimiK3ForConditionalGeneration"
-            and replacement.expansion_bytes > 0
-            and not _is_mxfp4_csf_directory(metadata)
-        ):
-            native_ref = next(c for c in RECIPE.checkpoints if c.alias == "kimi-k3")
-            scale = replacement.stored_bytes / native_ref.stored_bytes
-            return replace(
-                replacement,
-                device_bytes=round(native_ref.device_bytes * scale),
-                draft_bytes=round(native_ref.draft_bytes * scale),
-                scale_compressed_device_bytes={
-                    enc: round(size * scale)
-                    for enc, size in native_ref.scale_compressed_device_bytes.items()
-                },
-                mapped_host_bytes=round(native_ref.mapped_host_bytes * scale),
-                expansion_bytes=0,
-            )
-        return None
-    raw, quant = parsed
+def _inspect_replacement(metadata: Path, replacement: Checkpoint, *, native: Checkpoint) -> Checkpoint:
+    """Estimate target weights from their on-disk encoding; the draft is a separate checkpoint."""
+    raw = _checkpoint_config(metadata)
+    quant = _exl3_quantization(raw)
+    if quant is None:
+        csf, logical = _mxfp4_storage(metadata, replacement.repository, raw)
+        saving = native.device_bytes - native.scale_compressed_device_bytes["csf"]
+        reference = native.stored_bytes - (saving if csf else 0)
+        stored = replacement.stored_bytes
+        if (metadata == Path(replacement.repository) and not (metadata / "model.safetensors.index.json").is_file()
+                and not (metadata / "model.safetensors").is_file()):
+            # With only a config the registry defaults to its first declared format.
+            stored = reference
+        if logical is not None:
+            delta = max(0, logical - stored)
+        else:
+            # Round the estimated native expansion up, or the inferred compression saving down.
+            delta = -(-stored * saving // reference) if csf else stored * saving // reference
+        device = stored + native.draft_bytes
+        return replace(replacement, stored_bytes=stored, device_bytes=device, draft_bytes=native.draft_bytes,
+                       expansion_bytes=delta if csf else 0,
+                       scale_compressed_device_bytes={"csf": device - delta})
     manifest_path = metadata / quant["exl3"]["manifest"]
     if manifest_path.is_file():
         _exl3_files(metadata, quant)
@@ -371,6 +377,14 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+_NATIVE_CHECKPOINT = Checkpoint(
+    alias="kimi-k3", repository="moonshotai/Kimi-K3",
+    revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
+    stored_bytes=1_560_860_324_864, device_bytes=1_568_760_324_864, draft_bytes=7_900_000_000,
+    scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+)
+
+
 RECIPE = Recipe(
     name="kimi3",
     served_model_name="Kimi-K3",
@@ -391,13 +405,7 @@ RECIPE = Recipe(
             expansion_bytes=69_833_904_628,
             scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
-        # Default CSF encoding compresses native E8M0 block scales while loading; native keeps them uncompressed.
-        Checkpoint(
-            alias="kimi-k3", repository="moonshotai/Kimi-K3",
-            revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
-            stored_bytes=1_560_860_324_864, device_bytes=1_568_760_324_864, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
-        ),
+        _NATIVE_CHECKPOINT,
         # A local target checkpoint carrying Red Hat's DSpark weights in dspark/.
         Checkpoint(
             alias="kimi-k3-dspark", repository="/data/kimi-k3-dspark", revision="local",
@@ -422,7 +430,7 @@ RECIPE = Recipe(
     max_images=4,
     image_bytes=32 << 20,
     verification_rows=0,
-    inspect_replacement=_inspect_exl3_replacement,
+    inspect_replacement=partial(_inspect_replacement, native=_NATIVE_CHECKPOINT),
     # Kimi K3 small-M W4A16 expert host-barrier setting. PCIe all-reduce and DCP settings
     # are passed as explicit runtime kwargs in bootstrap.py rather than process-global env vars.
     b12x_environment=MappingProxyType({
