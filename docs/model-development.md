@@ -38,6 +38,8 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   `ignition.parameters` when supported, or leave them `None`.
 - Compose reusable recipe-domain groups from
   [`hyperflare_recipes/parameters.py`](../hyperflare_recipes/parameters.py):
+  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4`, block-16 `nvfp4_4o6k`
+    paged global KV caches on SM120/SM121 128-token-page recipes)
   - `NativeDenseActivationsParameters` (`--native-dense-activations`)
   - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
     default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)

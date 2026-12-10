@@ -3,7 +3,7 @@
 
 """Paged global-layer histories and continuation rows of one Inkling 2 rank.
 
-Global layers keep FP8 K/V in 128-token pages. Each continuation row holds, for
+Global layers keep FP8 or block-16 NVFP4 (``nvfp4_4o6k``) K/V in 128-token pages. Each continuation row holds, for
 every local layer, FP8 K and V rings of `window + PAGE_TOKENS` positions;
 position `p` occupies slot `p mod ring`. A ring of one extra page lets decode
 read the window through a rotated page table: the pages from the one holding
@@ -23,7 +23,11 @@ from dataclasses import dataclass
 
 import torch
 
-from hyperflare_recipes.components.paged_state import PagedStateStorage
+from hyperflare_recipes.components.paged_state import (
+    PagedStateStorage,
+    nvfp4_kv_page_specs,
+    validate_kv_cache_dtype,
+)
 from ignition.components.state import StateLayout
 
 PAGE_TOKENS = 128
@@ -62,10 +66,19 @@ def _is_dflash2(draft) -> bool:
     return draft is not None and hasattr(draft, "attention")
 
 
-def page_specs(text, geometry: RankGeometry, draft=None):
+def page_specs(text, geometry: RankGeometry, draft=None, *, kv_cache_dtype: str = "fp8"):
+    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
     for layer in text.global_layers:
-        for kind in ("key", "value"):
-            yield f"layer{layer}.{kind}", (geometry.page_bytes,)
+        if kv_cache_dtype == "nvfp4":
+            yield from nvfp4_kv_page_specs(
+                f"layer{layer}",
+                page_tokens=PAGE_TOKENS,
+                kv_heads=geometry.kv_heads,
+                head_dim=geometry.head_dim,
+            )
+        else:
+            for kind in ("key", "value"):
+                yield f"layer{layer}.{kind}", (geometry.page_bytes,)
     if draft is not None and not _is_dflash2(draft):
         for layer in range(draft.layers):
             if layer not in draft.local_layers:
@@ -73,7 +86,8 @@ def page_specs(text, geometry: RankGeometry, draft=None):
                     yield f"draft{layer}.{kind}", (geometry.page_bytes,)
 
 
-def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None):
+def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None, kv_cache_dtype: str = "fp8"):
+    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
     if geometry.ring % PAGE_TOKENS:
         raise ValueError("sliding-window rings must hold whole pages")
     regions = []
@@ -87,7 +101,7 @@ def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None)
                                ("value_convolution", geometry.kv_heads * geometry.head_dim),
                                ("attention_convolution", geometry.hidden), ("mlp_convolution", geometry.hidden)):
             regions.append((f"layer{layer}.{kind}", (history, channels), torch.bfloat16))
-    regions.extend((name, shape, torch.uint8) for name, shape in page_specs(text, geometry, draft))
+    regions.extend((name, shape, torch.uint8) for name, shape in page_specs(text, geometry, draft, kv_cache_dtype=kv_cache_dtype))
     if draft is not None:
         if _is_dflash2(draft):
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
@@ -112,15 +126,18 @@ class ContinuationPool(PagedStateStorage):
     text: object
     geometry: RankGeometry
     draft: object | None = None
+    kv_cache_dtype: str = "fp8"
 
     @classmethod
     def allocate(cls, text, geometry, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, draft=None, shard=None):
-        layout = continuation_layout(text, geometry, draft, shard=shard)
-        backing = PagedStateStorage.allocate(layout, page_specs(text, geometry, draft), slots, pages, device,
+                 backed_slots=None, draft=None, shard=None, kv_cache_dtype: str = "fp8"):
+        kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+        layout = continuation_layout(text, geometry, draft, shard=shard, kv_cache_dtype=kv_cache_dtype)
+        backing = PagedStateStorage.allocate(
+            layout, page_specs(text, geometry, draft, kv_cache_dtype=kv_cache_dtype), slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots)
         return cls(backing.backing, backing.layout, backing.memory_capacity, backing.pages,
-                   backing.reserved_backing, text, geometry, draft)
+                   backing.reserved_backing, text, geometry, draft, kv_cache_dtype)
 
     def key(self, layer, *, draft=False):
         return self._history_cache(layer, "key", draft=draft)
@@ -138,11 +155,36 @@ class ContinuationPool(PagedStateStorage):
             -1, PAGE_TOKENS, g.kv_heads, g.head_dim)
 
     def cache(self, layer, kind):
-        """Paged K or V of a global layer, `[pages, PAGE_TOKENS, kv_heads, head_dim]`."""
+        """Paged K or V of a global layer (`[pages, PAGE_TOKENS, kv_heads, head_dim]` FP8 or `head_dim // 2` NVFP4)."""
         if self.text.local(layer):
             raise ValueError(f"layer {layer} keeps its keys in continuation rings")
         g = self.geometry
+        if self.kv_cache_dtype == "nvfp4":
+            k_cache, _, v_cache, _ = self.nvfp4_kv_views(
+                f"layer{layer}", page_tokens=PAGE_TOKENS, kv_heads=g.kv_heads, head_dim=g.head_dim
+            )
+            if kind == "key":
+                return k_cache
+            if kind == "value":
+                return v_cache
+            raise ValueError(f"unsupported KV plane kind: {kind!r}")
         return self.pages[f"layer{layer}.{kind}"].view(KV_DTYPE).view(-1, PAGE_TOKENS, g.kv_heads, g.head_dim)
+
+    def cache_scales(self, layer, kind):
+        """Block-16 E4M3 scale plane of an NVFP4 global layer, or ``None`` for FP8 caches."""
+        if self.text.local(layer):
+            raise ValueError(f"layer {layer} keeps its keys in continuation rings")
+        if self.kv_cache_dtype != "nvfp4":
+            return None
+        g = self.geometry
+        _, k_scales, _, v_scales = self.nvfp4_kv_views(
+            f"layer{layer}", page_tokens=PAGE_TOKENS, kv_heads=g.kv_heads, head_dim=g.head_dim
+        )
+        if kind == "key":
+            return k_scales
+        if kind == "value":
+            return v_scales
+        raise ValueError(f"unsupported KV plane kind: {kind!r}")
 
     def history(self, layer, kind):
         """`[rows, W - 1, channels]` raw inputs of a short convolution, oldest first."""

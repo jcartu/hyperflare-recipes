@@ -234,8 +234,9 @@ def test_expert_compiled_catalog_restore(snapshot, tmp_path, layer):
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
 @pytest.mark.parametrize("endpoint", [127, 128, 129, 1025, 4122, 8191, 8192, 8193])
 @pytest.mark.parametrize("drafting", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "nvfp4"])
 @torch.no_grad()
-def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting):
+def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting, kv_cache_dtype):
     from ignition import runtime_patches
     runtime_patches.apply()
     from ignition.components.sampling import DeviceRequestState
@@ -245,7 +246,8 @@ def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting):
     config = ModelConfig.load(snapshot)
     text = config.text.cache_config
     pool = ContinuationPool.allocate(text, RankGeometry.of(text, 1), 8, 5, "cuda:0",
-                                     draft=config.draft if drafting else None)
+                                     draft=config.draft if drafting else None,
+                                     kv_cache_dtype=kv_cache_dtype)
     commands = StateCommands.allocate("cuda:0", capacity=4)
     tables = torch.full((4, endpoint // 128 + 1), 3, dtype=torch.int32, device="cuda")
     tables[1].fill_(2)
@@ -303,6 +305,91 @@ def test_loop_histories_snapshot_branch_restore(snapshot, endpoint, drafting):
             assert torch.equal(cache[2], tails[name])
         assert not cache[3:].count_nonzero()
     graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("mode,tokens,live", [("prefill", 256, 137), ("decode", 1, 1), ("verify", 8, 8)])
+@torch.no_grad()
+def test_mini_global_attention_nvfp4_compiled_replay(snapshot, mode, tokens, live):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.inkling2.attention import LayerCache, PreparedAttention
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, RankGeometry
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    if torch.cuda.get_device_capability(0) not in ((12, 0), (12, 1)):
+        pytest.skip("nvfp4_4o6k KV cache requires SM120/SM121")
+    device = torch.device("cuda", 0)
+    layer = 5
+    with MiniWeightLoader(inspect_indexed_checkpoint(snapshot), device, shard=TensorParallelShard(0, 1), vision=False) as loader:
+        weights = loader.load_layer(layer).attention
+        config = loader.config
+    text = config.text.cache_config
+    geometry = RankGeometry.of(text, 1)
+    fp8_pool = ContinuationPool.allocate(text, geometry, 3, 4, device, kv_cache_dtype="fp8")
+    nvfp4_pool = ContinuationPool.allocate(text, geometry, 3, 4, device, kv_cache_dtype="nvfp4")
+    m = Metadata.allocate(tokens, 1, 4, device)
+    torch.manual_seed(43)
+    streams = tuple(torch.randn(tokens, text.hidden, device=device, dtype=torch.bfloat16) * 0.25 for _ in weights.projections)
+    m.set(
+        torch.tensor([0], device=device),
+        torch.tensor([live], dtype=torch.int32, device=device),
+        torch.tensor([1], device=device),
+        torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device),
+        torch.zeros(1, tokens, dtype=torch.int64, device=device),
+        torch.tensor([1], device=device),
+    )
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"inkling2-mini-nvfp4-{mode}",
+        workload_schema="inkling2-mini-nvfp4",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        fp8_attn = PreparedAttention(
+            layer, weights, text, LayerCache.of(fp8_pool, layer), m,
+            mode=mode, tokens=tokens, session=session, workspace=arena,
+            name="fp8_attn", tuning_page_count=4,
+        )
+        nvfp4_attn = PreparedAttention(
+            layer, weights, text, LayerCache.of(nvfp4_pool, layer), m,
+            mode=mode, tokens=tokens, session=session, workspace=arena,
+            name="nvfp4_attn", tuning_page_count=4,
+        )
+        session.tune()
+        fp8_out = fp8_attn(streams, m)
+        compiled_nvfp4 = compile_forward(lambda: nvfp4_attn(streams, m))
+        compiled_nvfp4()
+        session.freeze()
+
+        nvfp4_pool.clear_for_preparation()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            nvfp4_out = compiled_nvfp4()
+        nvfp4_pool.clear_for_preparation()
+        torch.cuda.synchronize()
+        allocs = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs
+
+        cos = torch.nn.functional.cosine_similarity(
+            nvfp4_out[:live].float().flatten(), fp8_out[:live].float().flatten(), dim=0
+        )
+        assert torch.isfinite(nvfp4_out[:live]).all()
+        assert cos.item() > 0.99, f"inkling2 mini {mode} nvfp4 vs fp8 cos={cos.item():.5f}"
+        first = nvfp4_out[:live].clone()
+        nvfp4_pool.clear_for_preparation()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(nvfp4_out[:live], first, rtol=0, atol=0)
+        graph.reset()
 
 
 def test_prepared_residual_mix_tracks_triton_prepared_boolean(monkeypatch):

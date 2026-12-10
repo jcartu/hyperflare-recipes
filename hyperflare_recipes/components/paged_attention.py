@@ -5,7 +5,7 @@
 
 import torch
 import triton
-from b12x.attention import paged, paged_decode, paged_kv_write
+from b12x.attention import paged, paged_decode, paged_kv_write, paged_nvfp4
 from b12x.preparation import PreparedCall, plan_from_handle
 
 from ignition.preparation.persistent import persistent_copy, persistent_empty
@@ -68,12 +68,50 @@ def _fake_attend(q, key, value, pages, lengths, cu, sink, output, scratch, k_des
     pass
 
 
+@torch.library.custom_op("flare::paged_attention_nvfp4", mutates_args=("output", "scratch"))
+def _attend_nvfp4(q: torch.Tensor, key: torch.Tensor, k_scales: torch.Tensor,
+                  value: torch.Tensor, v_scales: torch.Tensor,
+                  pages: torch.Tensor, lengths: torch.Tensor, cu: torch.Tensor,
+                  sink: torch.Tensor | None, output: torch.Tensor, scratch: list[torch.Tensor],
+                  handle: int, decode: bool,
+                  relative_bias: torch.Tensor | None,
+                  relative_bias_factors: torch.Tensor | None,
+                  relative_bias_projection: torch.Tensor | None) -> None:
+    plan = plan_from_handle(handle)
+    if decode:
+        paged_decode.run(paged_decode.bind(
+            plan, q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
+            page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
+            attention_sink_bias=sink, output=output, scratch=scratch,
+            relative_attention_bias=relative_bias,
+        ))
+    else:
+        paged_nvfp4.run(paged_nvfp4.bind(
+            plan, q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
+            page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
+            attention_sink_bias=sink, output=output, scratch=scratch,
+            relative_bias_factors=relative_bias_factors,
+            relative_bias_projection=relative_bias_projection,
+        ))
+
+
+@_attend_nvfp4.register_fake
+def _fake_attend_nvfp4(q, key, k_scales, value, v_scales, pages, lengths, cu, sink, output, scratch,
+                       handle, decode, relative_bias, relative_bias_factors, relative_bias_projection):
+    pass
+
+
 class PreparedPagedAttention:
     def __init__(self, q, key, value, pages, lengths, cu, output, *, sink=None, mode,
                  window=-1, width=1, causal=True, k_descale=None, v_descale=None,
+                 k_scales=None, v_scales=None,
                  selected_blocks=None, session, workspace, name, schedules=None, tuning_page_count=None, output_gate=None,
                  caller_owned_placeholders=False, relative_bias=None, relative_bias_factors=None,
                  relative_bias_projection=None, tail_key=None, tail_value=None):
+        if (k_scales is None) != (v_scales is None):
+            raise ValueError("nvfp4_4o6k paged attention requires both k_scales and v_scales")
+        self.nvfp4 = k_scales is not None
+        self.nvfp4_prefill = False
         if (tail_key is None) != (tail_value is None):
             raise ValueError("private tail key and value must be supplied together")
         tail_pages = 0
@@ -89,9 +127,32 @@ class PreparedPagedAttention:
             raise ValueError("dense and factored relative bias cannot be combined")
         if relative_bias_factors is not None and mode in ("decode", "verify"):
             raise ValueError("decode and verify require dense relative bias")
+        if self.nvfp4:
+            if k_descale is not None or v_descale is not None:
+                raise ValueError("nvfp4_4o6k paged attention uses k_scales/v_scales, not FP8 k_descale/v_descale")
+            if selected_blocks is not None:
+                raise ValueError("nvfp4_4o6k paged attention does not support selected-block sparse attention")
+            if tail_key is not None:
+                raise ValueError("nvfp4_4o6k paged attention does not support private tail pages")
+            if not causal:
+                raise ValueError("nvfp4_4o6k paged attention supports causal attention only")
+            if output_gate is not None:
+                raise ValueError("nvfp4_4o6k paged attention does not support fused output gating")
+            if schedules is not None:
+                raise ValueError("nvfp4_4o6k paged attention does not use external prefill schedules")
+            if any(t.ndim != 4 for t in (key, value, k_scales, v_scales)):
+                raise ValueError("nvfp4_4o6k paged attention requires rank-4 cache and scale tensors")
+            head_dim_vo = output.shape[2]
+            if (key.shape[3] * 2 != q.shape[2] or value.shape[3] * 2 != head_dim_vo
+                    or k_scales.shape[3] * 16 != q.shape[2] or v_scales.shape[3] * 16 != head_dim_vo):
+                raise ValueError("nvfp4_4o6k cache and scale inner dimensions disagree with query/output head dims")
+            page_cap = min(key.shape[0], value.shape[0], k_scales.shape[0], v_scales.shape[0])
+        else:
+            head_dim_vo = value.shape[3]
+            page_cap = min(key.shape[0], value.shape[0])
         if tuning_page_count is None:
-            tuning_page_count = min(key.shape[0], value.shape[0])
-        if type(tuning_page_count) is not int or not 0 < tuning_page_count <= min(key.shape[0], value.shape[0]):
+            tuning_page_count = page_cap
+        if type(tuning_page_count) is not int or not 0 < tuning_page_count <= page_cap:
             raise ValueError("attention tuning requires a positive backed page count within both cache views")
         self.tuning_page_count = tuning_page_count
         self.schedules = schedules
@@ -99,7 +160,7 @@ class PreparedPagedAttention:
 
         self.tma = None
         self.output_gate = None
-        if (mode in ("prefill", "extend") and causal and window == -1 and sink is None
+        if (not self.nvfp4 and mode in ("prefill", "extend") and causal and window == -1 and sink is None
                 and selected_blocks is None and k_descale is None and v_descale is None
                 and relative_bias is None and relative_bias_factors is None
                 and supports(q, key, value, pages, cu, output)):
@@ -109,7 +170,7 @@ class PreparedPagedAttention:
             self.plan = self.tma.plan
             return
         self.schedule_storage, self.schedule_slot = None, -1
-        if key.dtype == torch.float8_e4m3fn:
+        if not self.nvfp4 and key.dtype == torch.float8_e4m3fn:
             if k_descale is None:
                 k_descale = persistent_empty((1,), torch.float32, key.device).fill_(1)
             if v_descale is None:
@@ -125,12 +186,33 @@ class PreparedPagedAttention:
                 mode = "decode" if width == 1 else "verify"
             else:
                 mode = "extend"
+        sink_layout = "row" if sink is not None and sink.ndim == 2 else "head"
+        kv_dtype_arg = "nvfp4_4o6k" if self.nvfp4 else key.dtype
         self.decode = selected_blocks is None and mode in ("decode", "verify") and paged_decode.supports(
             num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
-            head_dim_vo=value.shape[3], page_size=key.shape[1], kv_dtype=key.dtype,
+            head_dim_vo=head_dim_vo, page_size=key.shape[1], kv_dtype=kv_dtype_arg,
             max_q_per_req=width, window_left=window, causal=causal, has_sinks=sink is not None,
-            has_relative_bias=relative_bias is not None, sink_layout="row" if sink is not None and sink.ndim == 2 else "head",
+            has_relative_bias=relative_bias is not None, sink_layout=sink_layout,
             tail_pages_per_request=tail_pages)
+        if self.nvfp4 and mode in ("decode", "verify") and not self.decode:
+            raise ValueError("nvfp4_4o6k decode/verify requires a supported paged_decode geometry")
+        if self.nvfp4 and not self.decode:
+            if relative_bias is not None:
+                raise ValueError("nvfp4_4o6k prefill supports factored relative bias only")
+            max_q_per_req = (
+                min(q.shape[0], width)
+                if width > 1 and pages.shape[0] * width >= q.shape[0]
+                else q.shape[0]
+            )
+            if not paged_nvfp4.supports(
+                kv_format="nvfp4_4o6k", num_q_heads=q.shape[1], num_kv_heads=key.shape[2],
+                head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo, page_size=key.shape[1],
+                max_q_per_req=max_q_per_req, window_left=window, causal=causal,
+                has_sinks=sink is not None, sink_layout=sink_layout,
+                has_factored_relative_bias=relative_bias_factors is not None,
+            ):
+                raise ValueError("nvfp4_4o6k prefill requires a supported paged_nvfp4 geometry")
+            self.nvfp4_prefill = True
         if tail_key is not None and not self.decode:
             raise ValueError("private tail pages require a supported paged-decode geometry")
         if not causal and not self.decode:
@@ -146,27 +228,48 @@ class PreparedPagedAttention:
                 selected_blocks = torch.full_like(selected_blocks, -1)
                 self.selected_blocks = selected_blocks
         self.window, self.workspace = window, workspace
-        self.arguments = dict(q=q, k_cache=key, v_cache=value, page_table=pages,
-            cache_seqlens=lengths, cu_seqlens_q=cu, output=output, attention_sink_bias=sink,
-            k_descale=k_descale, v_descale=v_descale, relative_attention_bias=relative_bias)
-        if self.decode:
-            self.arguments.update(tail_k_cache=tail_key, tail_v_cache=tail_value)
+        if self.nvfp4:
+            self.arguments = dict(q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
+                page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu, output=output,
+                attention_sink_bias=sink)
+            if self.decode:
+                self.arguments["relative_attention_bias"] = relative_bias
+            else:
+                self.arguments.update(relative_bias_factors=relative_bias_factors,
+                                      relative_bias_projection=relative_bias_projection)
         else:
-            self.arguments.update(relative_bias_factors=relative_bias_factors, relative_bias_projection=relative_bias_projection)
-        if selected_blocks is not None:
-            self.arguments["q2k_indices"] = selected_blocks
+            self.arguments = dict(q=q, k_cache=key, v_cache=value, page_table=pages,
+                cache_seqlens=lengths, cu_seqlens_q=cu, output=output, attention_sink_bias=sink,
+                k_descale=k_descale, v_descale=v_descale, relative_attention_bias=relative_bias)
+            if self.decode:
+                self.arguments.update(tail_k_cache=tail_key, tail_v_cache=tail_value)
+            else:
+                self.arguments.update(relative_bias_factors=relative_bias_factors, relative_bias_projection=relative_bias_projection)
+            if selected_blocks is not None:
+                self.arguments["q2k_indices"] = selected_blocks
         if self.decode:
             self.plan = paged_decode.plan(paged_decode.Caps(device=q.device, num_q_heads=q.shape[1],
-                num_kv_heads=key.shape[2], head_dim_qk=q.shape[2], head_dim_vo=value.shape[3],
+                num_kv_heads=key.shape[2], head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo,
                 page_size=key.shape[1], max_batch=pages.shape[0], max_q_per_req=width,
-                window_left=window, has_sinks=sink is not None, causal=causal, kv_dtype=key.dtype,
+                window_left=window, has_sinks=sink is not None, causal=causal, kv_dtype=kv_dtype_arg,
                 caller_owned_placeholders=caller_owned_placeholders, has_relative_bias=relative_bias is not None,
-                sink_layout="row" if sink is not None and sink.ndim == 2 else "head",
+                sink_layout=sink_layout,
                 tail_pages_per_request=tail_pages))
+        elif self.nvfp4_prefill:
+            self.plan = paged_nvfp4.plan(paged_nvfp4.Caps(
+                device=q.device, kv_format="nvfp4_4o6k",
+                num_q_heads=q.shape[1], num_kv_heads=key.shape[2],
+                head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo,
+                page_size=key.shape[1], max_batch=pages.shape[0],
+                max_q_per_req=max_q_per_req, window_left=window,
+                causal=causal, has_sinks=sink is not None, sink_layout=sink_layout,
+                has_factored_relative_bias=relative_bias_factors is not None,
+                caller_owned_placeholders=caller_owned_placeholders,
+            ))
         else:
             geometry = dict(device=q.device, q_dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
-                head_dim_vo=value.shape[3], page_size=key.shape[1], batch=pages.shape[0],
+                head_dim_vo=head_dim_vo, page_size=key.shape[1], batch=pages.shape[0],
                 max_cache_page_count=pages.shape[1], window_left=window)
             if mode == "decode":
                 capacity = paged.decode_graph_capacity(**geometry)
@@ -182,7 +285,7 @@ class PreparedPagedAttention:
             caps = paged.Caps(device=q.device, mode=mode if mode in ("decode", "verify") else "extend",
                 dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
-                head_dim_vo=value.shape[3], page_size=key.shape[1], max_total_q=max_total_q,
+                head_dim_vo=head_dim_vo, page_size=key.shape[1], max_total_q=max_total_q,
                 max_batch=pages.shape[0], max_page_table_width=pages.shape[1], num_cache_pages=key.shape[0],
                 max_work_items=max(capacity.max_work_items, schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else capacity.max_work_items,
                 max_partial_rows=max(getattr(capacity, "max_partial_rows", 0), schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else getattr(capacity, "max_partial_rows", 0),
@@ -203,9 +306,14 @@ class PreparedPagedAttention:
         def prepared_call(state, arguments):
             from b12x.attention.paged_decode import scratch_specs
 
-            specs = scratch_specs(state.query, state.config, q.device) if self.decode else state.scratch_plan.scratch_specs()
+            if self.decode:
+                specs = scratch_specs(state.query, state.config, q.device)
+            elif self.nvfp4_prefill:
+                specs = state.scratch_specs()
+            else:
+                specs = state.scratch_plan.scratch_specs()
             scratch = _scratch(specs, workspace)
-            kwargs = {"plan": self.plan} if self.decode else {"window_left": window}
+            kwargs = {"plan": self.plan} if (self.decode or self.nvfp4_prefill) else {"window_left": window}
             binding = state.bind(scratch=scratch, **arguments, **kwargs)
             return PreparedCall(run=lambda: state.run(binding),
                                 produce=lambda: state.bind(scratch=scratch, **arguments, **kwargs),
@@ -256,10 +364,11 @@ class PreparedPagedAttention:
 
     def rebind(self):
         self.scratch = _scratch(self.plan.scratch_specs(), self.workspace)
-        if not self.decode:
+        if not self.decode and not self.nvfp4_prefill:
             paged.bind(self.plan, scratch=self.scratch, **self.arguments, window_left=self.window)
 
     def functional(self, *, session, k_cache=_BOUND_OPERAND, v_cache=_BOUND_OPERAND,
+                   k_scales=_BOUND_OPERAND, v_scales=_BOUND_OPERAND,
                    cache_seqlens=_BOUND_OPERAND, page_table=_BOUND_OPERAND, cu_seqlens_q=_BOUND_OPERAND,
                    selected_blocks=_BOUND_OPERAND, schedule_storage=_BOUND_OPERAND, sink=_BOUND_OPERAND,
                    relative_bias=_BOUND_OPERAND, relative_bias_factors=_BOUND_OPERAND, relative_bias_projection=_BOUND_OPERAND,
@@ -269,8 +378,12 @@ class PreparedPagedAttention:
         Omitted operands retain their prepared bindings. Bind an operand to None
         to require it at invocation without retaining its preparation tensor.
         """
+        if not self.nvfp4 and (k_scales is not _BOUND_OPERAND or v_scales is not _BOUND_OPERAND):
+            raise ValueError("k_scales and v_scales are only valid for nvfp4_4o6k paged attention")
         operation = _FunctionalPagedAttention(self)
-        for name, value in (("k_cache", k_cache), ("v_cache", v_cache), ("cache_seqlens", cache_seqlens),
+        for name, value in (("k_cache", k_cache), ("v_cache", v_cache),
+                            ("k_scales", k_scales), ("v_scales", v_scales),
+                            ("cache_seqlens", cache_seqlens),
                             ("page_table", page_table), ("cu_seqlens_q", cu_seqlens_q),
                             ("attention_sink_bias", sink), ("relative_attention_bias", relative_bias),
                             ("relative_bias_factors", relative_bias_factors), ("relative_bias_projection", relative_bias_projection),
@@ -293,7 +406,7 @@ class PreparedPagedAttention:
             self.schedules.components[:] = [operation if component is self else component
                                            for component in self.schedules.components]
         register_finalizer(session, operation.bind)
-        if not operation.tma and not operation.decode:
+        if not operation.tma and not operation.decode and not operation.nvfp4_prefill:
             self.workspace.register_preparation_release(operation.release_metadata)
         return operation
 
@@ -304,6 +417,13 @@ class PreparedPagedAttention:
                 None, None, None, self.plan.handle, False, -1, None, -1, self.output_gate, [], [], None, None, None, None, None, None)
             return output
         a = self.arguments
+        if self.nvfp4:
+            _attend_nvfp4(a["q"], a["k_cache"], a["k_scales"], a["v_cache"], a["v_scales"],
+                a["page_table"], a["cache_seqlens"], a["cu_seqlens_q"],
+                a["attention_sink_bias"], a["output"], self.scratch,
+                self.plan.handle, self.decode,
+                a.get("relative_attention_bias"), a.get("relative_bias_factors"), a.get("relative_bias_projection"))
+            return a["output"]
         if self.compact_decode is not None:
             source, destination, cu, selected = self.compact_decode
             indices = cu[:-1].long().clamp(0, source.shape[0] - 1)
@@ -329,6 +449,8 @@ class _FunctionalPagedAttention:
     def __init__(self, prepared):
         self.plan = prepared.plan
         self.tma = prepared.tma is not None
+        self.nvfp4 = getattr(prepared, "nvfp4", False)
+        self.nvfp4_prefill = getattr(prepared, "nvfp4_prefill", False)
         if self.tma:
             q, key, value, pages, lengths, cu, output = prepared.tma.arguments
             kernel_output = output
@@ -366,7 +488,7 @@ class _FunctionalPagedAttention:
 
     def bind(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
-        if not self.tma and not self.decode:
+        if not self.tma and not self.decode and not self.nvfp4_prefill:
             metadata = paged.replay_metadata(self.plan)
             self.metadata_seeds = metadata.tensors
             self.chunk_pages_lut = metadata.chunk_pages_lut
@@ -378,11 +500,13 @@ class _FunctionalPagedAttention:
             self.chunk_pages_lut = persistent_copy(self.chunk_pages_lut)
         paged.release_replay_metadata(self.plan)
 
-    def __call__(self, q, *, output_gate=None, k_cache=None, v_cache=None, cache_seqlens=None,
-                 page_table=None, cu_seqlens_q=None, selected_blocks=None, schedule_storage=None, sink=None,
+    def __call__(self, q, *, output_gate=None, k_cache=None, v_cache=None, k_scales=None, v_scales=None,
+                 cache_seqlens=None, page_table=None, cu_seqlens_q=None, selected_blocks=None, schedule_storage=None, sink=None,
                  relative_bias=None, relative_bias_factors=None, relative_bias_projection=None, tail_key=None, tail_value=None):
         if self.scratch_layout is None:
             raise RuntimeError("functional paged attention requires finalized preparation")
+        if not self.nvfp4 and (k_scales is not None or v_scales is not None):
+            raise ValueError("k_scales and v_scales are only valid for nvfp4_4o6k paged attention")
         if tuple(q.shape) != self.query_shape or q.dtype != self.query_dtype:
             raise ValueError("functional paged attention query differs from prepared geometry")
         if (output_gate is not None) != self.gated:
@@ -411,6 +535,18 @@ class _FunctionalPagedAttention:
         output = (torch.empty(self.kernel_output_shape, dtype=self.output_dtype, device=q.device) if self.tma
                   else torch.zeros(self.kernel_output_shape, dtype=self.output_dtype, device=q.device))
         scratch = [torch.empty(shape, dtype=dtype, device=q.device) for shape, dtype in self.scratch_layout]
+        if self.nvfp4:
+            key_scales = a["k_scales"] if k_scales is None else k_scales
+            val_scales = a["v_scales"] if v_scales is None else v_scales
+            if key_scales is None or val_scales is None:
+                raise ValueError("functional nvfp4_4o6k paged attention requires k_scales and v_scales at invocation")
+            _attend_nvfp4(q, key, key_scales, value, val_scales, pages, lengths, cu,
+                optional_operands["attention_sink_bias"], output, scratch,
+                self.plan.handle, self.decode,
+                optional_operands["relative_attention_bias"],
+                optional_operands["relative_bias_factors"],
+                optional_operands["relative_bias_projection"])
+            return output
         selected = self.selected_blocks if selected_blocks is None else selected_blocks
         if self.compact_decode is not None:
             selected = self.compact_decode[1] if selected_blocks is None else selected_blocks
@@ -447,18 +583,29 @@ class _FunctionalPagedAttention:
 
 class PreparedPagedKVWriter:
     def __init__(self, key, value, key_cache, value_cache, slots, *, session, name, k_scale=None, v_scale=None,
-                 caller_owned_placeholders=False):
-        if key_cache.dtype == torch.float8_e4m3fn:
-            if k_scale is None:
-                k_scale = persistent_empty((1,), torch.float32, key.device).fill_(1)
-            if v_scale is None:
-                v_scale = persistent_empty((1,), torch.float32, value.device).fill_(1)
-        self.arguments = dict(key=key, value=value, k_cache=key_cache, v_cache=value_cache, slot_mapping=slots,
-                              k_scale=k_scale, v_scale=v_scale)
-        if caller_owned_placeholders:
-            self.arguments["dummy_scale"] = torch.empty((1,), dtype=torch.float32, device=key.device)
+                 k_scales=None, v_scales=None, caller_owned_placeholders=False):
+        if (k_scales is None) != (v_scales is None):
+            raise ValueError("nvfp4_4o6k KV writer requires both k_scales and v_scales")
+        self.nvfp4 = k_scales is not None
+        if self.nvfp4:
+            if k_scale is not None or v_scale is not None:
+                raise ValueError("nvfp4_4o6k KV writer uses k_scales/v_scales, not per-tensor k_scale/v_scale")
+            self.arguments = dict(key=key, value=value, k_cache=key_cache, v_cache=value_cache, slot_mapping=slots,
+                                  k_scales=k_scales, v_scales=v_scales)
+            kv_dtype = "nvfp4_4o6k"
+        else:
+            if key_cache.dtype == torch.float8_e4m3fn:
+                if k_scale is None:
+                    k_scale = persistent_empty((1,), torch.float32, key.device).fill_(1)
+                if v_scale is None:
+                    v_scale = persistent_empty((1,), torch.float32, value.device).fill_(1)
+            self.arguments = dict(key=key, value=value, k_cache=key_cache, v_cache=value_cache, slot_mapping=slots,
+                                  k_scale=k_scale, v_scale=v_scale)
+            if caller_owned_placeholders:
+                self.arguments["dummy_scale"] = torch.empty((1,), dtype=torch.float32, device=key.device)
+            kv_dtype = key_cache.dtype
         self.plan = paged_kv_write.plan(paged_kv_write.Caps(device=key.device, num_kv_heads=key.shape[1],
-            head_dim_k=key.shape[2], head_dim_v=value.shape[2], page_size=key_cache.shape[1], kv_dtype=key_cache.dtype,
+            head_dim_k=key.shape[2], head_dim_v=value.shape[2], page_size=key_cache.shape[1], kv_dtype=kv_dtype,
             caller_owned_placeholders=caller_owned_placeholders))
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
             run=lambda: state.run(**self.arguments))),))
@@ -466,10 +613,15 @@ class PreparedPagedKVWriter:
     def __call__(self):
         paged_kv_write.run(self.plan, **self.arguments)
 
-    def functional(self, *, k_cache=_BOUND_OPERAND, v_cache=_BOUND_OPERAND):
+    def functional(self, *, k_cache=_BOUND_OPERAND, v_cache=_BOUND_OPERAND,
+                   k_scales=_BOUND_OPERAND, v_scales=_BOUND_OPERAND):
         """Accept projected rows, slots, and explicitly unbound caches at invocation."""
+        nvfp4 = getattr(self, "nvfp4", False)
+        if not nvfp4 and (k_scales is not _BOUND_OPERAND or v_scales is not _BOUND_OPERAND):
+            raise ValueError("k_scales and v_scales are only valid for nvfp4_4o6k KV writers")
         operation = _FunctionalPagedKVWriter(self)
-        for name, value in (("k_cache", k_cache), ("v_cache", v_cache)):
+        for name, value in (("k_cache", k_cache), ("v_cache", v_cache),
+                            ("k_scales", k_scales), ("v_scales", v_scales)):
             if value is not _BOUND_OPERAND:
                 operation.arguments[name] = value
         return operation
@@ -478,16 +630,29 @@ class PreparedPagedKVWriter:
 class _FunctionalPagedKVWriter:
     def __init__(self, prepared):
         self.plan = prepared.plan
+        self.nvfp4 = getattr(prepared, "nvfp4", False)
         self.arguments = {name: value for name, value in prepared.arguments.items()
                           if name not in ("key", "value", "slot_mapping", "dummy_scale")}
         self.caller_owned_placeholders = "dummy_scale" in prepared.arguments
 
-    def __call__(self, key, value, slots, *, k_cache=None, v_cache=None):
+    def __call__(self, key, value, slots, *, k_cache=None, v_cache=None, k_scales=None, v_scales=None):
+        if not self.nvfp4 and (k_scales is not None or v_scales is not None):
+            raise ValueError("k_scales and v_scales are only valid for nvfp4_4o6k KV writers")
         arguments = dict(self.arguments)
         if k_cache is not None:
             arguments["k_cache"] = k_cache
         if v_cache is not None:
             arguments["v_cache"] = v_cache
+        if self.nvfp4:
+            if k_scales is not None:
+                arguments["k_scales"] = k_scales
+            if v_scales is not None:
+                arguments["v_scales"] = v_scales
+            if (arguments["k_cache"] is None or arguments["v_cache"] is None
+                    or arguments["k_scales"] is None or arguments["v_scales"] is None):
+                raise ValueError("functional nvfp4_4o6k cache writing requires cache and scale tensors at invocation")
+            paged_kv_write.run(self.plan, key=key, value=value, slot_mapping=slots, **arguments)
+            return
         if arguments["k_cache"] is None or arguments["v_cache"] is None:
             raise ValueError("functional cache writing requires cache tensors at invocation")
         dummy_scale = (torch.empty((1,), dtype=torch.float32, device=key.device)

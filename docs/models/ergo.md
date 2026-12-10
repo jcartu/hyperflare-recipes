@@ -9,8 +9,11 @@
   - `ergo-mxfp8`: `Amazon-FMR/Ergo-mxfp8@badd2eca` (1,091.0 GiB stored /
     1,097.0 GiB device including DSpark draft).
 - **Hybrid KV and speculation:** 48 sliding-window layers (512-token FP8 E4M3
-  windows) plus 16 global layers (128-token FP8 E4M3 pages). DSpark
+  windows) plus 16 global layers (128-token FP8 E4M3 pages by default, or
+  SM120/SM121 block-16 `nvfp4_4o6k` four-plane pages under
+  `--kv-cache-dtype nvfp4`, reducing global KV page bytes by 43.75%). DSpark
   (`Amazon-FMR/Ergo-dspark` or local `dspark/` directory) defaults to 8 drafts
   (packed 128-row target cap, 64-graph budget) and adds 5 BF16 paged layers to
   physical KV pages and partial-page continuation slots.
-- **Flags:** `--no-stream-overlap`, `--native-dense-activations`.
+- **Flags:** `--kv-cache-dtype fp8|nvfp4`, `--no-stream-overlap`,
+  `--native-dense-activations`.

@@ -12,7 +12,11 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    KvCacheDtypeParameters,
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+)
 
 DSPARK_WEIGHT_BYTES = 6_476_228_114
 
@@ -28,6 +32,9 @@ SAMPLING_DEFAULTS = SamplingDefaults(temperature=1.0, top_p=0.99, top_k=-1)
 class ErgoParameters(RecipeParameters):
     """Preparation parameters for Amazon-FMR/Ergo checkpoints."""
 
+    kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
+        nvfp4_global_page_bytes=((4, 1_048_576), (8, 524_288), (16, 524_288)),
+    )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
 
