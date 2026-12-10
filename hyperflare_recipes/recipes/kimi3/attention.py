@@ -309,7 +309,7 @@ class PreparedMLA(PreparedMLAProjection):
         slots = shards.token_slots(m.positions, m.token_page_table)
         write_records(projected.latent, slots, self.cache.view(-1, RECORD_BYTES))
         if shards.world == 1:
-            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0)
+            lengths = torch.where(m.lengths > 0, m.starts.to(m.lengths.dtype) + m.lengths, 0)
             attended = self.attention(projected.absorbed, page_table=m.page_table,
                 lengths=lengths, starts=m.query_start_loc)
         elif self.mode == "prefill":
@@ -332,7 +332,7 @@ class PreparedMLA(PreparedMLAProjection):
         slots = shards.token_slots(m.positions, m.token_page_table)
         write_records(projected.latent, slots, self.cache.view(-1, RECORD_BYTES))
         if shards.world == 1:
-            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0)
+            lengths = torch.where(m.lengths > 0, m.starts.to(m.lengths.dtype) + m.lengths, 0)
             attended = self.attention(projected.absorbed, page_table=m.page_table,
                 lengths=lengths, starts=m.query_start_loc)
         elif self.mode == "prefill":
@@ -424,19 +424,20 @@ class PreparedContextPrefill:
         latest = bounds[0, 0]
         records = torch.where(m.positions >= 0, m.positions - latest, -1)
         write_records(latent, records, slab)
-        lengths = torch.where(m.lengths > 0, m.starts - latest + m.lengths, 0)
+        lengths = torch.where(m.lengths > 0, (m.starts - latest).to(m.lengths.dtype) + m.lengths, 0)
         attended, lse = self.attention(absorbed, cache=cache, page_table=self.table,
             lengths=lengths, starts=m.query_start_loc)
         if self.context_attention is None:
             return attended
         merged = attended.float()
+        window_lengths_all = (bounds[1:, 1] - bounds[1:, 0]).to(m.lengths.dtype)
         for index in range(1, self.windows):
             window_bounds = bounds[index]
             pull_context(self.peers, table, window_bounds, words, self.shards)
             present = window_bounds[1] > window_bounds[0]
-            window_lengths = (window_bounds[1] - window_bounds[0]).to(m.lengths.dtype).expand_as(m.lengths).contiguous()
             window_attended, window_lse = self.context_attention(absorbed, cache=cache,
-                page_table=self.window_table, lengths=window_lengths, starts=m.query_start_loc)
+                page_table=self.window_table, lengths=window_lengths_all[index - 1:index],
+                starts=m.query_start_loc)
             peak = torch.maximum(lse, torch.where(present, window_lse, -torch.inf)).clamp(min=-1e30)
             kept = torch.exp(lse - peak)
             added = torch.where(present, torch.exp(window_lse - peak), 0.)

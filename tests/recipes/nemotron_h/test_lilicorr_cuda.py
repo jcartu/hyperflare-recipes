@@ -188,3 +188,84 @@ def test_checkpoint_lattice_scores(batch, slots, tmp_path):
             error = (actual - expected).norm() / expected.norm()
             assert error < .03, error.item()
             torch.testing.assert_close(actual, expected, rtol=.05, atol=.06)
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@torch.no_grad()
+def test_fused_lattice_draft_walk_matches_sequential_proposals(batch):
+    """Verify fused_lattice_draft_walk matches 7-step PreparedDraftDistribution bit-for-bit."""
+    from hyperflare_recipes.components.draft_sampling import (
+        DRAFT_CANDIDATES,
+        PreparedDraftBlockBroadcast,
+        PreparedDraftDistribution,
+        can_fused_lattice_draft_walk,
+        fused_lattice_draft_walk,
+    )
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+
+    depth, k, vocab, cap = 7, 8, 4096, max(8, batch * 2)
+    req = DeviceRequestState.allocate("cuda", vocab_size=vocab, capacity=cap)
+    req.status.fill_(RUNNING)
+    req.generation.copy_(torch.arange(1, cap + 1, device="cuda", dtype=req.generation.dtype))
+    temps = [0.0, 0.7, 1.2, 0.9][:batch]
+    top_ps = [1.0, 0.85, 0.95, 0.5][:batch]
+    min_ps = [0.0, 0.05, 0.0, 0.1][:batch]
+    reps = [1.0, 1.15, 1.0, 1.2][:batch]
+    pres = [0.0, 0.1, 0.0, 0.2][:batch]
+    freqs = [0.0, 0.05, 0.0, 0.1][:batch]
+    req.parameters[:batch, 0] = torch.tensor(temps, device="cuda")
+    req.parameters[:batch, 1] = torch.tensor(top_ps, device="cuda")
+    req.parameters[:batch, 2] = torch.tensor(min_ps, device="cuda")
+    req.parameters[:batch, 3] = torch.tensor(reps, device="cuda")
+    req.parameters[:batch, 4] = torch.tensor(pres, device="cuda")
+    req.parameters[:batch, 5] = torch.tensor(freqs, device="cuda")
+    req.top_k[:batch] = torch.tensor([0, 6, 4, 8][:batch], device="cuda", dtype=req.top_k.dtype)
+    req.grammar_enabled[:batch] = torch.tensor([False, True, False, True][:batch], device="cuda")
+    req.grammar_mask.fill_(-1)
+    if batch > 1:
+        req.grammar_mask[1, 0] = 0x55555555
+        req.histogram[1, :64] = 2
+
+    torch.manual_seed(1234 + batch)
+    scores = torch.randn((batch, depth, k, k), device="cuda", dtype=torch.float32) * 3.0
+    ids = torch.stack([torch.stack([torch.randperm(64, device="cuda")[:k] for _ in range(depth)]) for _ in range(batch)])
+    initial_pred = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+    slots = torch.arange(batch, device="cuda", dtype=torch.int32)
+    generations = req.generation[:batch].clone()
+    live_rows = torch.tensor([batch], device="cuda", dtype=torch.int32)
+    seed = torch.arange(100, 100 + batch, device="cuda", dtype=torch.int64)
+    base_offset = torch.arange(10, 10 + 10 * batch, 10, device="cuda", dtype=torch.int64)
+
+    layout = PreparedDraftBlockBroadcast.broadcast_layout(batch, depth, support_width=DRAFT_CANDIDATES, compact=False)
+    block_fused = {key: torch.empty(shape, dtype=dtype, device="cuda") for key, (shape, dtype) in layout.items()}
+    assert can_fused_lattice_draft_walk(scores, ids, initial_pred, req, slots, generations, live_rows, seed, base_offset, block_fused)
+    fused_lattice_draft_walk(scores, ids, initial_pred, req, slots, generations, live_rows, seed, base_offset, block_fused)
+
+    drafts_ref = torch.zeros((batch, depth), device="cuda", dtype=torch.int64)
+    logits_dummy = torch.zeros((batch, 1, vocab), device="cuda", dtype=torch.float32)
+    sampled_buf = torch.zeros((batch,), device="cuda", dtype=torch.int64)
+    offset_buf = torch.zeros((batch,), device="cuda", dtype=torch.int64)
+    prev = initial_pred.clone()
+    for t in range(depth):
+        if t == 0:
+            step_scores = scores[:, 0, 0]
+        else:
+            prev_idx = (ids[:, t - 1] == prev[:, None]).int().argmax(-1)
+            step_scores = scores[torch.arange(batch, device="cuda"), t, prev_idx]
+        dist = PreparedDraftDistribution(
+            logits_dummy, req, slots, generations, live_rows, drafts_ref,
+            prefix_offset=t, seed=seed, offset=offset_buf, sampled=sampled_buf,
+        )
+        sup_ids = torch.empty((batch, DRAFT_CANDIDATES), dtype=torch.int64, device="cuda")
+        sup_probs = torch.empty((batch, DRAFT_CANDIDATES), dtype=torch.float32, device="cuda")
+        dist.proposal.bind_support(sup_ids, sup_probs, write_dense=False)
+        dist.bind_shortlist_scores(step_scores, ids[:, t])
+        dist.prepare()
+        offset_buf.copy_(base_offset + 4 * t)
+        dist()
+        torch.testing.assert_close(block_fused["sampled"][t], sampled_buf, rtol=0, atol=0)
+        torch.testing.assert_close(block_fused["valid"][t], dist.valid.squeeze(-1), rtol=0, atol=0)
+        torch.testing.assert_close(block_fused["support_ids"][t], sup_ids, rtol=0, atol=0)
+        torch.testing.assert_close(block_fused["support_probabilities"][t], sup_probs, rtol=1e-5, atol=1e-6)
+        drafts_ref[:, t].copy_(sampled_buf)
+        prev = sampled_buf.clone()

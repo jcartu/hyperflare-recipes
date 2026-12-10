@@ -4,7 +4,6 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
-import contextlib
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -422,8 +421,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             tiered.bind_routers((), router_biases=None, device=device, core_storage=core_storage)
     elif tiered.shares_resident_slabs:
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -789,8 +786,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                         add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()),
                             enabled=enabled)
-        transient.close()
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
         # Release preparation examples and scratch arena before composition tuning so

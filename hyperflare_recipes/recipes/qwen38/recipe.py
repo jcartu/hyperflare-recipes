@@ -38,6 +38,7 @@ from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
+    mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
@@ -73,12 +74,18 @@ def _geometry_for_context(context: ParameterContext):
     return QWEN38_GEOMETRY
 
 
+def _target_head_mxfp8_savings(geometry) -> int:
+    bf16_bytes = geometry.vocab_size * geometry.hidden_size * 2
+    return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
+
+
 @dataclass(frozen=True)
 class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
 
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
+    mxfp8_lm_head: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,7 +95,12 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        requires_speculation=True,
+        default_scope="draft",
+        supported_scopes=("all", "draft"),
+        inherit_draft_body_scopes=("all", "draft"),
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
@@ -137,6 +149,17 @@ class Qwen38Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    target_head_quantization: str | None = param(
+        None,
+        flag="--target-head-quantization",
+        group="advanced options",
+        choices=("mxfp8",),
+        manifest_key="target_head_quantization",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="store the target vocabulary head as MXFP8 while loading instead of BF16",
+        status_label=lambda v: f"target head {v.upper()}" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -157,8 +180,10 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.uses_shared_extents:
-                raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
+            if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
+                raise UsageError(
+                    "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
+                )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -183,6 +208,24 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        if (
+            self.draft_quantization.draft_head_quantization is not None
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mxfp8_lm_head
+        ):
+            raise UsageError(
+                "--draft-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "this checkpoint's lm_head is already MXFP8"
+            )
+        if (
+            self.target_head_quantization is not None
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mxfp8_lm_head
+        ):
+            raise UsageError(
+                "--target-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "this checkpoint's lm_head is already MXFP8"
+            )
         if self.mtp_expert_quantization is not None and (
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
@@ -191,16 +234,42 @@ class Qwen38Parameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
+        g = _geometry_for_context(context)
+        if (
+            self.expert_scale_compression.encoding is not None
+            and self.tiered_moe_offload.enabled
+            and (self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export")
+            and context.world_size
+        ):
+            # Resident CSF scales stay in VRAM while only 2-tensor FP4 payloads offload.
+            weights_bytes += g.routed_expert_scale_bytes // context.world_size
         if (
             self.mtp_expert_quantization == "nvfp4"
             and isinstance(checkpoint, Qwen38Checkpoint)
             and checkpoint.bf16_mtp_experts
             and context.world_size
         ):
-            g = _geometry_for_context(context)
             bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
             nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
             weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        if g.num_experts % 16 == 0:
+            # Permanent 15-row BF16 router_and_gate alignment pad per layer and rank
+            # (3,686,400 B for Qwen3.8; 2,457,600 B for Qwen4-35B), always loaded
+            # independently of --online-mxfp8.
+            weights_bytes += g.num_hidden_layers * 15 * g.hidden_size * 2
+        if (
+            (
+                self.target_head_quantization == "mxfp8"
+                or (self.online_mxfp8.enabled and self.online_mxfp8.effective_scope == "all")
+            )
+            and not (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.mxfp8_lm_head)
+            and context.world_size
+        ):
+            # BF16 -> MXFP8 savings (2 B -> 17/16 B, saving 15/16 B/elem) on sharded lm_head.
+            # Under --online-mxfp8 --online-mxfp8-scope all, projections that may already be
+            # pre-quantized in checkpoints (in_proj_ba, indexer.index_qk_proj, shared_expert)
+            # are not subtracted here so pre-quantized checkpoints are never underestimated.
+            weights_bytes = max(1, weights_bytes - _target_head_mxfp8_savings(g) // context.world_size)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
@@ -274,7 +343,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
 def inspect_replacement(metadata, replacement):
     """Serve the context and true device weight footprint of a replacement Qwen checkpoint."""
-    from .checkpoint import CheckpointError, serving_context
+    from .checkpoint import (
+        CheckpointError,
+        is_compressed_tensors_quantization,
+        qwen38_quantized_layers,
+        serving_context,
+    )
 
     raw = json.loads((metadata / "config.json").read_text())
     text = raw.get("text_config")
@@ -293,7 +367,14 @@ def inspect_replacement(metadata, replacement):
     # and non-CSF NVFP4 checkpoints need no scale expansion buffer.
     has_qcfg = isinstance(raw.get("quantization_config"), dict)
     qcfg = raw.get("quantization_config") or {}
-    qlayers = qcfg.get("quantized_layers") or {}
+    is_compressed = is_compressed_tensors_quantization(raw)
+    if is_compressed:
+        try:
+            qlayers = qwen38_quantized_layers(raw, geometry)
+        except ValueError as error:
+            raise UsageError(str(error)) from error
+    else:
+        qlayers = qcfg.get("quantized_layers") or {}
     ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     layer_experts = tuple(
         qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
@@ -309,11 +390,20 @@ def inspect_replacement(metadata, replacement):
         entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
         for entry in layer_experts
     )
-    bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
+    bf16_mtp_experts = (
+        (geometry is QWEN4_35B_GEOMETRY or is_compressed)
+        and bool(qlayers)
+        and "mtp.layers.0.mlp.experts" not in qlayers
+    )
+    lm_head_entry = qlayers.get("lm_head")
+    mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
-        if ple_fp8 or not is_csf:
+        if ple_fp8 or not is_csf or mxfp8_lm_head:
             ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
             values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
+        if mxfp8_lm_head:
+            # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
+            values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
         if not is_csf:
             values["expansion_bytes"] = 0
         if is_csf:
@@ -331,12 +421,13 @@ def inspect_replacement(metadata, replacement):
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts:
+    if values == original and not bf16_mtp_experts and not mxfp8_lm_head:
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
+        mxfp8_lm_head=mxfp8_lm_head,
     )
 
 

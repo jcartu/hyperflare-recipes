@@ -36,6 +36,17 @@ def _require_sm120() -> torch.device:
     return device
 
 
+def _require_sm12x() -> torch.device:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121 GPU")
+    return device
+
+
 # ---------------------------------------------------------------------------
 # Pure-PyTorch FP32 references
 # ---------------------------------------------------------------------------
@@ -226,19 +237,29 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     cpu_dev = torch.device("cpu")
 
     # Non-SM12x GPUs opt out across every kernel; SM121 opts into the Triton gate
-    # while keeping combine_norm, tiled_combine_down, and fused PLE SM120-only.
+    # (through rank=320), fused PLE, and rank=256 tiled_combine_down while keeping
+    # standalone combine_norm SM120-only.
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
         assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=False) is False
         assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=True) is False
         assert supports_tiled_combine_down(
             8192, 8192, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
+        ) is (cap == (12, 1))
+        assert supports_tiled_combine_down(
+            8192, 8192, 320, torch.empty((336, 10240), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
         ) is False
+        assert supports_triton_gate(64, 128, 2048, 4, cuda_dev) is (cap == (12, 1))
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is (cap == (12, 1))
-        assert supports_triton_gate(64, 320, 2560, 4, cuda_dev) is False
+        assert supports_triton_gate(64, 320, 2560, 4, cuda_dev) is (cap == (12, 1))
+        assert supports_triton_gate(64, 352, 2560, 4, cuda_dev) is False
+        assert supports_triton_gate(64, 384, 3072, 4, cuda_dev) is False
+        assert supports_triton_gate(64, 512, 4096, 4, cuda_dev) is False
         assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev, allow_triton_gate=False) is False
-        assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
+        assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is (cap == (12, 1))
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
 
@@ -725,8 +746,8 @@ def test_hyperconnection_gate_fused_triton_cuda_parity(hidden: int, rank: int, r
     device = torch.device("cuda", 0)
     cap = torch.cuda.get_device_capability(device)
     if cap == (12, 1):
-        if rank != 256:
-            pytest.skip("SM121 Triton hyperconnection gate is qualified for rank == 256 only")
+        if rank > 320:
+            pytest.skip("SM121 Triton hyperconnection gate caps eligibility at rank <= 320")
     elif cap != (12, 0):
         pytest.skip("requires SM120 or SM121 GPU")
     from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
@@ -758,7 +779,7 @@ def test_hyperconnection_gate_fused_triton_cuda_parity(hidden: int, rank: int, r
         assert gate.implementation == "triton_bptr_4acc"
         if cap == (12, 1):
             assert gate._options["BM"] == 64
-            assert gate._options["EVICT_NORM"] is (rows >= 256)
+            assert gate._options["EVICT_NORM"] is True
         gate.functional(session=session)
         if gate.plan is not None:
             session.tune(show_progress=False)
@@ -877,7 +898,7 @@ def test_qwen4_prepared_hyperconnection_cuda(
 )
 @pytest.mark.parametrize("tokens,sequences", [(1, 1), (37, 3), (128, 16), (2053, 1)])
 def test_ple_fused_triton_cuda_parity(hidden: int, weight_dtype: torch.dtype, tokens: int, sequences: int):
-    device = _require_sm120()
+    device = _require_sm12x()
     import triton
     from hyperflare_recipes.recipes.qwen38.ple import (
         _PLE_KERNEL_CONFIG,
@@ -989,7 +1010,7 @@ def test_ple_fused_triton_cuda_parity(hidden: int, weight_dtype: torch.dtype, to
 @torch.no_grad()
 def test_qwen4_prepared_ple_fused_cuda():
     """Exercise PreparedPLE._run_fused, add_to_residual, __call__, and prepare_residual_norm at H=2048."""
-    device = _require_sm120()
+    device = _require_sm12x()
     import triton
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
     from hyperflare_recipes.recipes.qwen38.ple import (
@@ -1106,7 +1127,7 @@ def test_qwen4_prepared_ple_fused_cuda():
     _assert_close_rel("next_norm", got_next, canon_next)
 
 
-def test_sm121_rank256_triton_gate_options_and_mxfp8_rejection(monkeypatch):
+def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
     from hyperflare_recipes.components import hyperconnection_gate as gate_mod
 
     warmed = []
@@ -1125,25 +1146,47 @@ def test_sm121_rank256_triton_gate_options_and_mxfp8_rejection(monkeypatch):
         def is_contiguous(self):
             return True
 
-    # SM121 rank=256 uses BM=64 and EVICT_NORM=(rows >= 256) while keeping emit_mxfp8 SM120-only.
+    # SM121 rank<=320 uses BM=64 and EVICT_NORM=True while keeping emit_mxfp8 SM120-only.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
-    for rows in (64, 128, 256, 512, 4096):
+    for hidden, rank in ((2048, 128), (2048, 256), (2560, 320)):
+        for rows in (64, 128, 256, 512, 4096):
+            warmed.clear()
+            gate = gate_mod.PreparedHyperconnectionGate(
+                _FakeCudaTensor((rows, rank)),
+                _FakeCudaTensor((4 * hidden, rank)),
+                _FakeCudaTensor((rows, 4 * hidden)),
+                _FakeCudaTensor((rows, hidden)),
+                workspace=None,
+                session=None,
+                name=f"sm121_r{rank}_{rows}",
+                allow_triton_gate=True,
+            )
+            assert gate.implementation == "triton_bptr_4acc"
+            assert gate._options["BM"] == 64
+            assert gate._options["EVICT_NORM"] is True
+            assert gate._grid == (((rows + 63) // 64) * (hidden // 32), 1, 1)
+            assert len(warmed) == 1
+
+    # SM121 rank > 320 (including first excluded aligned rank 352 and rank 384) falls back to b12x.
+    declared = []
+    monkeypatch.setattr(gate_mod, "declare", lambda session, reqs: declared.append(reqs))
+    for hidden, rank in ((2560, 352), (3072, 384)):
         warmed.clear()
-        gate = gate_mod.PreparedHyperconnectionGate(
-            _FakeCudaTensor((rows, 256)),
-            _FakeCudaTensor((4 * 2048, 256)),
-            _FakeCudaTensor((rows, 4 * 2048)),
-            _FakeCudaTensor((rows, 2048)),
+        before = len(declared)
+        fallback_gate = gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((256, rank)),
+            _FakeCudaTensor((4 * hidden, rank)),
+            _FakeCudaTensor((256, 4 * hidden)),
+            _FakeCudaTensor((256, hidden)),
             workspace=None,
             session=None,
-            name=f"sm121_r256_{rows}",
+            name=f"sm121_r{rank}_256",
             allow_triton_gate=True,
         )
-        assert gate.implementation == "triton_bptr_4acc"
-        assert gate._options["BM"] == 64
-        assert gate._options["EVICT_NORM"] is (rows >= 256)
-        assert gate._grid == (((rows + 63) // 64) * (2048 // 32), 1, 1)
-        assert len(warmed) == 1
+        assert fallback_gate.implementation is None
+        assert fallback_gate.plan is not None
+        assert len(warmed) == 0
+        assert len(declared) == before + 1
 
     with pytest.raises(ValueError, match="SM120"):
         gate_mod.PreparedHyperconnectionGate(

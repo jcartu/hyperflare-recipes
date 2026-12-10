@@ -404,3 +404,91 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             entry = by_offset[region.offset]
             assert entry.length == region.nbytes == 2048 * 8 * 128
             assert entry.encoding == c.CodecEncoding.BYTES
+
+
+def test_mini_vision_memory_accounting_and_planning():
+    from ignition import planning
+    from hyperflare_recipes.recipes.inkling2 import dflash
+    from hyperflare_recipes.recipes.inkling2.recipe import (
+        MINI_VISION_BYTES,
+        MINI_VISION_INPUT_BYTES,
+        MINI_VISION_SLOT_BYTES,
+        MINI_VISION_TOWER_BYTES,
+    )
+    from hyperflare_recipes.recipes.inkling2.vision_state import VisionInputs
+
+    assert MINI_VISION_SLOT_BYTES == 16_384 * 2_304 * 2 == 75_497_472
+    assert MINI_VISION_INPUT_BYTES == sum(t.nbytes for t in VisionInputs.allocate("meta").buffers().values())
+    assert MINI_VISION_INPUT_BYTES == 318_767_152
+    assert MINI_VISION_TOWER_BYTES == 637_200_384
+    assert MINI_VISION_BYTES == MINI_VISION_TOWER_BYTES + MINI_VISION_INPUT_BYTES
+
+    assert MINI_RECIPE.ranks[1].graph_bytes == 3 << 30
+    assert MINI_RECIPE.plain_ranks[1].graph_bytes == 2 << 30
+    assert MINI_RECIPE.speculative_methods["dflash2"].ranks[1].graph_bytes == 4 << 30
+    for costs in (
+        MINI_RECIPE.ranks[1],
+        MINI_RECIPE.plain_ranks[1],
+        MINI_RECIPE.speculative_methods["dflash2"].ranks[1],
+    ):
+        assert costs.vision_bytes == MINI_VISION_BYTES
+        assert costs.vision_slot_bytes == MINI_VISION_SLOT_BYTES
+
+    # Both Inkling-2-Mini and sibling TML-d24-varloop-research use vision-exclusive weights.
+    plain_weights = 18_935_550_976
+    dspark_weights = 19_678_212_096
+    dspark_draft = 742_661_120
+    assert dspark_weights - dspark_draft == plain_weights
+    for checkpoint in MINI_RECIPE.checkpoints:
+        assert checkpoint.device_bytes == dspark_weights
+        assert checkpoint.draft_bytes == dspark_draft
+
+    def plan_for(alias: str, extra_args: list[str], *, gpus_gib: int = 31):
+        model = resolve(alias)
+        args = parse_args(["export", model.checkpoint.alias, *extra_args], recipes=recipes())
+        return planning.plan(
+            MINI_RECIPE,
+            model.checkpoint,
+            (gpu(0, gpus_gib),),
+            selected=(0,),
+            parameters=preparation.resolve_parameters(model, args),
+            reserve_bytes=0,
+        )
+
+    # Plain (--no-mtp) across both checkpoints: 2 GiB base graph reserve, vision credit, and slot scaling.
+    for alias in ("inkling-2-mini", "tml-d24-varloop-research"):
+        lm_plan = plan_for(alias, ["--no-mtp", "--language-model-only"])
+        one_plan = plan_for(alias, ["--no-mtp", "--image-concurrency", "1"])
+        vision_plan = plan_for(alias, ["--no-mtp"])
+        assert lm_plan.fits and one_plan.fits and vision_plan.fits
+        assert (lm_plan.image_concurrency, one_plan.image_concurrency, vision_plan.image_concurrency) == (0, 1, 4)
+        assert lm_plan.weights_bytes == one_plan.weights_bytes == vision_plan.weights_bytes == plain_weights
+        assert lm_plan.graph_bytes == 2 << 30
+        assert one_plan.graph_bytes == (2 << 30) + MINI_VISION_BYTES + MINI_VISION_SLOT_BYTES
+        assert vision_plan.graph_bytes == (2 << 30) + MINI_VISION_BYTES + 4 * MINI_VISION_SLOT_BYTES
+        assert vision_plan.graph_bytes - one_plan.graph_bytes == 3 * MINI_VISION_SLOT_BYTES
+        assert lm_plan.pages > one_plan.pages > vision_plan.pages
+
+    # DSpark (default) across both checkpoints: 3 GiB base graph reserve and explicit vision accounting.
+    for alias in ("inkling-2-mini", "tml-d24-varloop-research"):
+        lm_plan = plan_for(alias, ["--language-model-only"], gpus_gib=48)
+        one_plan = plan_for(alias, ["--image-concurrency", "1"], gpus_gib=48)
+        vision_plan = plan_for(alias, [], gpus_gib=48)
+        assert lm_plan.fits and one_plan.fits and vision_plan.fits
+        assert lm_plan.weights_bytes == one_plan.weights_bytes == vision_plan.weights_bytes == dspark_weights
+        assert lm_plan.graph_bytes == 3 << 30
+        assert one_plan.graph_bytes == (3 << 30) + MINI_VISION_BYTES + MINI_VISION_SLOT_BYTES
+        assert vision_plan.graph_bytes == (3 << 30) + MINI_VISION_BYTES + 4 * MINI_VISION_SLOT_BYTES
+        assert lm_plan.pages > one_plan.pages > vision_plan.pages
+
+    # DFlash2 on inkling-2-mini: 4 GiB base graph reserve and explicit vision accounting.
+    dflash_weights = plain_weights + dflash.WEIGHT_BYTES
+    dflash_lm = plan_for("inkling-2-mini", ["--speculative-method", "dflash2", "--language-model-only"], gpus_gib=48)
+    dflash_one = plan_for("inkling-2-mini", ["--speculative-method", "dflash2", "--image-concurrency", "1"], gpus_gib=48)
+    dflash_vis = plan_for("inkling-2-mini", ["--speculative-method", "dflash2"], gpus_gib=48)
+    assert dflash_lm.fits and dflash_one.fits and dflash_vis.fits
+    assert dflash_lm.weights_bytes == dflash_one.weights_bytes == dflash_vis.weights_bytes == dflash_weights
+    assert dflash_lm.graph_bytes == 4 << 30
+    assert dflash_one.graph_bytes == (4 << 30) + MINI_VISION_BYTES + MINI_VISION_SLOT_BYTES
+    assert dflash_vis.graph_bytes == (4 << 30) + MINI_VISION_BYTES + 4 * MINI_VISION_SLOT_BYTES
+    assert dflash_lm.pages > dflash_one.pages > dflash_vis.pages

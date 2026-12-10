@@ -173,4 +173,7 @@ def test_tuning_replica_resolves_shared_module_recipe_by_name():
     reconstructed = Plan(recipe=_resolve_recipe(MINI_RECIPE.prepare, plan.recipe.name), **peer)
     assert reconstructed.recipe is MINI_RECIPE
     assert reconstructed.world_size == 1
-    assert reconstructed.costs == MINI_RECIPE.costs(1, reconstructed.speculation, reconstructed.checkpoint)
+    assert reconstructed.costs == MINI_RECIPE.costs(
+        1, reconstructed.speculation, reconstructed.checkpoint
+    ).with_image_slots(reconstructed.image_concurrency)
+    assert reconstructed.costs == plan.costs

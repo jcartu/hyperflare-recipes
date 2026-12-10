@@ -9,7 +9,9 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import (
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
@@ -17,7 +19,12 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
+    StreamOverlapParameters,
+)
 
 
 @dataclass(frozen=True)
@@ -26,10 +33,33 @@ class NemotronHParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        requires_speculation=True,
+        inherit_draft_body_methods=("lilicorr",),
+    )
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_body_choices=("mxfp8", "nvfp4"),
+        draft_body_methods=("lilicorr",),
+        default_method="lilicorr",
+    )
+
+    def effective_draft_body_quantization(self) -> str | None:
+        if self.draft_quantization.draft_body_quantization is not None:
+            return self.draft_quantization.draft_body_quantization
+        return "mxfp8" if self.online_mxfp8.enabled else None
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if (self.online_mxfp8.enabled
+                and self.draft_quantization.draft_body_quantization not in (None, "mxfp8")):
+            raise UsageError(
+                "--online-mxfp8 conflicts with --draft-body-quantization "
+                f"{self.draft_quantization.draft_body_quantization}"
+            )
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
-            core_storage=None, ranks=None):
+            core_storage=None, ranks=None, nrv2_mock_mode=None):
     from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
 
     if plan.world_size not in (1, 2):
@@ -38,12 +68,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise ValueError("single-rank Nemotron-H preparation does not use a multi-host rendezvous")
     draft = None
     if plan.speculation is not None:
-        from huggingface_hub import snapshot_download
-        from .draft_config import draft_source
+        from .draft_config import download_draft_checkpoint
 
-        repo, rev = draft_source(plan.checkpoint.repository, Path(snapshot))
-        draft = snapshot_download(repo, revision=rev, cache_dir=plan.hub_cache,
-                                  allow_patterns=("config.json", "model.safetensors"))
+        draft = str(download_draft_checkpoint(plan.checkpoint.repository, Path(snapshot), cache_dir=plan.hub_cache))
     config = PreparationConfig(
         **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
                                     kernel_cache=kernel_cache, retain_graphs=retain_graphs),
@@ -52,6 +79,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         benchmark_selection=plan.benchmark_selection,
         hub_cache=plan.hub_cache,
         draft_checkpoint=draft,
+        nrv2_mock_mode=nrv2_mock_mode,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

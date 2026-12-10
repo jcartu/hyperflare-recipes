@@ -12,7 +12,7 @@ import sys
 import torch
 
 from hyperflare_recipes.components.weights import (DirectWeightLoader, SharedColumnReads, fp4_down_staging_bytes,
-                                         quantize_bf16_linear_as_mxfp8)
+                                         quantize_bf16_linear_as_mxfp8, retained_storage_context)
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.persistent import (allocated_tensor_bytes, persistent_cat, persistent_copy,
                                              persistent_empty)
@@ -405,7 +405,8 @@ class KimiWeightLoader(DirectWeightLoader):
             def buffer(rows, columns):
                 return torch.empty((c["num_experts"], (rows + 255) // 256 * 256,
                                     (columns + 7) // 8 * 8), dtype=torch.uint8, device=self.device)
-            self.scale_scratch = (buffer(2 * intermediate, hidden // 32), buffer(hidden, intermediate // 32))
+            with retained_storage_context():
+                self.scale_scratch = (buffer(2 * intermediate, hidden // 32), buffer(hidden, intermediate // 32))
         scale_scratch = self.scale_scratch if use_csf else None
         if formats == {"mxfp4"}:
             # Default CSF encoding compresses native E8M0 block scales while preparing; native keeps

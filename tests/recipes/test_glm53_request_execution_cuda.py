@@ -45,7 +45,8 @@ def test_native_glm_admission_prefill_decode_and_rank_completion(rank, fields):
     records = torch.zeros((2, 4, fields), dtype=torch.int64, device="cuda")
     frame = torch.zeros(1, dtype=torch.int32, device="cuda")
     sequence = torch.zeros(1, dtype=torch.int64, device="cuda")
-    init = PreparedAdmission(requests, admission, completion_outputs(records), frame, sequence, capacity=1)
+    outputs = completion_outputs(records)
+    init = PreparedAdmission(requests, admission, outputs, frame, sequence, capacity=1)
     init.prepare()
     operations, graphs, signatures, owners = {"init": init}, {}, {}, [init]
     signatures["init"] = GraphSignature("init", 1, 1, tuple(admission.__dataclass_fields__))
@@ -54,7 +55,7 @@ def test_native_glm_admission_prefill_decode_and_rank_completion(rank, fields):
         batch = PreparedBatch(inputs, requests, metadata, mode=mode,
             shard=TensorParallelShard(rank, 4), pages=torch.tensor([64], device="cuda"))
         arguments = (requests, inputs.row_slot_ids[:1], inputs.row_generations[:1],
-                     inputs.live_rows, records, frame, sequence)
+                     inputs.live_rows, outputs, frame, sequence)
         if rank == 0:
             logits = torch.full((1, requests.vocab_size), -torch.inf, device="cuda", dtype=torch.bfloat16)
             logits[0, 11:14] = 0
@@ -84,7 +85,7 @@ def test_native_glm_admission_prefill_decode_and_rank_completion(rank, fields):
     buffers.update({name: getattr(admission, name) for name in admission.__dataclass_fields__})
     buffers.update(completion_records=records, frame_index=frame, submission_sequence=sequence)
     prepared = PreparedExecution(device=0, graphs=graphs, buffers=buffers, signatures=signatures,
-        resources=(requests, inputs, admission, operations, owners))
+        resources=(requests, inputs, admission, outputs, operations, owners))
     executor = prepared.start_executor()
 
     def replay(name, fields):
@@ -126,8 +127,11 @@ def test_native_glm_admission_prefill_decode_and_rank_completion(rank, fields):
         else:
             assert record[4] == -1
         host.query_lengths[0] = 1
-        host.token_ids[0] = record[4] if rank == 0 else 13
-        record = replay("decode", host.buffers())
+        if rank != 0:
+            # Without cross-rank sampling broadcast in this single-rank harness, seed the pending token for decode.
+            requests.pending_token[2] = 13
+        decode_fields = {key: value for key, value in host.buffers().items() if key in signatures["decode"].inputs}
+        record = replay("decode", decode_fields)
         assert record[:4] == [7, 3, 66, 2 if rank == 0 else 0]
         assert record[5:8] == [2 if rank == 0 else 1, 0, 0]
         assert requests.rng_counter[2].item() == (2 if rank == 0 else 0)

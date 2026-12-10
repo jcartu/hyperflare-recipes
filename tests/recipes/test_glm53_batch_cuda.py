@@ -69,6 +69,7 @@ def test_native_glm_metadata_and_consumption(rank, world, mode, capacity):
         validation, present = batch.validate()
         packed = batch.begin(validation * world, present)
         metadata.token_ids.copy_(packed.token_ids)
+        metadata.sample_indices.copy_(packed.sample_indices)
         for name in metadata.recurrent.__dataclass_fields__:
             getattr(metadata.recurrent, name).copy_(getattr(packed.recurrent, name))
         for name in metadata.indexed.__dataclass_fields__:

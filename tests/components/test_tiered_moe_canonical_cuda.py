@@ -27,7 +27,7 @@ def _ordered_stream(stream: torch.cuda.Stream):
         yield
 
 from b12x.moe import fused_moe as moe
-from b12x.sequence import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.packer import (
     TieredExpertExtentPacker,

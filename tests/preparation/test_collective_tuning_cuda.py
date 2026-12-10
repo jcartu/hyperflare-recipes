@@ -113,3 +113,101 @@ def test_collective_tuning_reuses_equivalent_declarations_and_cached_winners(tmp
     if torch.cuda.device_count() < 4:
         pytest.skip('requires four CUDA devices')
     mp.spawn(_worker, args=(str(tmp_path), head_major), nprocs=4, join=True)
+
+
+def _addend_strict_transient_worker(rank, directory):
+    import torch
+    import torch.distributed as dist
+    from hyperflare_recipes.components.collectives import PreparedAllReduce, create_all_reduce_runtime
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    torch.set_num_threads(1)
+    device = torch.device('cuda', rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group('gloo', init_method=(Path(directory) / 'addend-group').as_uri(), rank=rank, world_size=2)
+    storage = CoreStorage(device=rank, rank=rank, world=2)
+    manager = None
+    session = None
+    graphs = []
+    try:
+        with storage:
+            coordinator = CollectivePreparation(dist.group.WORLD)
+            manager = create_all_reduce_runtime(
+                dist.group.WORLD, device, max_tokens=128, hidden_size=5120, ipc=storage.peer_storage
+            )
+            manager.prepare_channels(('tuning',))
+            session = RecordedPreparationSession(
+                device=device,
+                checkpoint='collective-addend-strict-transient-test',
+                workload_schema='pcie-collectives-addend',
+                numerical_policy='declared-dtypes',
+                coordinator=coordinator,
+                benchmark_storage=storage,
+                compile_workers=2,
+                autotune_effort='default',
+            )
+            session.cache_dir = Path(directory) / 'addend-cache'
+            operations = []
+            for index, rows in enumerate((8, 128)):
+                source = torch.ones((rows, 5120), dtype=torch.bfloat16, device=device)
+                addend = torch.full((rows, 5120), 3.0, dtype=torch.bfloat16, device=device)
+                output = torch.empty_like(source)
+                operation = PreparedAllReduce(
+                    source,
+                    output,
+                    runtime=manager,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f'addend-{index}',
+                    has_addend=True,
+                )
+                assert operation.fused_addend is True
+                operations.append((operation, source, addend, output))
+
+            with storage.transient():
+                session.tune()
+
+            for operation, source, addend, _output in operations:
+                graph = torch.cuda.CUDAGraph()
+                with session.capture(), manager.capture(), torch.cuda.graph(graph, pool=storage.graph_pool.id):
+                    operation(source, addend=addend)
+                graphs.append(graph)
+            session.freeze()
+
+            for step in range(6):
+                indices = range(len(graphs)) if step % 2 else reversed(range(len(graphs)))
+                for index in indices:
+                    _operation, source, addend, output = operations[index]
+                    source.fill_(1.0)
+                    addend.fill_(3.0)
+                    output.zero_()
+                    before = torch.cuda.memory_stats()
+                    graphs[index].replay()
+                    torch.cuda.synchronize()
+                    after = torch.cuda.memory_stats()
+                    for key in ('allocation.all.allocated', 'allocation.all.freed', 'segment.all.allocated', 'segment.all.freed'):
+                        assert before[key] == after[key], key
+                    # Fused addend sums (source + addend) across all ranks: (1.0 + 3.0) * 2 = 8.0.
+                    torch.testing.assert_close(output, torch.full_like(output, 8.0), rtol=0, atol=0)
+    finally:
+        for graph in graphs:
+            graph.reset()
+        if session is not None:
+            session.close()
+        if manager is not None:
+            manager.close()
+        storage.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires two peer-accessible CUDA devices')
+def test_collective_has_addend_tuning_exits_strict_transient_cleanly(tmp_path):
+    """PreparedAllReduce(has_addend=True) releases priming zero_addend before strict CoreStorage.transient() exit."""
+    import torch
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip('requires two CUDA devices')
+    mp.spawn(_addend_strict_transient_worker, args=(str(tmp_path),), nprocs=2, join=True)

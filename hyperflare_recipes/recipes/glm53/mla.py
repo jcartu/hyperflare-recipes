@@ -14,6 +14,7 @@ from b12x.attention import sparse_mla
 from b12x.gemm.blockscaled import NVFP4LinearWeight
 from flashinfer.triton.norm import rms_norm
 
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import (
     BatchedQuantizedProjection, BatchedUnquantizedProjection, QuantizedProjection, prepare_projection,
 )
@@ -821,6 +822,10 @@ class PreparedGlmMLA:
         chain_pending = None
         if chain is not None:
             chain_pending = chain.start(s.query_residual, s.query, s.absorbed_query, s.gathered)
+            # Anchor the auxiliary query-chain fork ahead of main-stream latent norm, cache write,
+            # and indexer stages so TorchInductor cannot sink start_glm_query_chain to its join.
+            order_barrier(s.projected_input, [s.absorbed_query])
+            order_barrier(s.query_residual, [s.absorbed_query])
             query = s.query
         else:
             query = p["q_b_proj"](s.query_residual).view(source.shape[0], self.heads, 256)
@@ -832,22 +837,22 @@ class PreparedGlmMLA:
         self.writer(s.latent, metadata.token_slots)
         selection, index_scratch = self.indexer.forward(source, s.query_residual,
             s.projected_input[:, 2048:2176], s.projected_input[:, 2176:2208], metadata, s.index)
-        physical, selected_lengths, page_table = selection
+        selected_indices, selected_lengths, page_table = selection
         s = replace(s, index=index_scratch, query=query)
-        chain_result = chain.finish(chain_pending, physical) if chain is not None else None
+        chain_result = chain.finish(chain_pending, selected_indices) if chain is not None else None
         if self.context is None:
             s.visible.copy_(metadata.positions + 1)
             if self.sm103_prefill:
                 end = metadata.positions.max().reshape(1) + 1
                 attended = self.attention(chain_result if chain_result is not None else s.absorbed_query,
-                    metadata.positions, selected_lengths, page_table[0], end, cache=self.cache)
+                    selected_indices, selected_lengths, page_table[0], end, cache=self.cache)
             else:
                 attended = self.attention(chain_result if chain_result is not None else s.absorbed_query,
-                    physical, s.visible, selected_lengths, cache=self.cache)
+                    selected_indices, s.visible, selected_lengths, cache=self.cache)
             expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
             s.expanded.copy_(expanded)
         elif self.mode == "prefill":
-            self.attend_gathered_context(s, metadata, query, physical, selected_lengths)
+            self.attend_gathered_context(s, metadata, query, selected_indices, selected_lengths)
         else:
             s.visible.copy_(self.context.shards.local_tokens(metadata.positions + 1))
             for start, end, absorb, gather, attention, combine, expand in self.slices:
@@ -856,7 +861,7 @@ class PreparedGlmMLA:
                 gathered = (chain_result[start:end] if chain is not None else
                             gather(absorbed.view(count, -1)).view(count, self.heads * self.context_ranks, 512))
                 # The head exchange uses its own channel, so it reads the partial output and LSE in place.
-                partial, lse = attention(gathered, physical[start:end], s.visible[start:end],
+                partial, lse = attention(gathered, selected_indices[start:end], s.visible[start:end],
                     selected_lengths[start:end], cache=self.cache)
                 attended = combine(partial, lse)
                 expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
@@ -948,8 +953,6 @@ class PreparedGlmMLA:
 
     def write_and_gather_context(self, cache_payload_all, metadata):
         """Write full-chunk striped DCP caches and gather global C4 pools + latent slab on main stream."""
-        from hyperflare_recipes.components.collectives import order_barrier
-
         global_index_cache, end = self.write_and_gather_pools(cache_payload_all, metadata)
         order_barrier(end, [global_index_cache])
         slab = self.gather_slab(metadata, end)

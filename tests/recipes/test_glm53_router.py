@@ -25,9 +25,11 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 @pytest.mark.parametrize("tokens", [1, 65, 4096])
 @torch.no_grad()
 def test_actual_sigmoid_router_compiled_graph(tokens):
-    assert os.environ.get("CUDA_VISIBLE_DEVICES")
     snapshot = Path(os.environ.get("FLARE_GLM53_SNAPSHOT",
         "/data/checkpoint-releases/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD"))
+    if not snapshot.is_dir():
+        pytest.skip("GLM 5.3 Flash checkpoint is not available")
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
     model = create_model_tree(snapshot)
     module = model.model.language_model.layers[4].mlp.gate
     manifest = inspect_indexed_checkpoint(snapshot)

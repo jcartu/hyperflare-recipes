@@ -30,9 +30,14 @@ def test_checkpoint_captured_chunked_prefill_preserves_counts_and_state(checkpoi
     device = torch.device("cuda:0")
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = (Path(os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT",
-        "/home/luke/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
+        "/data/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
+        else Path(os.environ["FLARE_QWEN38_DENSE_SNAPSHOT"])
+        if checkpoint == "qwen3.8-27b" and os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT")
         else resolve(checkpoint).snapshot(hub))
-    draft = hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5"
+    draft = Path(os.environ.get("FLARE_QWEN_DFLASH_CHECKPOINT",
+        str(hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5")))
+    if not ((target / "config.json").is_file() and (draft / "model.safetensors").is_file()):
+        pytest.skip(f"requires {checkpoint} target and Qwen3.8-27B DFlash2 checkpoints")
     weights = ModelWeights.load(inspect_indexed_checkpoint(target), device, mtp=True, draft_snapshot=draft, online_mxfp8=online_mxfp8)
     pool = ContinuationPool.for_model(weights.config, 3, 2, device, mtp=True)
     metadata = Metadata.allocate(128, 1, 1, device)
@@ -132,7 +137,10 @@ def test_compact_prefill_context_rotates_at_the_temporal_axis():
     device = torch.device("cuda:0")
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = Path(os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT") or resolve("qwen3.8-27b").snapshot(hub))
-    draft = hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5"
+    draft = Path(os.environ.get("FLARE_QWEN_DFLASH_CHECKPOINT",
+        str(hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5")))
+    if not ((target / "config.json").is_file() and (draft / "model.safetensors").is_file()):
+        pytest.skip("requires pinned Qwen3.8-27B target and DFlash2 checkpoints")
     weights = ModelWeights.load(inspect_indexed_checkpoint(target), device, mtp=True, draft_snapshot=draft)
     pool = ContinuationPool.for_model(weights.config, 3, 2, device, mtp=True, rotary_offset=True)
     window = weights.config.draft.attention.window
@@ -230,7 +238,10 @@ def test_text_only_compact_prefill_context_matches_the_temporal_axis():
     device = torch.device("cuda:0")
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = Path(os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT") or resolve("qwen3.8-27b").snapshot(hub))
-    draft = hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5"
+    draft = Path(os.environ.get("FLARE_QWEN_DFLASH_CHECKPOINT",
+        str(hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5")))
+    if not ((target / "config.json").is_file() and (draft / "model.safetensors").is_file()):
+        pytest.skip("requires pinned Qwen3.8-27B target and DFlash2 checkpoints")
     weights = ModelWeights.load(inspect_indexed_checkpoint(target), device, mtp=True, draft_snapshot=draft)
     window = weights.config.draft.attention.window
     feature_width = weights.config.hidden * len(weights.config.draft.target_layers)
@@ -362,10 +373,12 @@ def test_image_prompt_features_and_logits_match_transformers_reference():
     )
     from hyperflare_recipes.recipes.qwen38_dense.weights import ModelWeights
 
-    device = torch.device("cuda:0")
-    torch.cuda.set_device(device)
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = Path(os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT") or resolve("qwen3.8-27b").snapshot(hub))
+    if not (target / "config.json").is_file():
+        pytest.skip("requires pinned Qwen3.8-27B checkpoint")
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
     manifest = inspect_indexed_checkpoint(target)
 
     # Synthetic 256x256 red/blue split image inside a text-image-text prompt.

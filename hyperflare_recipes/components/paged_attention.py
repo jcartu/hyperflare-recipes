@@ -175,12 +175,14 @@ class PreparedPagedAttention:
             else:
                 capacity = paged.extend_graph_capacity(**geometry, total_q_capacity=q.shape[0])
             # Verify replay reserves a schedule for W queries per request;
-            # live cumulative lengths still index the P-row query/output tensors.
+            # live cumulative lengths still index the P-row query/output tensors,
+            # while padded MSA verify tensors can carry inactive suffix rows beyond batch * W.
             schedule_rows = pages.shape[0] * width if mode == "verify" else q.shape[0]
+            max_total_q = max(schedule_rows, q.shape[0])
             caps = paged.Caps(device=q.device, mode=mode if mode in ("decode", "verify") else "extend",
                 dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
-                head_dim_vo=value.shape[3], page_size=key.shape[1], max_total_q=schedule_rows,
+                head_dim_vo=value.shape[3], page_size=key.shape[1], max_total_q=max_total_q,
                 max_batch=pages.shape[0], max_page_table_width=pages.shape[1], num_cache_pages=key.shape[0],
                 max_work_items=max(capacity.max_work_items, schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else capacity.max_work_items,
                 max_partial_rows=max(getattr(capacity, "max_partial_rows", 0), schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else getattr(capacity, "max_partial_rows", 0),
@@ -223,8 +225,9 @@ class PreparedPagedAttention:
                             * pages_per_row + torch.arange(pages.shape[1], device=pages.device, dtype=torch.int64))
                 arguments["page_table"].copy_((page_ids % self.tuning_page_count).to(pages.dtype))
                 arguments["cache_seqlens"].fill_(extent)
+                benchmark_rows = min(q.shape[0], pages.shape[0] * width) if mode == "verify" else q.shape[0]
                 arguments["cu_seqlens_q"].copy_((torch.arange(cu.numel(), device=cu.device, dtype=torch.int64)
-                                                   * q.shape[0] // pages.shape[0]).to(cu.dtype))
+                                                   * benchmark_rows // pages.shape[0]).to(cu.dtype))
                 if selected_blocks is not None:
                     blocks = torch.arange(16, dtype=torch.int32, device=q.device)
                     blocks = torch.where(blocks < triton.cdiv(extent, 128), blocks, -1)

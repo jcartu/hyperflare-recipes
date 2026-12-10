@@ -173,7 +173,7 @@ def test_deepseek41_tp4_row_shard_prefill_capacities_satisfy_dma_and_roce_divisi
 
 
 def test_deepseek41_supported_world_sizes_dma_tokens_and_prompt_logprobs():
-    assert DeepSeek41Config().parameters.row_shard_prefill_world_sizes == (4,)
+    assert DeepSeek41Config().parameters.row_shard_prefill_world_sizes == (2, 4)
 
     # TP4 chunk=4096: aligned schedule matches Ignition's 256..4096 buckets with half-chunk DMA sizing.
     tp4_4k = _ds41_cfg(world=4, chunk=4096, row_shard=True)

@@ -2260,8 +2260,11 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
         indices = wm(meta)
         ref_out_a = torch.zeros((h, 5120), dtype=torch.float32, device=device)
         ref_out_b = torch.zeros((h, 5120), dtype=torch.float32, device=device)
+        matched_ref_a = torch.zeros((h, 5120), dtype=torch.float32, device=device)
+        matched_ref_b = torch.zeros((h, 5120), dtype=torch.float32, device=device)
         ref_wc = None
         ref_sel = None
+        ref_sel_identical = True
         ref_kv_records = None
         written_wc_bytes = (128 + live) * 528
         for r in range(4):
@@ -2279,12 +2282,24 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
                 ref_wc = wc_r.clone()
                 ref_sel = pstate[2][0].clone()
                 ref_kv_records = pstate[5]
+                matched_ref_a += oa.float()
+                matched_ref_b += ob.float()
             else:
                 assert torch.equal(ref_wc[:, :written_wc_bytes], wc_r[:, :written_wc_bytes])
                 assert torch.equal((ref_sel >= 0).sum(1), (pstate[2][0] >= 0).sum(1))
                 assert torch.equal(ref_sel[live:], pstate[2][0][live:])
+                same_sel = torch.equal(ref_sel[:live].sort(dim=1).values, pstate[2][0][:live].sort(dim=1).values)
+                ref_sel_identical &= same_sel
+                if same_sel:
+                    matched_ref_a += oa.float()
+                    matched_ref_b += ob.float()
+                else:
+                    matched_pstate = (*pstate[:2], (ref_sel, *pstate[2][1:]), *pstate[3:])
+                    matched_ref_a += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=0).float()
+                    matched_ref_b += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=1).float()
         ref_attns[0].commit(meta.lengths, (ref_wc, ref_kv_records), meta)
         ref_full = torch.cat((ref_out_a.bfloat16(), ref_out_b.bfloat16()), dim=0)
+        matched_ref_full = torch.cat((matched_ref_a.bfloat16(), matched_ref_b.bfloat16()), dim=0)
 
         rows_a = [torch.arange(r * st, (r + 1) * st, dtype=torch.int64, device=device) for r in range(4)]
         rows_b = [torch.arange(h + r * st, h + (r + 1) * st, dtype=torch.int64, device=device) for r in range(4)]
@@ -2353,13 +2368,43 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
         lat_byte_mismatches = int((pool_sh.pages["layer2.latent_page"] != pool_ref.pages["layer2.latent_page"]).sum().item())
         assert lat_byte_mismatches <= 8, f"lat_byte_mismatches={lat_byte_mismatches}"
 
-        # Compare live output rows within TP4 BF16 partial-sum and 4-bit latent quantization bounds.
+        # Compare live output rows within TP4 BF16 partial-sum, 4-bit latent rounding-boundary,
+        # and two-stage MXFP8 E4M3 wo_projection step-amplification bounds.
         sh_live = sh_full[:live].float()
         ref_live = ref_full[:live].float()
         rel_rms = (sh_live - ref_live).square().mean().sqrt().item() / max(ref_live.square().mean().sqrt().item(), 1e-12)
         cos = torch.nn.functional.cosine_similarity(sh_live.flatten(), ref_live.flatten(), dim=0).item()
-        assert rel_rms < (0.005 if start_pos == 0 else 0.015), f"rel_rms={rel_rms}"
-        assert cos > 0.9999, f"cos={cos}"
+        assert rel_rms < 0.02, f"rel_rms={rel_rms}"
+        assert cos > 0.9998, f"cos={cos}"
+
+        if start_pos == 0:
+            assert ref_sel_identical
+        # With identical compressed latent pages and selection indices across ranks,
+        # row-sharded MLA and wo_projection match the TP4 reference within the tight
+        # BF16 partial-sum bound.
+        pool_sh.pages["layer2.latent_page"].copy_(pool_ref.pages["layer2.latent_page"])
+        wv_a_full = kv_a_full[:, :512].contiguous()
+        wv_b_full = kv_b_full[:, :512].contiguous()
+        matched_a, matched_b = [], []
+        for r in range(4):
+            qa, _, _, _, aa = loc_a[r]
+            qb, _, _, _, ab = loc_b[r]
+            matched_a.append(sharded_attn.run_shard_mla_wo(
+                qa, wv_a_full, meta, (ref_sel[r * st : (r + 1) * st], None, None),
+                indices=indices, window_cache=sh_wc, half_idx=0, shard_rows=rows_a[r], layer_angles=aa,
+            ))
+            matched_b.append(sharded_attn.run_shard_mla_wo(
+                qb, wv_b_full, meta, (ref_sel[h + r * st : h + (r + 1) * st], None, None),
+                indices=indices, window_cache=sh_wc, half_idx=1, shard_rows=rows_b[r], layer_angles=ab,
+            ))
+        matched_live = torch.cat(matched_a + matched_b, dim=0)[:live].float()
+        matched_ref_live = matched_ref_full[:live].float()
+        matched_rel_rms = (matched_live - matched_ref_live).square().mean().sqrt().item() / max(
+            matched_ref_live.square().mean().sqrt().item(), 1e-12
+        )
+        matched_cos = torch.nn.functional.cosine_similarity(matched_live.flatten(), matched_ref_live.flatten(), dim=0).item()
+        assert matched_rel_rms < 0.005, f"matched_rel_rms={matched_rel_rms}"
+        assert matched_cos > 0.99998, f"matched_cos={matched_cos}"
     finally:
         session.__exit__(None, None, None)
 

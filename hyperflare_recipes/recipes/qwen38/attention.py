@@ -16,7 +16,12 @@ from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope, qk_head_norm_mrope
+from hyperflare_recipes.components.head_norm_rope import (
+    k_head_norm_mrope,
+    k_head_norm_mrope_kv_write,
+    qk_head_norm_mrope,
+    qk_head_norm_mrope_kv_write,
+)
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
@@ -25,7 +30,12 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention_overlap import ConcurrentAttention, FunctionalQSA
-from .qsa_sharded import PreparedShardedQSA
+from .qsa_sharded import (
+    COMPRESS_RATIO,
+    DEFAULT_SCORE_WORKSPACE_BYTES,
+    GROUP_BUDGET,
+    PreparedShardedQSA,
+)
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 
 
@@ -340,6 +350,42 @@ def _can_fuse_output_gate(
     )
 
 
+_SM121_UNSHARDED_SCORE_MIN_TOKENS = 1024
+_SM121_SCORE_CHUNK_GROUPS_CAP = 65536
+_SM121_SCORE_WORKSPACE_MAX_ROWS = 4096
+
+
+def _unsharded_score_workspace_bytes(
+    tokens: int,
+    context: int,
+    device: torch.device,
+) -> int | None:
+    """Return QSA score workspace bytes for an unsharded plan.
+
+    SM103 sizes the workspace to cover the full context. SM121 (GB10, 121.6 GiB
+    unified memory) sizes large unsharded prefill chunks (tokens >= 1024) up to
+    b12x's 65,536-group per-chunk ceiling bounded at 4,096 rows (~1.008 GiB in
+    the shared CUDA graph_pool across serialized prefill variants), reducing
+    1M-context QSA selection from 35 chunks to 4 chunks (and <=256k context to
+    1 chunk). SM120 keeps b12x's default 128 MiB workspace.
+    """
+    if sm103.is_sm103(device):
+        return max(tokens * (context // COMPRESS_RATIO) * 4, DEFAULT_SCORE_WORKSPACE_BYTES)
+    if (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (12, 1)
+        and tokens >= _SM121_UNSHARDED_SCORE_MIN_TOKENS
+    ):
+        full_bytes = tokens * (context // COMPRESS_RATIO) * 4
+        cap_bytes = (
+            min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
+            * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
+            * 4
+        )
+        return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+    return None
+
+
 class PreparedAttention:
     """All Python tensor composition executes during warmup and graph capture.
 
@@ -395,14 +441,11 @@ class PreparedAttention:
             and shard is not None
             and shard.world_size > 1
         )
-        # When selection runs through PreparedShardedQSA, self.plan only performs cache_only
-        # updates and sparse GQA, so it keeps the default 128 MiB score workspace. Unsharded
-        # SM103 sizes score_workspace_bytes to cover the full context; unsharded SM120 keeps
-        # b12x's default 128 MiB score workspace.
+        # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
+        # unsharded selection and keeps the default 128 MiB score workspace.
         score_workspace = (
             None if use_sharded or cache_only
-            else max(self.tokens * (context // 4) * 4, 128 << 20) if sm103.is_sm103(source.device)
-            else None
+            else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
         caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
                         max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
@@ -507,7 +550,6 @@ class PreparedAttention:
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
-            self.workspace = storage
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 
@@ -537,8 +579,9 @@ class PreparedAttention:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
-                      and all(isinstance(self.projections[key], QuantizedProjection)
-                              for key in ("qkv_proj", "indexer.index_qk_proj")))
+                      and ParallelProjections.supports(
+                          self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
+                      ))
         # SM103 attends QSA's selection with Triton kernels: prefill chunks in one pass and
         # decode-sized rows split across programs. Rows between, and rows whose selection
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
@@ -649,6 +692,125 @@ class PreparedAttention:
         )
         return query, gate, key, value
 
+    def _can_fuse_mrope_kv_write(
+        self, projected: torch.Tensor, metadata, *, need_q_norm: bool = True
+    ) -> bool:
+        k_cache = self.state.main_k_cache
+        v_cache = self.state.main_v_cache
+        slots = metadata.slot_mapping
+        dev = projected.device
+        if (
+            not projected.is_cuda
+            or projected.ndim != 2
+            or projected.stride(1) != 1
+            or projected.dtype != torch.bfloat16
+            or k_cache.device != dev
+            or v_cache.device != dev
+            or slots.device != dev
+            or self.module.k_norm.weight.device != dev
+            or (need_q_norm and self.module.q_norm.weight.device != dev)
+            or metadata.rope_positions.device != dev
+            or self.rotary.cos.device != dev
+            or self.rotary.sin.device != dev
+            or self.rotary.cos.ndim != 2
+            or self.rotary.cos.shape[0] <= 0
+            or self.rotary.sin.shape != self.rotary.cos.shape
+            or slots.shape != (self.tokens,)
+            or slots.dtype not in (torch.int32, torch.int64)
+            or not slots.is_contiguous()
+            or k_cache.ndim != 4
+            or k_cache.shape[0] <= 0
+            or k_cache.shape[1] <= 0
+            or v_cache.shape != k_cache.shape
+            or k_cache.dtype != v_cache.dtype
+            or k_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+            or k_cache.shape[2] != self.kv_heads
+            or k_cache.shape[3] != 256
+            or k_cache.stride(3) != 1
+            or v_cache.stride(3) != 1
+            or k_cache.stride(2) < 256
+            or v_cache.stride(2) < 256
+            or k_cache.stride(1) < self.kv_heads * k_cache.stride(2)
+            or v_cache.stride(1) < self.kv_heads * v_cache.stride(2)
+            or k_cache.stride(0) < k_cache.shape[1] * k_cache.stride(1)
+            or v_cache.stride(0) < v_cache.shape[1] * v_cache.stride(1)
+        ):
+            return False
+        if k_cache.dtype == torch.float8_e4m3fn:
+            k_scale = self.constants.get("k_descale")
+            v_scale = self.constants.get("v_descale")
+            if (
+                k_scale is None
+                or v_scale is None
+                or k_scale.device != dev
+                or v_scale.device != dev
+                or k_scale.numel() != 1
+                or v_scale.numel() != 1
+                or k_scale.dtype != torch.float32
+                or v_scale.dtype != torch.float32
+            ):
+                return False
+        return True
+
+    def _prepare_qkv_and_write_kv_runtime(self, projected_qkv: torch.Tensor, metadata) -> torch.Tensor:
+        if self._can_fuse_mrope_kv_write(projected_qkv, metadata, need_q_norm=True):
+            return qk_head_norm_mrope_kv_write(
+                projected_qkv,
+                self.module.q_norm.weight,
+                self.module.k_norm.weight,
+                metadata.rope_positions,
+                self.rotary.cos,
+                self.rotary.sin,
+                metadata.slot_mapping,
+                self.state.main_k_cache,
+                self.state.main_v_cache,
+                k_scale=self.constants.get("k_descale"),
+                v_scale=self.constants.get("v_descale"),
+                q_heads=self.q_heads,
+                kv_heads=self.kv_heads,
+                eps=self.module.q_norm.eps,
+                zero_centered=self._qk_norm_zero_centered,
+            )
+        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
+            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
+            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
+        return query
+
+    def _prepare_kv_only_and_write_kv_runtime(self, projected_kv: torch.Tensor, metadata) -> None:
+        if self._can_fuse_mrope_kv_write(projected_kv, metadata, need_q_norm=False):
+            k_head_norm_mrope_kv_write(
+                projected_kv,
+                self.module.k_norm.weight,
+                metadata.rope_positions,
+                self.rotary.cos,
+                self.rotary.sin,
+                metadata.slot_mapping,
+                self.state.main_k_cache,
+                self.state.main_v_cache,
+                k_scale=self.constants.get("k_descale"),
+                v_scale=self.constants.get("v_descale"),
+                kv_heads=self.kv_heads,
+                eps=self.module.k_norm.eps,
+                zero_centered=self._qk_norm_zero_centered,
+            )
+            return
+        kv_width = self.kv_heads * 256
+        key = k_head_norm_mrope(
+            projected_kv,
+            self.module.k_norm.weight,
+            metadata.rope_positions,
+            self.rotary.cos,
+            self.rotary.sin,
+            kv_heads=self.kv_heads,
+            eps=self.module.k_norm.eps,
+            zero_centered=self._qk_norm_zero_centered,
+        )
+        value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
+            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
+            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
+
     def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
         proj = self.projections[key]
         if input_encoded_bases is not None and key in self._input_encoded_keys:
@@ -661,10 +823,7 @@ class PreparedAttention:
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
         projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
         projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
-        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+        query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
         selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
         bindings = {**self.constants, "main_block_table": metadata.main_block_table,
@@ -729,30 +888,16 @@ class PreparedAttention:
             projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
             projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
             if self._kv_only_mrope:
-                kv_width = self.kv_heads * 256
                 projected_kv = (
                     projected_qkv if self._kv_only_proj
                     else projected_qkv[:, self.q_heads * 512 :]
                 )
-                key = k_head_norm_mrope(
-                    projected_kv,
-                    self.module.k_norm.weight,
-                    metadata.rope_positions,
-                    self.rotary.cos,
-                    self.rotary.sin,
-                    kv_heads=self.kv_heads,
-                    eps=self.module.k_norm.eps,
-                    zero_centered=self._qk_norm_zero_centered,
-                )
-                value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+                self._prepare_kv_only_and_write_kv_runtime(projected_kv, metadata)
                 # Transient query placeholder satisfies b12x cache_only's non-aliasing ABI check;
                 # cache_only execution skips query preparation, selection, and attention.
                 query = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
             else:
-                query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-            paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-                v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-                k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+                query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
             if self._index_k_only_proj:
                 index_query = torch.empty((self.tokens, 4, 128), dtype=source.dtype, device=source.device)
                 raw_index_key = projected_index
@@ -796,10 +941,7 @@ class PreparedAttention:
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
-        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+        query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         if pending_sharded is not None:
             attended, selected = self.sharded.finish_group_selection(
                 pending_sharded, query, metadata, self.workspace_bytes,

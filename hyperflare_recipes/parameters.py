@@ -19,6 +19,14 @@ from ignition.parameters import (
 )
 
 
+def mxfp8_packed_bytes(rows: int, cols: int) -> int:
+    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+    if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
+        raise ValueError("packed MXFP8 linear weights require positive 128-aligned dimensions")
+    values = rows * cols
+    return values + 2 * (values // 32)
+
+
 @dataclass(frozen=True)
 class NativeDenseActivationsParameters(ParameterGroup):
     """Quantized activation override for dense projections."""
@@ -490,7 +498,7 @@ class DraftQuantizationParameters(ParameterGroup):
         scope=ParameterScope.DRAFT_WEIGHT,
         requires_speculation=True,
         default_label="checkpoint precision",
-        help="prepare eligible DFlash2 or DFly2 draft-body projections as MXFP8 independently of"
+        help="prepare eligible draft-body projections in a quantized format independently of"
              " target and proposal-head precision",
     )
     markov_head_quantization: str | None = param(

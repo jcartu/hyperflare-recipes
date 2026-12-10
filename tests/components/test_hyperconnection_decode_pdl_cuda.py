@@ -268,3 +268,73 @@ def test_prepared_hyperconnection_decode_pdl_matches_unfused_and_captures_graph(
         if has_next_injection:
             torch.testing.assert_close(out_i, ref_ni, rtol=2e-2, atol=2e-2)
         graph.reset()
+
+
+@torch.inference_mode()
+def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
+    """CombineNormMlpPdl must emit griddepcontrol.wait before launch_dependents and global memory ops."""
+    import ast
+    import inspect
+
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+
+    src = inspect.getsource(hc_pdl.CombineNormMlpPdl.kernel)
+    tree = ast.parse(inspect.cleandoc(src))
+    wait_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_pdl_wait"
+    ]
+    launch_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_pdl_launch"
+    ]
+    gmem_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id.startswith(("ld_global", "st_global"))
+    ]
+    assert wait_lines, "CombineNormMlpPdl.kernel must emit _pdl_wait()"
+    assert launch_lines, "CombineNormMlpPdl.kernel must emit _pdl_launch()"
+    assert min(wait_lines) < min(launch_lines)
+    assert min(wait_lines) < min(gmem_lines)
+
+    _requires_sm120()
+    device = torch.device("cuda", 0)
+    spec_on = hc_pdl.DecodeCombineMixPdlSpec(
+        tokens=4, hidden_size=2560, lowrank=320,
+        has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=True,
+    )
+    spec_off = hc_pdl.DecodeCombineMixPdlSpec(
+        tokens=4, hidden_size=2560, lowrank=320,
+        has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=False,
+    )
+    g = torch.Generator(device=device).manual_seed(777)
+    k = 4 * 2560
+    residual = torch.randn((4, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    block_out = torch.randn((4, 2560), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    sp = torch.randn((4, 2560), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    sg = torch.randn((4, 1), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    inj = torch.randn((4, 4), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    gain = (1.0 + torch.randn((k,), dtype=torch.float32, device=device, generator=g) * 0.1).contiguous()
+    w_down = torch.randn((336, k), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+    w_up = torch.randn((k, 320), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+
+    c_on, o_on, ni_on = launch_decode_combine_mix_pdl(
+        residual, block_out, inj, gain, w_down, w_up, spec=spec_on, shared_projected=sp, shared_gate=sg,
+    )
+    c_off, o_off, ni_off = launch_decode_combine_mix_pdl(
+        residual, block_out, inj, gain, w_down, w_up, spec=spec_off, shared_projected=sp, shared_gate=sg,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(c_on.view(torch.uint16), c_off.view(torch.uint16))
+    assert torch.equal(o_on.view(torch.uint16), o_off.view(torch.uint16))
+    assert ni_on is not None and ni_off is not None
+    assert torch.equal(ni_on.view(torch.uint16), ni_off.view(torch.uint16))

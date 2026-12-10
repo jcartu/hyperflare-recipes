@@ -504,7 +504,7 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
     import hyperflare_recipes.components.collectives as collectives_mod
     import ignition.components.sampling as sampling_mod
 
-    events = {"combine_norm": [], "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
+    events = {"combine_norm": [], "hc_triton_gate": {}, "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
 
     class DummyOp:
         def __init__(self, *args, **kwargs):
@@ -556,7 +556,12 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
             return broadcast
 
     monkeypatch.setattr(embedding_mod, "PreparedEmbedding", DummyOp)
-    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", DummyOp)
+    class RecordingHC(DummyOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            events["hc_triton_gate"][kwargs.get("name", "")] = kwargs.get("allow_triton_gate")
+
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", RecordingHC)
     monkeypatch.setattr(attention_mod, "PreparedAttention", DummyOp)
     monkeypatch.setattr(gdn_mod, "PreparedGDN", DummyOp)
     monkeypatch.setattr(moe_mod, "PreparedQwenMoe", DummyOp)
@@ -959,3 +964,83 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
     errors = ctx.Queue()
     mp.spawn(_tp2_dma_and_barrier_worker, args=(2, port, errors), nprocs=2, join=True)
     assert errors.empty(), errors.get()
+
+
+@pytest.mark.parametrize(
+    "mode,verification,tokens,expected_flag",
+    [
+        ("decode", False, 64, False),
+        ("decode", False, 128, True),
+        ("prefill", True, 64, False),
+        ("prefill", True, 128, True),
+        ("prefill", False, 64, True),
+    ],
+)
+def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
+    monkeypatch, mode, verification, tokens, expected_flag
+):
+    """PreparedDecoder forwards allow_triton_gate for unsharded rank=320 on SM121 at >=128 tokens for decode/verification."""
+    import hyperflare_recipes.components.hyperconnection_gate as hc_gate_mod
+
+    decoder_mod, weights, scratch, state, qsa_states, events = _build_stub_decoder_env(
+        monkeypatch, tokens=tokens, rows=1, mode=mode, hc_lowrank=320, world_size=1
+    )
+    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: True)
+    decoder_mod.PreparedDecoder(
+        weights, scratch, state, qsa_states, None, None, None,
+        None, None, None, session=None, name="sm121_r320", verification=verification,
+    )
+    assert events["hc_triton_gate"]["sm121_r320.layer0.attn_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.layer0.mlp_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.final_mixer"] is expected_flag
+
+
+def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypatch):
+    """TP>1 tiered MoE offload skips Copy Engine DmaAllReduce so AsyncTransfer channels do not deadlock."""
+    from dataclasses import replace
+    import hyperflare_recipes.components.collectives as collectives_mod
+    import hyperflare_recipes.recipes.qwen38.bootstrap as bootstrap_mod
+
+    dma_calls: list[dict] = []
+    ar_calls: list[dict] = []
+
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "create_all_reduce_runtime",
+        lambda group, device, **kw: (ar_calls.append(kw), "ar-rt")[1],
+    )
+    monkeypatch.setattr(
+        collectives_mod,
+        "create_dma_all_reduce_runtime",
+        lambda group, device, **kw: (dma_calls.append(kw), "dma-rt")[1],
+    )
+    monkeypatch.setattr(bootstrap_mod, "create_all_gather_runtime", lambda *a, **kw: "ag-rt")
+    monkeypatch.setattr(bootstrap_mod, "create_result_broadcast_runtime", lambda *a, **kw: "res-rt")
+
+    base_params = bootstrap_mod.PreparationConfig().parameters
+    resident_cfg = bootstrap_mod.PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(base_params, prefill_chunk=4096),
+    )
+    res_rt = bootstrap_mod._collective_runtimes(
+        resident_cfg, object(), torch.device("cpu"), coordinator=None, core_storage=None
+    )
+    assert res_rt.prefill == "dma-rt"
+    assert len(dma_calls) == 1
+
+    dma_calls.clear()
+    offload_cfg = bootstrap_mod.PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(
+            base_params,
+            prefill_chunk=4096,
+            tiered_moe_offload=replace(base_params.tiered_moe_offload, enabled=True),
+        ),
+    )
+    off_rt = bootstrap_mod._collective_runtimes(
+        offload_cfg, object(), torch.device("cpu"), coordinator=None, core_storage=None
+    )
+    assert off_rt.prefill is None
+    assert off_rt.collective == "ar-rt"
+    assert dma_calls == []
+    assert ar_calls[-1]["max_tokens"] >= 4096

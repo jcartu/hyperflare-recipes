@@ -11,7 +11,7 @@ import torch
 from b12x.preparation import PreparationSession
 from b12x.sequence import engram
 from b12x.sequence.engram.reference import hash_reference
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 
 from ignition.components.engram import EngramInputs, PreparedEngramRequests
 from ignition.components.readiness import ReadinessTimings
@@ -214,7 +214,7 @@ def test_recipe_requests_replay_full_table_rows_with_tp_projection_ownership(wor
     sequence = torch.ones(1, dtype=torch.int64, device=device)
     mailbox = MappedHostAllocation((tokens * 24 + 1,), torch.int64, device)
     tables = Tables(geometry, token_map, {}, {1: inputs}, {1: mailbox}, sequence,
-                    TensorParallelShard(world - 1, world), None)
+                    TensorParallelShard(world - 1, world), {1: None}, None)
     pool = SimpleNamespace(region=lambda name: stored_history)
     try:
         with PreparationSession(device=device, autotune=False, compile_workers=2) as session:

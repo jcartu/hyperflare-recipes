@@ -58,6 +58,7 @@ DECODE_MAX_ROWS = 128
 PREFILL_MIN_ROWS = 512
 DECODE_GATHER_COLUMNS = GROUP_BUDGET * 4  # 512 fp32 + 512 int32 viewed as 2048 bf16
 PREFILL_GATHER_COLUMNS = GROUP_BUDGET * 2  # 512 int32 viewed as 1024 bf16
+DEFAULT_SCORE_WORKSPACE_BYTES = 128 << 20
 # Covers 32,768 groups (128k context) + 512 carry slots in a single pass for 4096 rows.
 SM120_PREFILL_SCORE_WORKSPACE_BYTES = (32768 + GROUP_BUDGET) * 4096 * 4
 
@@ -462,9 +463,9 @@ def sharded_score_workspace_bytes(select_rows: int, context: int, device: torch.
 
     full = select_rows * (context // COMPRESS_RATIO) * 4
     if sm103.is_sm103(device):
-        return max(full, 128 << 20)
+        return max(full, DEFAULT_SCORE_WORKSPACE_BYTES)
     if select_rows >= 1024:
-        return max(min(full, SM120_PREFILL_SCORE_WORKSPACE_BYTES), 128 << 20)
+        return max(min(full, SM120_PREFILL_SCORE_WORKSPACE_BYTES), DEFAULT_SCORE_WORKSPACE_BYTES)
     return None
 
 
@@ -624,7 +625,6 @@ class PreparedShardedQSA:
         def prepare_select(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.select_binding_kwargs)
-            self.select_workspace = storage
             return PreparedCall(
                 run=lambda: materialized.run_for_preparation(binding, **self._select_dynamic_ex),
                 owners=prime_owners(workspace, storage, binding),

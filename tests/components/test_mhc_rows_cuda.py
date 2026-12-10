@@ -59,12 +59,16 @@ def test_row_bounded_post_pre_alternates_native_capacities(tf32_exact_weights, n
             for name, buffers, limit in ((str(rows), scratch, 2048), (f"full{rows}", control, None)):
                 operation = PreparedMHC(args, MHCWeights(fn, scale, bias, norm), buffers.rows(rows),
                     session=session, name=f"mhc{name}", workspace=arena,
-                    max_rows_per_call=limit, **options)
-                variants[name] = operation, args
+                    max_rows_per_call=limit, **options).functional()
+                variants[name] = operation, args, buffers.rows(rows)
         session.tune()
-        for rows, (operation, args) in variants.items():
-            def forward(operation=operation, args=args):
-                operation(*args)
+        for rows, (operation, args, out_buffers) in variants.items():
+            def forward(operation=operation, args=args, out_buffers=out_buffers):
+                out_res, out_post, out_comb, out_norm = operation(*args)
+                out_buffers.residual.copy_(out_res)
+                out_buffers.post.copy_(out_post)
+                out_buffers.comb.copy_(out_comb)
+                out_buffers.normalized.copy_(out_norm)
                 # Temporary workspace may be reused immediately after all row calls finish.
                 arena.tensor.fill_(165)
 
@@ -164,9 +168,14 @@ def test_row_bounded_lagged_coefficients(operation):
         prepared = PreparedMHC(inputs, MHCWeights(fn, scale, bias, norm), scratch,
             session=session, name="lagged", workspace=arena, rms_eps=1e-6,
             norm_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20,
-            pre_mix=incoming, pre_out=predicted, max_rows_per_call=8)
+            pre_mix=incoming, pre_out=predicted, max_rows_per_call=8).functional()
         session.tune()
-        compiled = compile_forward(lambda: prepared(*inputs))
+
+        def forward():
+            _, _, _, normalized = prepared(*inputs, pre_mix=incoming, pre_out=predicted)
+            scratch.normalized.copy_(normalized)
+
+        compiled = compile_forward(forward)
         compiled()
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):

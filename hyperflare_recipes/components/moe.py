@@ -224,10 +224,11 @@ class PreparedRoutedExperts:
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
+                OffloadedTrellisLayer,
                 PreparedTieredRoutedExperts,
             )
 
-            if isinstance(experts, OffloadedLayerScales):
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
                     source, experts, *args, **kwargs,
                 )
@@ -257,7 +258,8 @@ class PreparedRoutedExperts:
         if representation is not None:
             # A plan can keep alternate scale layouts beside its canonical planes.
             for field in ("w13_scale", "w2_scale", "w13_sfb", "w2_sfb",
-                          "w13_global_scale", "w2_global_scale", "micro_w13_scale", "micro_w2_scale",
+                          "w13_global_scale", "w2_global_scale", "w13_prefill_global", "w2_prefill_global",
+                          "micro_w13_scale", "micro_w2_scale",
                           "micro_w13_global_scale", "micro_w2_global_scale", "gate_suh", "up_suh",
                           "intermediate_rotations", "intermediate_sign_table",
                           "intermediate_sign_patterns", "down_svh", "fc1_trellis_pair_modes",
@@ -365,7 +367,6 @@ class PreparedRoutedExperts:
 
         def prepare_call(state):
             scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
-            self.scratch = scratch
             route_inputs = dict(route_input_templates)
             if route_inputs:
                 route_inputs["router_logits"] = torch.zeros_like(route_inputs["router_logits"])

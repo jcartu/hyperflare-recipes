@@ -3,6 +3,7 @@
 
 #include "abi_ring.cuh"
 #include "kernels_decl.cuh"
+#include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
 
 namespace tiered_moe {
@@ -268,9 +269,9 @@ __global__ void tiered_moe_init_kernel(
     // Pre-warm VRAM + RAM experts in pipelined batches, scaling batch size by `disk_cmds` so
     // multi-extent experts never exceed half the ring or completion table before flushing.
     constexpr int MAX_INIT_BATCH = 256;
-    uint32_t batch_cslots[MAX_INIT_BATCH];
-    uint64_t batch_cookies[MAX_INIT_BATCH];
-    uint8_t batch_ncmds[MAX_INIT_BATCH];
+    __shared__ uint32_t batch_cslots[MAX_INIT_BATCH];
+    __shared__ uint64_t batch_cookies[MAX_INIT_BATCH];
+    __shared__ uint8_t batch_ncmds[MAX_INIT_BATCH];
     int batch_cnt = 0;
     const int batch_limit = max(1, min(MAX_INIT_BATCH, min(
         static_cast<int>(hdr->ring_capacity / static_cast<uint32_t>(2 * disk_cmds)),
@@ -571,6 +572,1000 @@ void tiered_moe_init(
             reinterpret_cast<uint8_t*>(stg_w2->data_ptr()),
             v_unpk_ptr,
             slab_bytes, b_w1, b_w2, atom_cfg, hidden_size, i_atom, n64_repack);
+    }
+}
+
+// ==================== Kernel 1b: Variable-Rate Per-(Layer, Rate) Startup Init & Pre-Warm ====================
+// Partitions DEVICE_POOL and HOST_POOL into exact zero-waste per-(layer, rate) sub-pools plus
+// a max-rate bypass ring, pre-warming in knapsack priority order with zero padding waste.
+// Supports both standalone single-extent TrellisMX (atoms_per_expert <= 1) and canonical multi-atom
+// TrellisMX (atoms_per_expert > 1, C extents per expert, followed by GDDR7 in-place de-interleave).
+
+__global__ void tiered_moe_init_varrate_kernel(
+    uint8_t* control_raw,
+    uint64_t* dev_comp,
+    int64_t* dir_meta,
+    const float* layer_weights,
+    const int32_t* priority_order,
+    const int32_t* expert_rate_all,
+    const int64_t* rate_bytes,
+    int64_t* vram_slot_byte_off,
+    int64_t* ram_slot_byte_off,
+    int32_t* vram_slot,
+    int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    int32_t* inflight_comp,
+    uint64_t* inflight_cookie,
+    int32_t* ram_inflight_slot,
+    int32_t* ram_inflight_comp,
+    uint64_t* ram_inflight_cookie,
+    int32_t* admit_score,
+    int32_t* vram_owner,
+    uint64_t* vram_last_use,
+    uint64_t* vram_pin_step,
+    int32_t* vram_slot_comp,
+    uint64_t* vram_slot_cookie,
+    int32_t* ram_owner,
+    uint64_t* ram_last_use,
+    int32_t* ram_slot_comp,
+    uint64_t* ram_slot_cookie,
+    uint8_t* vram_slot_n_cmds,
+    uint8_t* ram_slot_n_cmds,
+    uint8_t* inflight_n_cmds,
+    uint8_t* ram_inflight_n_cmds,
+    uint8_t* ram_slot_format,
+    uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
+    int32_t* status_out,
+    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    CanonicalAtomConfig atom_cfg,
+    int hidden_size
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    const uint32_t state = ld_acquire_sys_u32(&hdr->worker_state);
+    const uint32_t abi = ld_acquire_sys_u32(&hdr->abi_version);
+    if (abi == 0 && state == 0) {
+        *status_out = 0;
+        return;
+    }
+    if (abi != ABI_VERSION || state != STATE_RUNNING) {
+        *status_out = 1;
+        return;
+    }
+    const int disk_cmds = static_cast<int>(canonical_disk_cmds(atom_cfg));
+    if (L <= 0 || E <= 0 || E > SMEM_CAP || num_rates < 1 || num_rates > MAX_RATES
+        || hdr->ring_capacity < static_cast<uint32_t>(2 * disk_cmds)
+        || hdr->completion_slots < static_cast<uint32_t>(2 * disk_cmds)) {
+        *status_out = 1;
+        return;
+    }
+
+    int64_t max_slab = 0;
+    const bool trellis_multi = canonical_is_trellismx_multi(atom_cfg);
+    if (trellis_multi && (hidden_size <= 0 || (hidden_size % 16) != 0)) {
+        *status_out = 1;
+        return;
+    }
+    const int64_t k_tiles = trellis_multi ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
+    for (int r = 0; r < num_rates; ++r) {
+        if (rate_bytes[r] <= 0 || (rate_bytes[r] % 4096) != 0) {
+            *status_out = 1;
+            return;
+        }
+        if (trellis_multi) {
+            const int64_t C = static_cast<int64_t>(atom_cfg.atoms_per_expert);
+            if ((rate_bytes[r] % (C * 4096LL)) != 0 || (rate_bytes[r] % (3LL * C * k_tiles * 4LL)) != 0) {
+                *status_out = 1;
+                return;
+            }
+        }
+        if (rate_bytes[r] > max_slab) max_slab = rate_bytes[r];
+    }
+
+    const int64_t total_exp = static_cast<int64_t>(L) * static_cast<int64_t>(E);
+    uint64_t total_model_bytes = 0;
+    for (int64_t i = 0; i < total_exp; ++i) {
+        int r = expert_rate_all[i];
+        if (r < 0 || r >= num_rates) { *status_out = 1; return; }
+        total_model_bytes += static_cast<uint64_t>(rate_bytes[r]);
+    }
+    const int64_t avg_slab = static_cast<int64_t>(total_model_bytes / static_cast<uint64_t>(total_exp));
+
+    const uint64_t dev_pool_bytes = hdr->device_pool_bytes;
+    const uint64_t host_pool_bytes = hdr->host_pool_bytes;
+    const int64_t min_step_slots = min(static_cast<int64_t>(E), static_cast<int64_t>(min(s_active_max, MAX_STAGING_SLOTS)));
+    if (dev_pool_bytes < static_cast<uint64_t>(min_step_slots) * static_cast<uint64_t>(max_slab)) {
+        *status_out = 1;
+        return;
+    }
+
+    const bool full_resident = (dev_pool_bytes >= total_model_bytes) && (total_exp <= max_vram_slots);
+    int64_t bypass_cap = 0;
+    if (!full_resident) {
+        bypass_cap = max(static_cast<int64_t>(min_bypass), min_step_slots);
+        int64_t quarter_max = static_cast<int64_t>(dev_pool_bytes / (4ULL * static_cast<uint64_t>(max_slab)));
+        if (bypass_cap > quarter_max) bypass_cap = max(min_step_slots, quarter_max);
+        int64_t max_possible = static_cast<int64_t>(dev_pool_bytes / static_cast<uint64_t>(max_slab));
+        if (bypass_cap > max_possible) bypass_cap = max_possible;
+        if (bypass_cap > max_vram_slots) bypass_cap = max_vram_slots;
+    }
+    const uint64_t bypass_bytes = static_cast<uint64_t>(bypass_cap) * static_cast<uint64_t>(max_slab);
+    const uint64_t persist_vram_bytes = (dev_pool_bytes > bypass_bytes) ? (dev_pool_bytes - bypass_bytes) : 0ULL;
+
+    // Reset tables (temporarily use admit_score[idx] as startup placement mask: bit0=RAM, bit1=VRAM)
+    for (int64_t i = 0; i < total_exp; ++i) {
+        vram_slot[i] = -1;
+        ram_slot[i] = -1;
+        inflight_slot[i] = -1;
+        inflight_is_bypass[i] = 0;
+        inflight_comp[i] = -1;
+        inflight_cookie[i] = 0;
+        ram_inflight_slot[i] = -1;
+        ram_inflight_comp[i] = -1;
+        ram_inflight_cookie[i] = 0;
+        admit_score[i] = 0;
+        if (inflight_n_cmds != nullptr) inflight_n_cmds[i] = 0;
+        if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[i] = 0;
+    }
+    for (int l = 0; l < L; ++l) {
+        m_vram_base(dir_meta, l) = 0;
+        m_vram_cap(dir_meta, l) = 0;
+        m_ram_base(dir_meta, l) = 0;
+        m_ram_cap(dir_meta, l) = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            m_r_vram_base(dir_meta, L, num_rates, l, r) = 0;
+            m_r_vram_cap(dir_meta, L, num_rates, l, r) = 0;
+            m_r_ram_base(dir_meta, L, num_rates, l, r) = 0;
+            m_r_ram_cap(dir_meta, L, num_rates, l, r) = 0;
+        }
+    }
+
+    // 1. Select VRAM-resident experts per layer using knapsack priority_order & layer_weights byte budgets
+    float w_sum = 0.0f;
+    for (int l = 0; l < L; ++l) w_sum += (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+
+    int64_t total_persist_vram_slots = 0;
+    uint64_t vram_used_bytes = 0;
+    const int64_t persist_slot_limit = max_vram_slots - bypass_cap;
+
+    if (full_resident) {
+        for (int l = 0; l < L; ++l) {
+            for (int e = 0; e < E; ++e) {
+                int idx = l * E + e;
+                int r = expert_rate_all[idx];
+                admit_score[idx] |= 2;
+                m_r_vram_cap(dir_meta, L, num_rates, l, r) += 1;
+                total_persist_vram_slots += 1;
+                vram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+            }
+        }
+    } else {
+        for (int l = 0; l < L; ++l) {
+            float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+            uint64_t budget_l = static_cast<uint64_t>(
+                floor(static_cast<double>(wl / w_sum) * static_cast<double>(persist_vram_bytes)));
+            uint64_t used_l = 0;
+            for (int i = 0; i < E; ++i) {
+                if (total_persist_vram_slots >= persist_slot_limit) break;
+                int e = priority_order[l * E + i];
+                int idx = l * E + e;
+                int r = expert_rate_all[idx];
+                uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                if (used_l + sz <= budget_l && vram_used_bytes + sz <= persist_vram_bytes) {
+                    used_l += sz;
+                    vram_used_bytes += sz;
+                    admit_score[idx] |= 2;
+                    m_r_vram_cap(dir_meta, L, num_rates, l, r) += 1;
+                    total_persist_vram_slots += 1;
+                }
+            }
+        }
+        // Greedy slack distribution pass across layers so utilization stays ~99.8%
+        for (int pass = 0; pass < 4; ++pass) {
+            bool added = false;
+            for (int l = 0; l < L; ++l) {
+                if (total_persist_vram_slots >= persist_slot_limit) break;
+                for (int i = 0; i < E; ++i) {
+                    int e = priority_order[l * E + i];
+                    int idx = l * E + e;
+                    if ((admit_score[idx] & 2) != 0) continue;
+                    int r = expert_rate_all[idx];
+                    uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                    if (vram_used_bytes + sz <= persist_vram_bytes) {
+                        vram_used_bytes += sz;
+                        admit_score[idx] |= 2;
+                        m_r_vram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_persist_vram_slots += 1;
+                        added = true;
+                        break;
+                    }
+                }
+            }
+            if (!added) break;
+        }
+    }
+
+    // Assign contiguous VRAM slot IDs and exact 4 KiB-aligned byte offsets
+    int64_t v_slot_cur = 0;
+    uint64_t v_byte_cur = 0;
+    for (int l = 0; l < L; ++l) {
+        m_vram_base(dir_meta, l) = v_slot_cur;
+        int64_t l_tot = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+            m_r_vram_base(dir_meta, L, num_rates, l, r) = v_slot_cur;
+            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+            for (int64_t k = 0; k < cap; ++k) {
+                vram_slot_byte_off[v_slot_cur + k] = static_cast<int64_t>(v_byte_cur);
+                v_byte_cur += sz;
+            }
+            v_slot_cur += cap;
+            l_tot += cap;
+        }
+        m_vram_cap(dir_meta, l) = l_tot;
+    }
+    const int64_t bypass_base = v_slot_cur;
+    for (int64_t b = 0; b < bypass_cap; ++b) {
+        vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
+        v_byte_cur += static_cast<uint64_t>(max_slab);
+    }
+    const int64_t total_vram = bypass_base + bypass_cap;
+
+    // 2. Partition HOST_POOL (RAM) into exact per-(layer, rate) sub-pools
+    int64_t total_ram_slots = 0;
+    uint64_t ram_used_bytes = 0;
+    const bool ram_inclusive = (
+        !full_resident
+        && host_pool_bytes >= vram_used_bytes
+        && host_pool_bytes > 0
+        && max_ram_slots >= bypass_base
+    );
+    if (!full_resident && host_pool_bytes > 0) {
+        if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
+            // 100% RAM-resident backing tier: zero NVMe misses ever!
+            for (int l = 0; l < L; ++l) {
+                for (int e = 0; e < E; ++e) {
+                    int idx = l * E + e;
+                    int r = expert_rate_all[idx];
+                    admit_score[idx] |= 1;
+                    m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                    total_ram_slots += 1;
+                    ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                }
+            }
+        } else if (ram_inclusive) {
+            // Inclusive partial RAM tier: back all VRAM experts first so hot VRAM victims never drop to NVMe,
+            // then fill remaining RAM proportionally by layer_weights in priority_order.
+            for (int l = 0; l < L; ++l) {
+                for (int e = 0; e < E; ++e) {
+                    int idx = l * E + e;
+                    if ((admit_score[idx] & 2) != 0 && total_ram_slots < max_ram_slots) {
+                        int r = expert_rate_all[idx];
+                        admit_score[idx] |= 1;
+                        m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_ram_slots += 1;
+                        ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                    }
+                }
+            }
+            uint64_t extra_ram = (host_pool_bytes > ram_used_bytes) ? (host_pool_bytes - ram_used_bytes) : 0ULL;
+            for (int l = 0; l < L; ++l) {
+                float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+                uint64_t budget_l = static_cast<uint64_t>(
+                    floor(static_cast<double>(wl / w_sum) * static_cast<double>(extra_ram)));
+                uint64_t used_l = 0;
+                for (int i = 0; i < E; ++i) {
+                    if (total_ram_slots >= max_ram_slots) break;
+                    int e = priority_order[l * E + i];
+                    int idx = l * E + e;
+                    if ((admit_score[idx] & 1) != 0) continue;
+                    int r = expert_rate_all[idx];
+                    uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                    if (used_l + sz <= budget_l && ram_used_bytes + sz <= host_pool_bytes) {
+                        used_l += sz;
+                        ram_used_bytes += sz;
+                        admit_score[idx] |= 1;
+                        m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_ram_slots += 1;
+                    }
+                }
+            }
+            for (int pass = 0; pass < 4; ++pass) {
+                bool added = false;
+                for (int l = 0; l < L; ++l) {
+                    if (total_ram_slots >= max_ram_slots) break;
+                    for (int i = 0; i < E; ++i) {
+                        int e = priority_order[l * E + i];
+                        int idx = l * E + e;
+                        if ((admit_score[idx] & 1) != 0) continue;
+                        int r = expert_rate_all[idx];
+                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                        if (ram_used_bytes + sz <= host_pool_bytes) {
+                            ram_used_bytes += sz;
+                            admit_score[idx] |= 1;
+                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                            total_ram_slots += 1;
+                            added = true;
+                            break;
+                        }
+                    }
+                }
+                if (!added) break;
+            }
+        } else {
+            // Disjoint small RAM extension: hold cold experts not in VRAM
+            uint64_t rem_bytes_total = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
+            if (rem_bytes_total > 0) {
+                for (int l = 0; l < L; ++l) {
+                    uint64_t need_l = 0;
+                    for (int e = 0; e < E; ++e) {
+                        int idx = l * E + e;
+                        if ((admit_score[idx] & 2) == 0) need_l += static_cast<uint64_t>(rate_bytes[expert_rate_all[idx]]);
+                    }
+                    uint64_t budget_l = static_cast<uint64_t>(
+                        floor((static_cast<double>(need_l) / static_cast<double>(rem_bytes_total))
+                              * static_cast<double>(host_pool_bytes)));
+                    uint64_t used_l = 0;
+                    for (int i = 0; i < E; ++i) {
+                        if (total_ram_slots >= max_ram_slots) break;
+                        int e = priority_order[l * E + i];
+                        int idx = l * E + e;
+                        if ((admit_score[idx] & 2) != 0) continue;
+                        int r = expert_rate_all[idx];
+                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                        if (used_l + sz <= budget_l && ram_used_bytes + sz <= host_pool_bytes) {
+                            used_l += sz;
+                            ram_used_bytes += sz;
+                            admit_score[idx] |= 1;
+                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                            total_ram_slots += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int64_t r_slot_cur = 0;
+    uint64_t r_byte_cur = 0;
+    for (int l = 0; l < L; ++l) {
+        m_ram_base(dir_meta, l) = r_slot_cur;
+        int64_t l_tot = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            int64_t cap = m_r_ram_cap(dir_meta, L, num_rates, l, r);
+            m_r_ram_base(dir_meta, L, num_rates, l, r) = r_slot_cur;
+            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+            for (int64_t k = 0; k < cap; ++k) {
+                ram_slot_byte_off[r_slot_cur + k] = static_cast<int64_t>(r_byte_cur);
+                r_byte_cur += sz;
+            }
+            r_slot_cur += cap;
+            l_tot += cap;
+        }
+        m_ram_cap(dir_meta, l) = l_tot;
+    }
+
+    const uint64_t prev_cookie_gen = (static_cast<uint64_t>(dir_meta[9]) >> 40) & 0x7fffffULL;
+    const uint64_t next_cookie_gen = (prev_cookie_gen == 0x7fffffULL) ? 1ULL : (prev_cookie_gen + 1ULL);
+
+    dir_meta[0] = L;
+    dir_meta[1] = E;
+    dir_meta[2] = avg_slab;
+    dir_meta[3] = total_vram;
+    dir_meta[4] = total_ram_slots;
+    dir_meta[5] = bypass_base;
+    dir_meta[6] = bypass_cap;
+    dir_meta[7] = 1;
+    dir_meta[8] = 0;
+    dir_meta[9] = static_cast<int64_t>(next_cookie_gen << 40);  // next_cookie (hi23=init_gen, lo40=seq)
+    dir_meta[10] = 1;
+    dir_meta[11] = 0;
+    dir_meta[12] = full_resident ? 1 : 0;
+    dir_meta[13] = 0;
+    dir_meta[14] = 0;
+    dir_meta[15] = 0;
+
+    for (int64_t s = 0; s < total_vram; ++s) {
+        vram_owner[s] = -1;
+        vram_last_use[s] = 0;
+        vram_pin_step[s] = 0;
+        vram_slot_comp[s] = -1;
+        vram_slot_cookie[s] = 0;
+        if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
+        if (vram_slot_needs_unpack != nullptr) vram_slot_needs_unpack[s] = 0;
+    }
+    for (int64_t s = 0; s < total_ram_slots; ++s) {
+        ram_owner[s] = -1;
+        ram_last_use[s] = 0;
+        ram_slot_comp[s] = -1;
+        ram_slot_cookie[s] = 0;
+        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[s] = 0;
+        if (ram_slot_format != nullptr) ram_slot_format[s] = RAM_FMT_RAW;
+    }
+
+    // 3. Pre-warm RAM + VRAM in pipelined batches (multi-extent aware)
+    const bool is_dev = is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = completions_ptr(hdr, dev_comp);
+    const uint32_t comp_slots = hdr->completion_slots;
+    const uint64_t ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
+    for (uint32_t i = 0; i < comp_slots; ++i) {
+        comp[i] = 0;
+        if (comp_slot_expected != nullptr) {
+            comp_slot_expected[i] = 0;
+        }
+    }
+    constexpr int MAX_INIT_BATCH = 256;
+    __shared__ uint32_t batch_cslots[MAX_INIT_BATCH];
+    __shared__ uint64_t batch_cookies[MAX_INIT_BATCH];
+    __shared__ uint8_t batch_ncmds[MAX_INIT_BATCH];
+    int batch_cnt = 0;
+    const int batch_limit = max(1, min(MAX_INIT_BATCH, min(
+        static_cast<int>(hdr->ring_capacity / static_cast<uint32_t>(2 * disk_cmds)),
+        static_cast<int>(comp_slots / static_cast<uint32_t>(2 * disk_cmds)))));
+
+    uint64_t start_tail = hdr->cmd_tail;
+    uint64_t tail = start_tail;
+    uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+
+    auto flush_init_batch = [&]() -> bool {
+        if (tail > start_tail) {
+            commit_ring_tail(hdr, ring_cap, tail);
+            start_tail = tail;
+        }
+        for (int b = 0; b < batch_cnt; ++b) {
+            if (!wait_cookie_group(hdr, comp, comp_slots, batch_cslots[b], batch_ncmds[b], batch_cookies[b], is_dev)) {
+                return false;
+            }
+        }
+        batch_cnt = 0;
+        return true;
+    };
+
+    __shared__ int64_t v_pos[MAX_RATES];
+    __shared__ int64_t r_pos[MAX_RATES];
+    for (int l = 0; l < L; ++l) {
+        for (int r = 0; r < num_rates; ++r) {
+            v_pos[r] = 0;
+            r_pos[r] = 0;
+        }
+
+        if (ram_inclusive) {
+            // Pass A: stream all RAM-selected experts from NVMe -> Host RAM in one sequential pass
+            for (int i = 0; i < E; ++i) {
+                int e = priority_order[l * E + i];
+                int idx = l * E + e;
+                if ((admit_score[idx] & 1) == 0) continue;
+                int r = expert_rate_all[idx];
+                int32_t rs = static_cast<int32_t>(m_r_ram_base(dir_meta, L, num_rates, l, r) + r_pos[r]++);
+                uint32_t cslot = 0;
+                uint64_t cookie = 0;
+                uint8_t n_cmds = 1;
+                if (!submit_expert_disk_to_host(
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
+                        idx, rs, avg_slab, PRIO_DEMAND, 1, true,
+                        ram_slot_format, cslot, cookie, n_cmds,
+                        ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                    *status_out = 4;
+                    return;
+                }
+                ram_slot[idx] = rs;
+                ram_owner[rs] = e;
+                ram_last_use[rs] = static_cast<uint64_t>(E - i);
+                batch_cslots[batch_cnt] = cslot;
+                batch_cookies[batch_cnt] = cookie;
+                batch_ncmds[batch_cnt] = n_cmds;
+                if (++batch_cnt >= batch_limit) {
+                    if (!flush_init_batch()) { *status_out = 5; return; }
+                }
+            }
+            if (!flush_init_batch()) { *status_out = 5; return; }
+
+            // Pass B: copy VRAM-selected experts from Host RAM -> VRAM over PCIe Gen5 (~54 GB/s)
+            for (int i = 0; i < E; ++i) {
+                int e = priority_order[l * E + i];
+                int idx = l * E + e;
+                if ((admit_score[idx] & 2) == 0) continue;
+                int r = expert_rate_all[idx];
+                int32_t rs = ram_slot[idx];
+                int32_t vs = static_cast<int32_t>(m_r_vram_base(dir_meta, L, num_rates, l, r) + v_pos[r]++);
+                uint32_t cslot = 0;
+                uint64_t cookie = 0;
+                uint8_t n_cmds = 1;
+                if (!submit_expert_host_to_dev(
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
+                        idx, rs, vs, avg_slab, PRIO_DEMAND, 1, true,
+                        ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                    *status_out = 2;
+                    return;
+                }
+                vram_slot[idx] = vs;
+                vram_owner[vs] = e;
+                vram_last_use[vs] = static_cast<uint64_t>(E - i);
+                batch_cslots[batch_cnt] = cslot;
+                batch_cookies[batch_cnt] = cookie;
+                batch_ncmds[batch_cnt] = n_cmds;
+                if (++batch_cnt >= batch_limit) {
+                    if (!flush_init_batch()) { *status_out = 3; return; }
+                }
+            }
+        } else {
+            for (int i = 0; i < E; ++i) {
+                int e = priority_order[l * E + i];
+                int idx = l * E + e;
+                int r = expert_rate_all[idx];
+                if ((admit_score[idx] & 2) != 0) {
+                    int32_t vs = static_cast<int32_t>(m_r_vram_base(dir_meta, L, num_rates, l, r) + v_pos[r]++);
+                    uint32_t cslot = 0;
+                    uint64_t cookie = 0;
+                    uint8_t n_cmds = 1;
+                    if (!submit_expert_disk_to_dev(
+                            hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                            tail, cached_head, dir_meta, atom_cfg,
+                            idx, vs, -1, avg_slab, PRIO_DEMAND, 1, true,
+                            vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds,
+                            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                        *status_out = 2;
+                        return;
+                    }
+                    vram_slot[idx] = vs;
+                    vram_owner[vs] = e;
+                    vram_last_use[vs] = static_cast<uint64_t>(E - i);
+                    batch_cslots[batch_cnt] = cslot;
+                    batch_cookies[batch_cnt] = cookie;
+                    batch_ncmds[batch_cnt] = n_cmds;
+                    if (++batch_cnt >= batch_limit) {
+                        if (!flush_init_batch()) { *status_out = 3; return; }
+                    }
+                } else if ((admit_score[idx] & 1) != 0) {
+                    int32_t rs = static_cast<int32_t>(m_r_ram_base(dir_meta, L, num_rates, l, r) + r_pos[r]++);
+                    uint32_t cslot = 0;
+                    uint64_t cookie = 0;
+                    uint8_t n_cmds = 1;
+                    if (!submit_expert_disk_to_host(
+                            hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                            tail, cached_head, dir_meta, atom_cfg,
+                            idx, rs, avg_slab, PRIO_DEMAND, 1, true,
+                            ram_slot_format, cslot, cookie, n_cmds,
+                            ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                        *status_out = 4;
+                        return;
+                    }
+                    ram_slot[idx] = rs;
+                    ram_owner[rs] = e;
+                    ram_last_use[rs] = static_cast<uint64_t>(E - i);
+                    batch_cslots[batch_cnt] = cslot;
+                    batch_cookies[batch_cnt] = cookie;
+                    batch_ncmds[batch_cnt] = n_cmds;
+                    if (++batch_cnt >= batch_limit) {
+                        if (!flush_init_batch()) { *status_out = 5; return; }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!flush_init_batch()) { *status_out = 6; return; }
+    for (int64_t i = 0; i < total_exp; ++i) {
+        admit_score[i] = (vram_slot[i] >= 0) ? ADMIT_THRESHOLD : 0;
+    }
+    dir_meta[7] = static_cast<int64_t>(E) + 2;
+    *status_out = 0;
+}
+
+// Fixed-grid CUDA-graph-safe startup unpacker for canonical multi-atom TrellisMX:
+// each block `b < scratch_slots` owns `unpack_scratch[b]` exclusively and converts every
+// preloaded persistent VRAM slot with `vram_slot_needs_unpack[slot] != 0` in place into
+// canonical P8 direct-pool layout `[G_interleaved | U_interleaved | D_concat]`.
+__global__ void tiered_moe_init_unpack_trellismx_kernel(
+    const int64_t* __restrict__ dir_meta,
+    const int32_t* __restrict__ status_out,
+    uint8_t* __restrict__ device_pool,
+    uint8_t* __restrict__ unpack_scratch,
+    const int64_t* __restrict__ vram_slot_byte_off,
+    const int64_t* __restrict__ rate_bytes,
+    uint8_t* __restrict__ vram_slot_needs_unpack,
+    int L,
+    int num_rates,
+    int64_t scratch_stride_bytes,
+    int atoms_per_expert,
+    int hidden_size
+) {
+    if (dir_meta[0] <= 0 || *status_out != 0) return;
+    const int b = static_cast<int>(blockIdx.x);
+    uint8_t* scratch_b = unpack_scratch + static_cast<int64_t>(b) * scratch_stride_bytes;
+    int64_t* meta_mut = const_cast<int64_t*>(dir_meta);
+
+    for (int l = 0; l < L; ++l) {
+        for (int r = 0; r < num_rates; ++r) {
+            const int64_t base = m_r_vram_base(meta_mut, L, num_rates, l, r);
+            const int64_t cap = m_r_vram_cap(meta_mut, L, num_rates, l, r);
+            const int64_t nbytes = rate_bytes[r];
+            for (int64_t k = b; k < cap; k += gridDim.x) {
+                const int64_t slot = base + k;
+                if (vram_slot_needs_unpack[slot] == 0) continue;
+                uint8_t* slot_ptr = device_pool + vram_slot_byte_off[slot];
+                unpack_canonical_trellismx_slot_range(
+                    slot_ptr, scratch_b,
+                    static_cast<int64_t>(threadIdx.x), static_cast<int64_t>(blockDim.x),
+                    atoms_per_expert, hidden_size, nbytes);
+                __syncthreads();
+                copy_trellismx_slot_range(
+                    slot_ptr, scratch_b, nbytes,
+                    static_cast<int64_t>(threadIdx.x), static_cast<int64_t>(blockDim.x));
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    vram_slot_needs_unpack[slot] = 0;
+                }
+            }
+        }
+    }
+}
+
+// Startup RAM canonicalization for multi-atom TrellisMX (`atoms_per_expert > 1`):
+// Converts 100% of preloaded Host RAM slots from `RAM_FMT_RAW` to `RAM_FMT_CANONICAL` once at
+// startup inside a single CUDA-graph-safe kernel launch, eliminating steady-state runtime unpack
+// overhead and PCIe D2H writeback contention on both TP=1 and multi-atom LCM TP=2.
+__global__ void tiered_moe_init_canonicalize_ram_trellismx_kernel(
+    uint8_t* control_raw,
+    uint64_t* dev_comp,
+    int64_t* dir_meta,
+    const int32_t* expert_rate_all,
+    const int64_t* rate_bytes,
+    const int64_t* vram_slot_byte_off,
+    const int64_t* ram_slot_byte_off,
+    const int32_t* vram_slot,
+    const int32_t* ram_slot,
+    uint8_t* ram_slot_format,
+    uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
+    uint8_t* device_pool,
+    uint8_t* unpack_scratch,
+    int32_t* status_out,
+    int L,
+    int E,
+    CanonicalAtomConfig atom_cfg,
+    int hidden_size
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nthreads = static_cast<int>(blockDim.x);
+
+    __shared__ int32_t s_run;
+    __shared__ int32_t s_err;
+    __shared__ int32_t s_cnt;
+    constexpr int MAX_CANON_BATCH = 32;
+    __shared__ int32_t s_idx[MAX_CANON_BATCH];
+    __shared__ int32_t s_rs[MAX_CANON_BATCH];
+    __shared__ int64_t s_nbytes[MAX_CANON_BATCH];
+
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    if (tid == 0) {
+        const bool ok = (dir_meta[0] > 0)
+            && (dir_meta[12] == 0)
+            && (*status_out == 0)
+            && (ram_slot_format != nullptr)
+            && (dir_meta[4] > 0)
+            && (ld_acquire_sys_u32(&hdr->worker_state) == STATE_RUNNING);
+        s_run = ok ? 1 : 0;
+        s_err = 0;
+        s_cnt = 0;
+    }
+    __syncthreads();
+    if (s_run == 0) return;
+
+    const int64_t total_exp = static_cast<int64_t>(L) * static_cast<int64_t>(E);
+    const int64_t avg_slab = dir_meta[2];
+    const int64_t bypass_base = dir_meta[5];
+    const int64_t bypass_cap = dir_meta[6];
+    const bool is_dev = is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = completions_ptr(hdr, dev_comp);
+    const uint32_t comp_slots = hdr->completion_slots;
+    const uint64_t ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
+    const int batch_limit = max(1, min(64, min(
+        static_cast<int>(hdr->ring_capacity / 2u),
+        static_cast<int>(comp_slots / 2u))));
+
+    uint64_t start_tail = 0ULL;
+    uint64_t tail = 0ULL;
+    uint64_t cached_head = 0ULL;
+    __shared__ uint32_t cslots[64];
+    __shared__ uint64_t cookies[64];
+    __shared__ uint8_t ncmds[64];
+
+    // Pass 1: Directly mirror already-unpacked persistent VRAM experts into their RAM slots (D2H only).
+    if (tid == 0) {
+        start_tail = hdr->cmd_tail;
+        tail = start_tail;
+        cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+        int bcnt = 0;
+        auto flush_d2h = [&]() -> bool {
+            if (tail > start_tail) {
+                commit_ring_tail(hdr, ring_cap, tail);
+                start_tail = tail;
+            }
+            for (int b = 0; b < bcnt; ++b) {
+                if (!wait_cookie_group(hdr, comp, comp_slots, cslots[b], ncmds[b], cookies[b], is_dev)) {
+                    return false;
+                }
+            }
+            bcnt = 0;
+            return true;
+        };
+        for (int64_t idx = 0; idx < total_exp; ++idx) {
+            const int32_t vs = vram_slot[idx];
+            const int32_t rs = ram_slot[idx];
+            if (vs < 0 || rs < 0 || ram_slot_format[rs] != RAM_FMT_RAW) continue;
+            uint32_t cs = 0;
+            uint64_t ck = 0;
+            uint8_t nc = 1;
+            if (!submit_expert_dev_to_host(
+                    hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                    tail, cached_head, dir_meta, atom_cfg,
+                    static_cast<int32_t>(idx), vs, rs, avg_slab, PRIO_DEMAND, 1, true,
+                    vram_slot_needs_unpack, ram_slot_format, cs, ck, nc,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                s_err = 7;
+                break;
+            }
+            cslots[bcnt] = cs;
+            cookies[bcnt] = ck;
+            ncmds[bcnt] = nc;
+            if (++bcnt >= batch_limit) {
+                if (!flush_d2h()) { s_err = 8; break; }
+            }
+        }
+        if (s_err == 0 && !flush_d2h()) {
+            s_err = 8;
+        }
+        if (s_err != 0) {
+            *status_out = s_err;
+        }
+    }
+    __syncthreads();
+    if (s_err != 0 || bypass_cap <= 0) return;
+
+    // Pass 2: Stream remaining RAM-only raw experts through bypass VRAM slots -> 1024-thread unpack -> D2H.
+    const int canon_batch = max(1, min(MAX_CANON_BATCH, min(static_cast<int>(bypass_cap), batch_limit)));
+    int64_t cursor = 0;
+    while (true) {
+        if (tid == 0) {
+            int cnt = 0;
+            start_tail = hdr->cmd_tail;
+            tail = start_tail;
+            cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+            while (cursor < total_exp && cnt < canon_batch) {
+                const int64_t idx = cursor++;
+                const int32_t rs = ram_slot[idx];
+                if (rs < 0 || ram_slot_format[rs] != RAM_FMT_RAW) continue;
+                const int32_t bslot = static_cast<int32_t>(bypass_base + cnt);
+                uint32_t cs = 0;
+                uint64_t ck = 0;
+                uint8_t nc = 1;
+                if (!submit_expert_host_to_dev(
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
+                        static_cast<int32_t>(idx), rs, bslot, avg_slab, PRIO_DEMAND, 1, true,
+                        ram_slot_format, vram_slot_needs_unpack, cs, ck, nc,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                    s_err = 9;
+                    break;
+                }
+                s_idx[cnt] = static_cast<int32_t>(idx);
+                s_rs[cnt] = rs;
+                s_nbytes[cnt] = static_cast<int64_t>(rate_bytes[expert_rate_all[idx]]);
+                cslots[cnt] = cs;
+                cookies[cnt] = ck;
+                ncmds[cnt] = nc;
+                ++cnt;
+            }
+            if (s_err == 0 && cnt > 0) {
+                if (tail > start_tail) {
+                    commit_ring_tail(hdr, ring_cap, tail);
+                    start_tail = tail;
+                }
+                for (int b = 0; b < cnt; ++b) {
+                    if (!wait_cookie_group(hdr, comp, comp_slots, cslots[b], ncmds[b], cookies[b], is_dev)) {
+                        s_err = 10;
+                        break;
+                    }
+                }
+            }
+            s_cnt = cnt;
+            if (s_err != 0) *status_out = s_err;
+        }
+        __syncthreads();
+        if (s_err != 0 || s_cnt <= 0) break;
+
+        for (int b = 0; b < s_cnt; ++b) {
+            const int32_t bslot = static_cast<int32_t>(bypass_base + b);
+            uint8_t* slot_ptr = device_pool + vram_slot_byte_off[bslot];
+            const int64_t nbytes = s_nbytes[b];
+            unpack_canonical_trellismx_slot_range(
+                slot_ptr, unpack_scratch,
+                static_cast<int64_t>(tid), static_cast<int64_t>(nthreads),
+                atom_cfg.atoms_per_expert, hidden_size, nbytes);
+            __syncthreads();
+            copy_trellismx_slot_range(
+                slot_ptr, unpack_scratch, nbytes,
+                static_cast<int64_t>(tid), static_cast<int64_t>(nthreads));
+            __syncthreads();
+            if (tid == 0) {
+                vram_slot_needs_unpack[bslot] = 0;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            start_tail = hdr->cmd_tail;
+            tail = start_tail;
+            cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+            for (int b = 0; b < s_cnt; ++b) {
+                const int32_t bslot = static_cast<int32_t>(bypass_base + b);
+                uint32_t cs = 0;
+                uint64_t ck = 0;
+                uint8_t nc = 1;
+                if (!submit_expert_dev_to_host(
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
+                        s_idx[b], bslot, s_rs[b], avg_slab, PRIO_DEMAND, 1, true,
+                        vram_slot_needs_unpack, ram_slot_format, cs, ck, nc,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                    s_err = 11;
+                    break;
+                }
+                cslots[b] = cs;
+                cookies[b] = ck;
+                ncmds[b] = nc;
+            }
+            if (s_err == 0) {
+                if (tail > start_tail) {
+                    commit_ring_tail(hdr, ring_cap, tail);
+                    start_tail = tail;
+                }
+                for (int b = 0; b < s_cnt; ++b) {
+                    if (!wait_cookie_group(hdr, comp, comp_slots, cslots[b], ncmds[b], cookies[b], is_dev)) {
+                        s_err = 12;
+                        break;
+                    }
+                }
+            }
+            if (s_err != 0) *status_out = s_err;
+        }
+        __syncthreads();
+        if (s_err != 0) break;
+    }
+}
+
+void tiered_moe_init_varrate(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor layer_weights, torch::Tensor priority_order,
+    torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor vram_slot_byte_off, torch::Tensor ram_slot_byte_off,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor inflight_comp, torch::Tensor inflight_cookie,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp, torch::Tensor ram_inflight_cookie,
+    torch::Tensor admit_score,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor status_out,
+    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_format,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack,
+    c10::optional<torch::Tensor> device_pool,
+    c10::optional<torch::Tensor> unpack_scratch,
+    int atoms_per_expert, int hidden_size, int canonicalize_ram,
+    c10::optional<torch::Tensor> comp_slot_expected
+) {
+    TORCH_CHECK(num_rates >= 1 && num_rates <= MAX_RATES, "num_rates out of range: ", num_rates);
+    TORCH_CHECK(dir_meta.numel() >= static_cast<int64_t>(META_HEADER + 4 * L * (1 + num_rates)),
+                "dir_meta too small for varrate");
+    TORCH_CHECK(expert_rate_all.numel() >= static_cast<int64_t>(L) * E, "expert_rate_all too small");
+    TORCH_CHECK(rate_bytes.numel() >= num_rates, "rate_bytes too small");
+    TORCH_CHECK(vram_slot_byte_off.numel() >= max_vram_slots, "vram_slot_byte_off too small");
+    TORCH_CHECK(ram_slot_byte_off.numel() >= max_ram_slots, "ram_slot_byte_off too small");
+
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, 0, 0, "tiered_moe_init_varrate", true);
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_init_varrate");
+    uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
+    uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
+
+    int scratch_slots = 0;
+    int64_t scratch_stride = 0;
+    if (atoms_per_expert > 1) {
+        TORCH_CHECK(
+            device_pool.has_value() && unpack_scratch.has_value() && v_unpk_ptr != nullptr,
+            "canonical multi-atom TrellisMX init requires device_pool, unpack_scratch, and vram_slot_needs_unpack");
+        TORCH_CHECK(hidden_size > 0 && (hidden_size % 16) == 0, "hidden_size must be positive multiple of 16");
+        TORCH_CHECK(
+            unpack_scratch->is_contiguous() && unpack_scratch->dim() == 2 && unpack_scratch->size(0) > 0,
+            "unpack_scratch must be a contiguous 2D [scratch_slots, max_slab_bytes] uint8 CUDA tensor");
+        scratch_slots = static_cast<int>(unpack_scratch->size(0));
+        scratch_stride = static_cast<int64_t>(unpack_scratch->size(1)) * unpack_scratch->element_size();
+        // Pre-materialize unpack kernels before init kernel launches to prevent lazy module load deadlock.
+        static std::atomic<uint64_t> trellis_init_unpack_loaded_mask{0};
+        prematerialize_kernels_once(
+            trellis_init_unpack_loaded_mask,
+            tiered_moe_init_unpack_trellismx_kernel,
+            tiered_moe_init_canonicalize_ram_trellismx_kernel);
+    }
+
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_init_varrate_kernel<<<1, 1, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        layer_weights.data_ptr<float>(),
+        priority_order.data_ptr<int32_t>(),
+        expert_rate_all.data_ptr<int32_t>(),
+        rate_bytes.data_ptr<int64_t>(),
+        vram_slot_byte_off.data_ptr<int64_t>(),
+        ram_slot_byte_off.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
+        admit_score.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+        vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+        ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
+        ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+        v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+        comp_expected_ptr,
+        status_out.data_ptr<int32_t>(),
+        L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
+        atom_cfg, hidden_size);
+
+    if (atoms_per_expert > 1) {
+        tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 256, 0, stream>>>(
+            dir_meta.data_ptr<int64_t>(),
+            status_out.data_ptr<int32_t>(),
+            device_pool->data_ptr<uint8_t>(),
+            reinterpret_cast<uint8_t*>(unpack_scratch->data_ptr()),
+            vram_slot_byte_off.data_ptr<int64_t>(),
+            rate_bytes.data_ptr<int64_t>(),
+            v_unpk_ptr,
+            L, num_rates, scratch_stride, atoms_per_expert, hidden_size);
+
+        if (canonicalize_ram != 0 && r_fmt_ptr != nullptr) {
+            tiered_moe_init_canonicalize_ram_trellismx_kernel<<<1, 1024, 0, stream>>>(
+                control.data_ptr<uint8_t>(),
+                reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+                dir_meta.data_ptr<int64_t>(),
+                expert_rate_all.data_ptr<int32_t>(),
+                rate_bytes.data_ptr<int64_t>(),
+                vram_slot_byte_off.data_ptr<int64_t>(),
+                ram_slot_byte_off.data_ptr<int64_t>(),
+                vram_slot.data_ptr<int32_t>(),
+                ram_slot.data_ptr<int32_t>(),
+                r_fmt_ptr,
+                v_unpk_ptr,
+                comp_expected_ptr,
+                device_pool->data_ptr<uint8_t>(),
+                reinterpret_cast<uint8_t*>(unpack_scratch->data_ptr()),
+                status_out.data_ptr<int32_t>(),
+                L, E, atom_cfg, hidden_size);
+        }
     }
 }
 

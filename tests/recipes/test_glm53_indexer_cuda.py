@@ -36,6 +36,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 def model_weights():
     snapshot = Path(os.environ.get("FLARE_GLM53_SNAPSHOT",
         "/data/checkpoint-releases/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD"))
+    if not snapshot.is_dir():
+        pytest.skip("GLM 5.3 Flash checkpoint is not available")
     tree = create_model_tree(snapshot)
     module = tree.model.language_model.layers[3].self_attn.indexer
     manifest = inspect_indexed_checkpoint(snapshot)

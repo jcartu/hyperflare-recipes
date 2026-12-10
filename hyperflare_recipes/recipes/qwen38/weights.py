@@ -6,15 +6,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
+import json
 from math import isfinite
 from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import CheckpointError
+from ignition.preparation.persistent import persistent_empty, persistent_zeros
 
+from hyperflare_recipes.components.gated_delta import QKVZBA_ROW_ALIGNMENT
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import DirectWeightLoader
-from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
+from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, retained_storage_context
+from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest, qwen38_quantized_layers
 from .checkpoint_schema import TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
 
@@ -62,8 +66,9 @@ def expert_memory_plan(
         for projection in ("gate_proj", "up_proj", "down_proj"):
             prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}.{projection}"
             for suffix, kind in (
-                ("weight", "packed"), ("weight_scale_2", "scalar"),
-                ("input_scale", "scalar"),
+                ("weight", "packed"), ("weight_packed", "packed"),
+                ("weight_scale_2", "scalar"), ("weight_global_scale", "scalar"),
+                ("input_scale", "scalar"), ("input_global_scale", "scalar"),
                 ("weight_scale.nvfp4_csf_fixed", "csf"), ("weight_scale.nvfp4_csf_exceptions", "csf"),
                 *((f"weight_scale.csf32_{field}", "csf")
                   for field in ("bases", "codes", "page_bases", "offsets", "exceptions")),
@@ -95,23 +100,61 @@ def allocate_expert_scale_scratch(
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
     (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
-    return (
-        torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
-    )
+    with retained_storage_context():
+        return (
+            torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        )
 
 
-def _expert_scale_vectors(sources: Mapping[str, torch.Tensor], layer: int, ids: tuple[int, ...], *, prefix=None):
+def _require_equal_fc1_global_scales(
+    sources: Mapping[str, torch.Tensor],
+    root: str,
+    ids: tuple[int, ...],
+) -> None:
+    import torch
+
+    for expert in ids:
+        up_name = f"{root}.{expert}.up_proj.weight_global_scale"
+        gate_name = f"{root}.{expert}.gate_proj.weight_global_scale"
+        if up_name not in sources or gate_name not in sources:
+            continue
+        up = sources[up_name]
+        gate = sources[gate_name]
+        if (
+            up.dtype == torch.float32
+            and gate.dtype == torch.float32
+            and up.numel() == 1
+            and gate.numel() == 1
+            and up.item() != gate.item()
+        ):
+            raise ValueError(
+                f"{root}.{expert}: W4A16 NVFP4 experts require equal gate_proj and up_proj "
+                f"weight_global_scale (got {gate.item()!r} vs {up.item()!r}); b12x W4A16 requires "
+                "one shared FC1 global scale per expert"
+            )
+
+
+def _expert_scale_vectors(
+    sources: Mapping[str, torch.Tensor],
+    layer: int,
+    ids: tuple[int, ...],
+    *,
+    prefix=None,
+    compressed: bool = False,
+):
     import torch
 
     w13, w2, a1, a2 = [], [], [], []
     root = prefix or f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+    weight_suffix = "weight_global_scale" if compressed else "weight_scale_2"
+    input_suffix = "input_global_scale" if compressed else "input_scale"
     for expert in ids:
-        prefix = f"{root}.{expert}"
+        expert_prefix = f"{root}.{expert}"
         values = {}
         for projection in ("gate_proj", "up_proj", "down_proj"):
-            for suffix in ("weight_scale_2", "input_scale"):
-                name = f"{prefix}.{projection}.{suffix}"
+            for suffix in (weight_suffix, input_suffix):
+                name = f"{expert_prefix}.{projection}.{suffix}"
                 if name not in sources:
                     raise ValueError(f"{name} is required for calibrated NVFP4 activations")
                 value = sources[name]
@@ -121,19 +164,39 @@ def _expert_scale_vectors(sources: Mapping[str, torch.Tensor], layer: int, ids: 
                 if not isfinite(scalar) or scalar <= 0:
                     raise ValueError(f"{name} must be finite and positive")
                 values[projection, suffix] = scalar
-        for suffix in ("weight_scale_2", "input_scale"):
-            if values["gate_proj", suffix] != values["up_proj", suffix]:
-                raise ValueError(f"{prefix}: gate/up {suffix} differ; fused NVFP4 requires equal scales")
-        w13.append(values["up_proj", "weight_scale_2"])
-        w2.append(values["down_proj", "weight_scale_2"])
-        a1.append(values["up_proj", "input_scale"])
-        a2.append(values["down_proj", "input_scale"])
-    vectors = (
-        torch.tensor(w13, dtype=torch.float32), torch.tensor(w2, dtype=torch.float32),
-        torch.tensor(a1, dtype=torch.float32).reciprocal(),
-        torch.tensor(a2, dtype=torch.float32).reciprocal(),
-    )
-    if any(not bool(torch.isfinite(vector).all()) for vector in vectors):
+        if compressed:
+            # Qwen routed experts use w13 layout (up_proj first, gate_proj second).
+            # compressed-tensors stores weight_global_scale as a reciprocal (448*6/amax)
+            # and input_global_scale directly as the activation quantization multiplier.
+            w13.append((1.0 / values["up_proj", weight_suffix], 1.0 / values["gate_proj", weight_suffix]))
+            w2.append(1.0 / values["down_proj", weight_suffix])
+            a1.append(min(values["up_proj", input_suffix], values["gate_proj", input_suffix]))
+            a2.append(values["down_proj", input_suffix])
+        else:
+            for suffix in (weight_suffix, input_suffix):
+                if values["gate_proj", suffix] != values["up_proj", suffix]:
+                    raise ValueError(f"{expert_prefix}: gate/up {suffix} differ; fused NVFP4 requires equal scales")
+            w13.append(values["up_proj", weight_suffix])
+            w2.append(values["down_proj", weight_suffix])
+            a1.append(values["up_proj", input_suffix])
+            a2.append(values["down_proj", input_suffix])
+    if compressed:
+        w13_tensor = torch.tensor(w13, dtype=torch.float32)
+        if bool((w13_tensor[:, 0] == w13_tensor[:, 1]).all()):
+            w13_tensor = w13_tensor[:, 0].contiguous()
+        vectors = (
+            w13_tensor,
+            torch.tensor(w2, dtype=torch.float32),
+            torch.tensor(a1, dtype=torch.float32),
+            torch.tensor(a2, dtype=torch.float32),
+        )
+    else:
+        vectors = (
+            torch.tensor(w13, dtype=torch.float32), torch.tensor(w2, dtype=torch.float32),
+            torch.tensor(a1, dtype=torch.float32).reciprocal(),
+            torch.tensor(a2, dtype=torch.float32).reciprocal(),
+        )
+    if any(not bool((torch.isfinite(vector) & (vector > 0)).all()) for vector in vectors):
         raise ValueError("expert activation reciprocal scales must remain finite in float32")
     return vectors
 
@@ -147,15 +210,27 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
+    # Class default preserved for lightweight test subclasses that bypass __init__.
+    online_mxfp8: bool = False
+
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-                 expert_scale_compression=None, **kwargs):
+                 expert_scale_compression=None, online_mxfp8=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
         self.expert_scale_compression = expert_scale_compression
+        self.online_mxfp8 = bool(online_mxfp8)
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
+
+    @cached_property
+    def quantization(self):
+        cached = getattr(self.manifest, "quantized_layers", None)
+        if cached is not None:
+            return cached
+        raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
+        return qwen38_quantized_layers(raw, self.geometry)
 
     def _selected_names(self):
         return {
@@ -163,6 +238,88 @@ class QwenWeightLoader(DirectWeightLoader):
             if tensor.component not in ("mtp", "ple_tables")
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
+
+    def _nvfp4_calibration(self, prefix):
+        entry = self.quantization[prefix]
+        if entry.get("storage") != "compressed_tensors":
+            return super()._nvfp4_calibration(prefix)
+        import torch
+
+        algorithm = entry["quant_algo"]
+        names = ("weight_global_scale", "input_global_scale") if algorithm == "NVFP4" else ("weight_global_scale",)
+        values = []
+        for name in names:
+            scalar = self._sources[f"{prefix}.{name}"]
+            if (scalar.dtype != torch.float32 or scalar.numel() != 1
+                    or not bool((torch.isfinite(scalar) & (scalar > 0)).all())):
+                raise ValueError(f"{prefix}.{name} must be a positive finite FP32 scalar")
+            values.append(float(scalar.item()))
+        return algorithm, "compressed_tensors", tuple(values)
+
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+        storages = {self.quantization[prefix].get("storage") for prefix in prefixes}
+        if storages == {None}:
+            return super()._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=columns, temporary=temporary)
+        if storages != {"compressed_tensors"}:
+            raise ValueError("fused NVFP4 projections cannot mix compressed-tensors and ModelOpt storage")
+        import torch
+        from b12x.quantization import swizzle_block_scale
+        from b12x.gemm.blockscaled import pack_weight
+        from ignition.preparation import provenance
+
+        calibration = self._nvfp4_calibration(prefixes[0])
+        if any(self._nvfp4_calibration(prefix) != calibration for prefix in prefixes[1:]):
+            raise ValueError("fused NVFP4 projections require identical weight and activation calibration")
+        parts, sources = [], []
+        for prefix, rows in zip(prefixes, row_ranges, strict=True):
+            source = self._sources[f"{prefix}.weight_packed"]
+            scale = self._sources[f"{prefix}.weight_scale"]
+            if source.ndim != 2 or source.dtype != torch.uint8:
+                raise ValueError(f"{prefix}: compressed-tensors NVFP4 weight_packed must be a packed uint8 matrix")
+            n, packed_k = source.shape
+            k = packed_k * 2
+            if (k % 16 or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
+                    or scale.shape[0] < n or scale.shape[1] < k // 16):
+                raise ValueError(f"{prefix}: compressed-tensors NVFP4 block scale geometry or dtype mismatch")
+            r0, r1 = _aligned_range(rows, n, 1)
+            c0, c1 = _aligned_range(columns, k, 16)
+            parts.append((source[r0:r1, c0 // 2:c1 // 2], scale[r0:r1, c0 // 16:c1 // 16]))
+            sources.append(dict(tensor=f"{prefix}.weight_packed", ranges=((r0, r1), (c0 // 2, c1 // 2))))
+        logical_k = parts[0][0].shape[1] * 2
+        if any(part.shape[1] * 2 != logical_k for part, _ in parts):
+            raise ValueError("packed projections must share input width")
+        stored_k = (logical_k + 127) // 128 * 128
+        total_rows = sum(part.shape[0] for part, _ in parts)
+        empty = torch.empty if temporary else persistent_empty
+        zeros = torch.zeros if temporary else persistent_zeros
+        allocate = None if temporary else persistent_empty
+        values = zeros((total_rows, stored_k // 2), dtype=torch.uint8, device=self.device)
+        scales = torch.zeros((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        offset = 0
+        for source, scale in parts:
+            end = offset + source.shape[0]
+            self._copy(values[offset:end, :logical_k // 2], source)
+            self._copy(scales[offset:end, :logical_k // 16], scale)
+            offset = end
+        raw_scalar = self._sources[f"{prefixes[0]}.weight_global_scale"]
+        inv_gain = raw_scalar.reciprocal()
+        if not bool((torch.isfinite(inv_gain) & (inv_gain > 0)).all()):
+            raise ValueError(f"{prefixes[0]}.weight_global_scale reciprocal must remain positive and finite")
+        gain = empty(raw_scalar.shape, dtype=torch.float32, device=self.device)
+        self._copy(gain, inv_gain)
+        activation_scale = None
+        if calibration[0] == "NVFP4":
+            activation = self._sources[f"{prefixes[0]}.input_global_scale"]
+            activation_scale = empty(activation.shape, dtype=activation.dtype, device=self.device)
+            self._copy(activation_scale, activation)
+        self._session.flush()
+        weight = pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="nvfp4",
+                             global_scale=gain, global_scale_kind="multiplier",
+                             activation_global_scale=activation_scale, allocate=allocate)
+        provenance.record_sources(values, sources, packing="nvfp4", statistics_domain="tensor",
+            concatenation_axis=0 if len(sources) > 1 else None,
+            packing_parameters=dict(format="nvfp4", group_size=16))
+        return replace(weight, in_features=logical_k)
 
     def load_gdn_projections(
         self, prefix: str, *, include_replicated_ba: bool = True, pack_ba: bool = False,
@@ -175,12 +332,55 @@ class QwenWeightLoader(DirectWeightLoader):
         ba_parts = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
         if (
             pack_ba
-            and (2 * (heads[1] - heads[0])) % 32 == 0
             and all(self.linear_format(part) == "mxfp8" for part in (*qkvz_parts, *ba_parts))
         ):
             return {
                 "in_proj_qkvzba": self.load_linear_group(
-                    (*qkvz_parts, *ba_parts), row_ranges=(*qkv, value, heads, heads)),
+                    (*qkvz_parts, *ba_parts),
+                    row_ranges=(*qkv, value, heads, heads),
+                    row_alignment=QKVZBA_ROW_ALIGNMENT,
+                ),
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
+        if (
+            self.online_mxfp8
+            and pack_ba
+            and all(self.linear_format(part) == "mxfp8" for part in qkvz_parts)
+            and all(self.linear_format(part) == "bfloat16" for part in ba_parts)
+        ):
+            import torch
+            from b12x.gemm.blockscaled import pack_weight
+            from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+            from ignition.preparation.persistent import persistent_cat, persistent_empty
+
+            qkvz = self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value), temporary=True)
+            ba_bf16 = self.load_linear_group(ba_parts, row_ranges=(heads, heads), temporary=True)
+            if not bool(torch.isfinite(ba_bf16).all()):
+                raise ValueError(f"{prefix}.in_proj_ba contains nonfinite BF16 weights")
+            ba_mx = quantize_mxfp8_rows_torch(ba_bf16)
+            qkvz_vals = qkvz.weight.values
+            qkvz_scales = qkvz.weight.scale_rows.view(torch.uint8).reshape(qkvz_vals.shape[0], -1)
+            ba_scales = ba_mx.scale_rows.view(torch.uint8).reshape(ba_bf16.shape[0], -1)
+            total_rows = qkvz_vals.shape[0] + ba_mx.values.shape[0]
+            pad_rows = (-total_rows) % QKVZBA_ROW_ALIGNMENT
+            if pad_rows:
+                val_pad = torch.zeros(
+                    (pad_rows, qkvz_vals.shape[1]), dtype=qkvz_vals.dtype, device=qkvz_vals.device,
+                )
+                scale_pad = torch.full(
+                    (pad_rows, qkvz_scales.shape[1]), 127, dtype=torch.uint8, device=qkvz_scales.device,
+                )
+                values = persistent_cat((qkvz_vals, ba_mx.values, val_pad), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales, scale_pad), dim=0)
+                del val_pad, scale_pad
+            else:
+                values = persistent_cat((qkvz_vals, ba_mx.values), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales), dim=0)
+            del qkvz, ba_bf16, ba_mx, qkvz_vals, qkvz_scales, ba_scales
+            packed = pack_weight(values, scales, recipe="mxfp8", allocate=persistent_empty)
+            del values, scales
+            return {
+                "in_proj_qkvzba": packed,
                 "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
             }
         result = {
@@ -209,14 +409,21 @@ class QwenWeightLoader(DirectWeightLoader):
         return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
+        from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
+        indexer_prefix = f"{prefix}.indexer.index_qk_proj"
         out = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
                 row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
-            "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
+            "indexer.index_qk_proj": (
+                quantize_bf16_linear_as_mxfp8(self.load_linear(indexer_prefix, temporary=True))
+                if self.online_mxfp8 and self.linear_format(indexer_prefix) == "bfloat16"
+                else self.load_linear(indexer_prefix)
+            ),
         }
         k_scale_name = f"{prefix}.k_proj.k_scale"
         v_scale_name = f"{prefix}.v_proj.v_scale"
@@ -252,8 +459,8 @@ class QwenWeightLoader(DirectWeightLoader):
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
         if self.force_moe_decode_a16:
-            if fmt not in ("nvfp4", "nvfp4_csf"):
-                raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")
+            if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
+                raise ValueError("force_moe_decode_a16 requires calibrated W4A4 NVFP4 routed experts")
             if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
@@ -264,14 +471,34 @@ class QwenWeightLoader(DirectWeightLoader):
             if scale_scratch is None:
                 raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
+            compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
+            if compressed and mode == "a16":
+                _require_equal_fc1_global_scales(self._sources, prefix, ids)
+            storage_options = (
+                {
+                    "weight_name": "weight_packed",
+                    "global_scale_name": "weight_global_scale",
+                    "global_scale_kind": "reciprocal",
+                    "input_scale_name": (
+                        "input_global_scale" if (mode == "a4" or self.force_moe_decode_a16) else None
+                    ),
+                }
+                if compressed
+                else {}
+            )
             return self.load_fp4_experts(
                 tuple(f"{prefix}.{expert}" for expert in ids),
                 hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
                 format=fmt, activation_mode=mode,
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
-                scale_vectors=_expert_scale_vectors(self._sources, layer, ids) if mode == "a4" or self.force_moe_decode_a16 else None,
+                scale_vectors=(
+                    _expert_scale_vectors(self._sources, layer, ids, compressed=compressed)
+                    if mode == "a4" or self.force_moe_decode_a16
+                    else None
+                ),
                 scale_compression=self.expert_scale_compression,
                 scale_scratch=scale_scratch if self.expert_scale_compression is not None else None,
+                **storage_options,
                 **activation_options)
         return self.load_nvfp4_experts(
             tuple(f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}" for expert in ids),

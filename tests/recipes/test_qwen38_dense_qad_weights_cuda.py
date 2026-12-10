@@ -15,11 +15,18 @@ from hyperflare_recipes.reference.qwen38_quant import CheckpointTensors
 pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA GPU")
 
 
+def _qad_snapshot() -> Path:
+    hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
+    snapshot = resolve("qwen3.8-27b-qad").snapshot(hub)
+    if not (snapshot / "config.json").is_file():
+        pytest.skip("requires pinned qwen3.8-27b-qad checkpoint")
+    return snapshot
+
+
 @pytest.mark.parametrize("names", [("in_proj_qkv", "in_proj_z"), ("in_proj_b", "in_proj_a"),
                                  ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")])
 def test_qad_packed_groups_preserve_serialized_rows(names):
-    hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
-    snapshot = resolve("qwen3.8-27b-qad").snapshot(hub)
+    snapshot = _qad_snapshot()
     manifest = inspect_indexed_checkpoint(snapshot)
     prefixes = tuple(f"{TEXT_PREFIX}.layers.0.linear_attn.{name}" for name in names)
     with DirectWeightLoader(manifest, "cuda:0", prefixes=prefixes) as loader:
@@ -47,8 +54,7 @@ def test_qad_combined_gdn_projection_captured_numerics(rows):
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
 
-    hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
-    snapshot = resolve("qwen3.8-27b-qad").snapshot(hub)
+    snapshot = _qad_snapshot()
     manifest = inspect_indexed_checkpoint(snapshot)
     names = tuple(f"{TEXT_PREFIX}.layers.0.linear_attn.in_proj_{part}" for part in ("qkv", "z", "b", "a"))
     with DirectWeightLoader(manifest, "cuda:0", prefixes=names) as loader:
@@ -123,8 +129,7 @@ def test_qad_gdn_output_split_reduction_live_replay(tile_k):
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession, declare
 
-    hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
-    manifest = inspect_indexed_checkpoint(resolve("qwen3.8-27b-qad").snapshot(hub))
+    manifest = inspect_indexed_checkpoint(_qad_snapshot())
     prefix = f"{TEXT_PREFIX}.layers.1.linear_attn"
     with DirectWeightLoader(manifest, "cuda:0", prefixes=(prefix,)) as loader:
         weight = loader.load_linear(prefix + ".out_proj")

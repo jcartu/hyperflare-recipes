@@ -114,9 +114,10 @@ def test_pages_take_all_remaining_supply():
     assert whole.supply_bytes - whole.page_bytes - whole.fixed_bytes < 2 * MIB
 
 
-def test_vocabulary_sampling_rejects_tp3_before_weight_loading():
-    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+def test_vocabulary_sampling_rejects_tp3_before_weight_loading(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Parameters
 
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: False))
     params = replace(RECIPE.parameters, max_concurrency=1, vocabulary_parallel_sampling=True)
     with pytest.raises(UsageError, match="no TP3 gather"):
         planning.fit(RECIPE, RECIPE.checkpoints[0], tuple(gpu(i, 95) for i in range(3)),
@@ -138,9 +139,10 @@ def test_vocabulary_sampling_rejects_unsupported_transition_storage():
         )
 
 
-def test_vocabulary_sampling_selects_tp4_and_rejects_tp3_hosts():
-    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+def test_vocabulary_sampling_selects_tp4_and_rejects_tp3_hosts(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Parameters
 
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: False))
     params = replace(RECIPE.parameters, max_concurrency=4, vocabulary_parallel_sampling=True)
     gpus = tuple(gpu(i, 140) for i in range(4))
     assert derive(model=RECIPE, gpus=gpus, parameters=params).world_size == 4
@@ -148,6 +150,23 @@ def test_vocabulary_sampling_selects_tp4_and_rejects_tp3_hosts():
         derive(model=RECIPE, gpus=gpus, selected=(0, 1, 2), parameters=params)
     with pytest.raises(CapacityError, match="needs 4"):
         derive(model=RECIPE, gpus=gpus[:3], parameters=params)
+
+
+def test_vocabulary_sampling_and_row_shard_accept_pcie_tp3_when_dcp_supports_tp3(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Parameters
+
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=4,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+    )
+    gpus = tuple(gpu(i, 140) for i in range(3))
+    plan = derive(model=RECIPE, gpus=gpus, selected=(0, 1, 2), parameters=params)
+    assert plan.world_size == 3
+    assert plan.parameters.vocabulary_parallel_sampling is True
+    assert plan.parameters.row_shard_prefill is True
 
 
 def test_vocabulary_sampling_and_row_shard_accept_sm121_tp3_hosts():

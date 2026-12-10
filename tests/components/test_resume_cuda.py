@@ -29,11 +29,12 @@ def test_resume_gathers_exact_hidden_without_consumption(rows):
     slots = torch.tensor([2, 0, 3, 1][:rows], dtype=torch.int32, device="cuda:0")
     epochs = torch.full((rows,), 7, dtype=torch.int64, device="cuda:0")
     count = torch.full((1,), rows, dtype=torch.int32, device="cuda:0")
-    operation = PreparedResumeState(state, saved, slots, epochs, count, world_size=1, state_rows=torch.arange(state.capacity, device="cuda")[:, None].expand(-1, 8).contiguous())
+    operation = PreparedResumeState(state, saved, slots, epochs, count, world_size=1, state_rows=torch.arange(state.capacity, device="cuda")[:, None].expand(-1, 8).contiguous()).functional()
+    hidden = torch.empty((rows, saved.shape[1]), dtype=torch.bfloat16, device="cuda:0")
 
     def forward():
-        operation.validation_sum.copy_(operation.validate())
-        operation.gather()
+        validation, present = operation.validate()
+        hidden.copy_(operation.gather(validation, present=present))
 
     call = compile_forward(forward)
     call()
@@ -42,7 +43,7 @@ def test_resume_gathers_exact_hidden_without_consumption(rows):
     with torch.cuda.graph(graph):
         call()
     bundle = PreparedGraphBundle(device=0, graphs={"resume": graph}, buffers={"slots": slots},
-        resources=(pool, state, slots, epochs, count, operation, call))
+        resources=(pool, state, slots, epochs, count, operation, hidden, call))
     worker = bundle.start_worker()
     try:
         for fault in (None, "pending", "empty", "stale", "duplicate"):
@@ -74,7 +75,7 @@ def test_resume_gathers_exact_hidden_without_consumption(rows):
             for row, slot in enumerate(slots.tolist()):
                 active = not (slot == 2 and fault is not None)
                 expected = saved[slot] if active else torch.zeros_like(saved[slot])
-                torch.testing.assert_close(operation.hidden[row], expected, rtol=0, atol=0)
+                torch.testing.assert_close(hidden[row], expected, rtol=0, atol=0)
             assert state.error_code[2] == (33 if fault in ("pending", "empty", "duplicate") else 0)
             assert state.pending_token[2] == (17 if fault == "pending" else -1)
     finally:

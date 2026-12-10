@@ -6,13 +6,12 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader
+from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
@@ -95,8 +94,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
         before = allocated_tensor_bytes(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
-        with loading(), ErgoWeightLoader(
+        with transient_storage_context(core_storage), ErgoWeightLoader(
             manifest, device, shard=shard, progress=progress, draft_snapshot=draft_snapshot
         ) as loader:
             config = loader.config
@@ -119,7 +117,7 @@ class ModelWeights:
         if draft_snapshot is not None:
             from .dspark_weights import DraftWeights
 
-            with loading():
+            with transient_storage_context(core_storage):
                 draft = DraftWeights.load(draft_snapshot, config, device, shard, progress=progress)
         return cls(
             config=config,

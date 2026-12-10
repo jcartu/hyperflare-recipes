@@ -75,14 +75,16 @@ def test_queued_decode_uses_pending_device_token_and_rejects_invalid_state(rank,
     metadata = Metadata.allocate(2, 2, 2, device)
     pool = SimpleNamespace(memory_capacity=torch.tensor([3, 4], device=device))
     batch = PreparedBatch(inputs, requests, metadata, mode="decode",
-                          shard=TensorParallelShard(rank, world), pool=pool)
+                          shard=TensorParallelShard(rank, world), pool=pool).functional()
 
     def step():
-        batch.begin(batch.validate() * world)
-        batch.finish()
+        validation, present = batch.validate()
+        packed = batch.begin(validation * world, present=present)
+        metadata.token_ids.copy_(packed.token_ids)
+        batch.finish(packed)
         # A deterministic device sampler supplies the next token without a host round trip.
         requests.pending_token.copy_(torch.where(requests.status == RUNNING,
-                                                 metadata.token_ids + 1, requests.pending_token))
+                                                 packed.token_ids + 1, requests.pending_token))
 
     compiled = compile_forward(step)
     compiled()

@@ -25,6 +25,8 @@ def test_target_hidden_norm_checkpoint_compiled_replay(tokens):
 
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     snapshot = resolve("qwen3.8-27b-qad").snapshot(hub)
+    if not (snapshot / "config.json").is_file():
+        pytest.skip("requires pinned qwen3.8-27b-qad checkpoint")
     manifest = inspect_indexed_checkpoint(snapshot)
     import json
     config = json.loads((snapshot / "config.json").read_text())

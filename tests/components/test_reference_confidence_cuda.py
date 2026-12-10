@@ -19,6 +19,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 @pytest.mark.parametrize("markov", [False, True])
 @torch.no_grad()
 def test_reference_confidence_and_budget_replay(markov):
+    pytest.importorskip("deepinfer")
     from deepinfer.model_executor.layers.tilelang_ops import ops
     from deepinfer.model_executor.layers.tilelang_ops.dflash import confidence_head_fused
 

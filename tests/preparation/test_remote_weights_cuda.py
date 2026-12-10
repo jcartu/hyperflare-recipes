@@ -20,8 +20,12 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.checkpoint_source import RootSource, RemoteSource, SourceServer, authenticate
 
 
-pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
-                               reason="requires an explicitly assigned CUDA device")
+pytestmark = [
+    pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                       reason="requires an explicitly assigned CUDA device"),
+    pytest.mark.skipif(not hasattr(os, "memfd_create"),
+                       reason="ignition RemoteWeightSession requires os.memfd_create"),
+]
 
 
 @torch.no_grad()

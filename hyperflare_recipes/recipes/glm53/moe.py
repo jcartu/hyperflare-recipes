@@ -92,7 +92,10 @@ class PreparedGlmMoe:
 
     def __call__(self, source, *, num_valid_tokens=None, combine_output=True):
         logits = self.router_projection(source)
-        pending = None if self.concurrent_shared is None else self.concurrent_shared.start(source)
+        pending = (
+            None if self.concurrent_shared is None
+            else self.concurrent_shared.start(source, anchors=(logits,))
+        )
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)

@@ -252,7 +252,7 @@ class SpeculativePreparation(DFlash2Preparation):
 
         super().__init__(facade, pool, requests, inputs, scratch, decoder=decoder,
             embedding=draft_embedding,
-            head=weights.tree.lm_head.weight if draft_head is None else draft_head,
+            head=weights.target_lm_head if draft_head is None else draft_head,
             page_tokens=64, completion=completion, frame=frame, sequence=sequence,
             session=session, workspace=workspaces, verification_width=verification_width,
             runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
@@ -260,7 +260,8 @@ class SpeculativePreparation(DFlash2Preparation):
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only,
             vocabulary_top_k=vocabulary_top_k, target_topk_runtime=target_topk_runtime,
-            logprob_runtime=logprob_runtime)
+            logprob_runtime=logprob_runtime,
+            head_activation_mode="a16" if draft_head is not None else "auto")
 
     def buffers(self):
         return {}

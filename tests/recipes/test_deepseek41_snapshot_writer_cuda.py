@@ -49,13 +49,14 @@ class SnapshotCase:
             snapshot_tokens=128 if fused else 0)
 
     def __call__(self):
-        self.indices()
+        indices = self.indices(self.metadata)
         if not self.fused:
             gather_rows(self.history, self.metadata.state_rows, self.cache[:, :128 * 528])
-        self.writer(self.values)
+        self.writer(self.values, indices.window_slots)
         self.observed.copy_(self.cache)
         if self.mode == "verify":
-            self.commit(self.counts)
+            self.commit(self.counts, staging=self.commit.staging,
+                        rows=self.metadata.state_rows, starts=self.metadata.starts)
         # Consumers and accepted commits must finish before private inputs are reused.
         self.values.fill_(37)
         self.cache.fill_(129)

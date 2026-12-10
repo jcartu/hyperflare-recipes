@@ -1,0 +1,564 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for fused RoCE reduce-scatter addend dispatch, priming reuse, and fallback."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hyperflare_recipes.components import collectives
+from hyperflare_recipes.components.collectives import (
+    PreparedReduceScatter,
+    ordered_reduce_scatter_addend,
+)
+from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+
+
+class _Session:
+    pass
+
+
+def _roce_runtime(*, world=2, supports_addend=True, pipe_bytes=1 << 26):
+    calls = []
+    addend_ptrs = []
+
+    if supports_addend:
+        def reduce_scatter(inp, *, out, addend=None, plan=None):
+            calls.append(("reduce_scatter", inp.clone(), None if addend is None else addend.clone(), out.shape))
+            addend_ptrs.append(None if addend is None else addend.untyped_storage().data_ptr())
+            src = inp if addend is None else inp + addend
+            out.copy_(src[: out.shape[0]])
+    else:
+        def reduce_scatter(inp, *, out, plan=None):
+            calls.append(("reduce_scatter", inp.clone(), None, out.shape))
+            addend_ptrs.append(None)
+            out.copy_(inp[: out.shape[0]])
+
+    group = object()
+    return SimpleNamespace(
+        world_size=world,
+        pipe_bytes=pipe_bytes,
+        group=group,
+        _group=group,
+        should_reduce_scatter=lambda inp: True,
+        should_gather_shards=lambda inp: True,
+        reduce_scatter=reduce_scatter,
+        calls=calls,
+        addend_ptrs=addend_ptrs,
+    )
+
+
+@pytest.fixture
+def patched_roce(monkeypatch):
+    from ignition.components import roce as roce_mod
+
+    monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", 11)
+    monkeypatch.setattr(collectives, "_roce", lambda runtime: True)
+    monkeypatch.setattr(collectives, "_dma", lambda runtime: False)
+    monkeypatch.setattr(collectives, "_island_row_shard", lambda runtime: False)
+    declared = []
+    plan = SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(collectives, "_roce_plan", lambda runtime, coordinator, surface: plan)
+    monkeypatch.setattr(collectives, "declare", lambda session, requests, **kwargs: declared.extend(requests))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1])
+    return declared, plan
+
+
+def test_roce_reduce_scatter_fuses_addend_and_shares_priming_buffer(patched_roce):
+    declared, _ = patched_roce
+    runtime = _roce_runtime(world=2, supports_addend=True)
+    session = _Session()
+    coordinator = SimpleNamespace(hosts=())
+    source_a = torch.randn((8, 64), dtype=torch.bfloat16)
+    shard_a = torch.empty((4, 64), dtype=torch.bfloat16)
+    source_b = torch.randn((4, 64), dtype=torch.bfloat16)
+    shard_b = torch.empty((2, 64), dtype=torch.bfloat16)
+
+    op_a = PreparedReduceScatter(
+        source_a, shard_a, runtime=runtime, session=session, coordinator=coordinator,
+        name="layer0.mlp_reduce", has_addend=True,
+    )
+    op_b = PreparedReduceScatter(
+        source_b, shard_b, runtime=runtime, session=session, coordinator=coordinator,
+        name="layer1.mlp_reduce", has_addend=True,
+    )
+    assert op_a.fused_addend is True
+    assert op_b.fused_addend is True
+
+    # Priming uses the session-scoped shared zero buffer rather than allocating per layer,
+    # and does not retain it in PreparedCall.owners past tuning.
+    call_a = declared[0].prepare_call(runtime)
+    call_b = declared[1].prepare_call(runtime)
+    call_a.run()
+    zero_a = runtime.calls[-1][2]
+    ptr_a = runtime.addend_ptrs[-1]
+    call_b.run()
+    zero_b = runtime.calls[-1][2]
+    ptr_b = runtime.addend_ptrs[-1]
+    assert zero_a is not None and zero_b is not None
+    assert ptr_a == ptr_b
+    assert torch.count_nonzero(zero_a) == 0
+    assert all(not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != ptr_a for owner in call_a.owners)
+    assert all(not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != ptr_b for owner in call_b.owners)
+
+    # Direct, dependency-ordered, and channel-ordered calls pass addend straight through.
+    addend = torch.randn_like(source_a)
+    dep = torch.zeros(1, dtype=torch.int32)
+    out = op_a(source_a, addend=addend)
+    torch.testing.assert_close(out, (source_a + addend)[:4], rtol=0, atol=0)
+    assert torch.equal(runtime.calls[-1][2], addend)
+
+    out_dep = op_a(source_a, addend=addend, dependencies=[dep])
+    torch.testing.assert_close(out_dep, (source_a + addend)[:4], rtol=0, atol=0)
+    assert torch.equal(runtime.calls[-1][2], addend)
+
+    channel = torch.zeros(1, dtype=torch.int32)
+    out_sync = PreparedGlmLayer._sync_reduce(op_a, source_a, channel, addend=addend)
+    torch.testing.assert_close(out_sync, (source_a + addend)[:4], rtol=0, atol=0)
+    assert torch.equal(runtime.calls[-1][2], addend)
+
+
+def test_roce_reduce_scatter_falls_back_when_runtime_lacks_addend_kwarg(patched_roce):
+    declared, _ = patched_roce
+    runtime = _roce_runtime(world=2, supports_addend=False)
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    addend = torch.randn_like(source)
+
+    op = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="layer0.mlp_reduce", has_addend=True,
+    )
+    assert op.fused_addend is False
+
+    # Priming omits addend on runtimes that do not accept it.
+    declared[0].prepare_call(runtime).run()
+    assert runtime.calls[-1][2] is None
+
+    # Direct and ordered calls fall back to source + addend before reduce_scatter.
+    out = op(source, addend=addend)
+    torch.testing.assert_close(out, (source + addend)[:4], rtol=0, atol=0)
+    assert runtime.calls[-1][2] is None
+
+    channel = torch.zeros(1, dtype=torch.int32)
+    out_sync = PreparedGlmLayer._sync_reduce(op, source, channel, addend=addend)
+    torch.testing.assert_close(out_sync, (source + addend)[:4], rtol=0, atol=0)
+    assert runtime.calls[-1][2] is None
+
+
+def test_single_rank_reduce_scatter_with_addend_adds_in_place():
+    source = torch.randn((4, 16), dtype=torch.bfloat16)
+    addend = torch.randn((4, 16), dtype=torch.bfloat16)
+    output = torch.empty_like(source)
+    op = PreparedReduceScatter(
+        source, output, runtime=None, session=None, coordinator=None, name="single", has_addend=True,
+    )
+    assert op.single is True
+    assert op.fused_addend is False
+
+    torch.testing.assert_close(op(source, addend=addend), source + addend, rtol=0, atol=0)
+
+    channel = torch.zeros(1, dtype=torch.int32)
+    output.zero_()
+    ordered_reduce_scatter_addend(source, addend, output, channel, [], op.handle)
+    torch.testing.assert_close(output, source + addend, rtol=0, atol=0)
+
+
+def test_roce_reduce_scatter_addend_ops_trace_under_fullgraph_compile(patched_roce):
+    runtime = _roce_runtime(world=2, supports_addend=True)
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    addend = torch.randn_like(source)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    op = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="layer0.mlp_reduce", has_addend=True,
+    )
+    op.functional(session=SimpleNamespace())
+    channel = torch.zeros(1, dtype=torch.int32)
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def run(x, y, tok):
+        a = op(x, addend=y)
+        b = op(x, addend=y, dependencies=[a])
+        c = PreparedGlmLayer._sync_reduce(op, x, tok, dependencies=[b], addend=y)
+        return a, b, c
+
+    a, b, c = run(source, addend, channel)
+    expected = (source + addend)[:4]
+    torch.testing.assert_close(a, expected, rtol=0, atol=0)
+    torch.testing.assert_close(b, expected, rtol=0, atol=0)
+    torch.testing.assert_close(c, expected, rtol=0, atol=0)
+
+
+def test_roce_reduce_scatter_unweakrefable_sessions_fall_back_without_aliasing_runtime(patched_roce):
+    declared, _ = patched_roce
+
+    class _SlotsOnly:
+        __slots__ = ()
+
+    class _Unhashable:
+        __hash__ = None
+
+    runtime = _roce_runtime(world=2, supports_addend=True)
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+
+    for idx, bad_session in enumerate((object(), _SlotsOnly(), _Unhashable())):
+        op = PreparedReduceScatter(
+            source, shard, runtime=runtime, session=bad_session,
+            coordinator=SimpleNamespace(hosts=()), name=f"layer{idx}.mlp_reduce", has_addend=True,
+        )
+        assert op.fused_addend is True
+        call = declared[-1].prepare_call(runtime)
+        call.run()
+        zero_buf = runtime.calls[-1][2]
+        zero_ptr = runtime.addend_ptrs[-1]
+        assert zero_buf is not None
+        assert zero_buf.shape == source.shape and zero_buf.dtype == source.dtype
+        assert torch.count_nonzero(zero_buf) == 0
+        assert all(
+            not isinstance(owner, torch.Tensor) or owner.untyped_storage().data_ptr() != zero_ptr
+            for owner in call.owners
+        )
+
+    assert runtime not in collectives._ZERO_ADDENDS
+    assert runtime not in collectives._ZERO_ADDEND_MAX
+
+
+def test_pcie_dma_reduce_scatter_keeps_fused_addend_false_and_falls_back(monkeypatch):
+    from b12x.comm import pcie as pcie_mod
+
+    dma_calls = []
+
+    class _FakeDmaRuntime:
+        world_size = 2
+        group = object()
+
+        def should_reduce_scatter(self, inp):
+            return True
+
+        def should_all_gather(self, inp):
+            return True
+
+        def reduce_scatter(self, inp, *, out, plan=None):
+            dma_calls.append(inp.clone())
+            out.copy_(inp[: out.shape[0]])
+
+    runtime = _FakeDmaRuntime()
+    declared = []
+    plan = SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(collectives, "_dma", lambda rt: rt is runtime)
+    monkeypatch.setattr(collectives, "_island_row_shard", lambda rt: False)
+    monkeypatch.setattr(collectives, "_row_shard_capacity_bytes", lambda rt: 1 << 26)
+    monkeypatch.setattr(pcie_mod, "dma_query_from_metadata", lambda rt, shape, dtype: object())
+    monkeypatch.setattr(pcie_mod, "plan", lambda query, runtime: plan)
+    monkeypatch.setattr(collectives, "declare", lambda session, requests, **kwargs: declared.extend(requests))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1])
+
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    addend = torch.randn_like(source)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    op = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="dma.mlp_reduce", has_addend=True,
+    )
+    assert op.pcie is True
+    assert op.fused_addend is False
+
+    out = op(source, addend=addend)
+    torch.testing.assert_close(out, (source + addend)[:4], rtol=0, atol=0)
+    torch.testing.assert_close(dma_calls[-1], source + addend, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("row_sharded", [True, False])
+@pytest.mark.parametrize("fused_addend", [True, False])
+@pytest.mark.parametrize("with_channel_token", [False, True])
+def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
+    monkeypatch, patched_roce, row_sharded, fused_addend, with_channel_token
+):
+    from hyperflare_recipes.components.mhc import MHCScratch
+    from hyperflare_recipes.recipes.glm53 import decoder
+    from hyperflare_recipes.recipes.glm53.weights import MoEWeights
+
+    mlp_calls = []
+    all_reduce_inits = []
+    ordered_calls = []
+
+    class _StubMHC:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x, *carry):
+            return x, x, x, x
+
+    class _StubPost:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, mlp, res, post, comb):
+            return mlp
+
+    class _StubAttn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x, metadata, **kwargs):
+            return x
+
+    class _StubGather:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x, **kwargs):
+            return torch.cat([x, x], dim=0)
+
+    class _StubAllReduce:
+        single = False
+
+        def __init__(self, source, output, **kwargs):
+            self.output = output
+            self.fused_addend = bool(kwargs.get("has_addend") and fused_addend)
+            all_reduce_inits.append((kwargs.get("name"), kwargs.get("has_addend", False)))
+
+        def __call__(self, source, output=None, *, addend=None, dependencies=()):
+            ordered_calls.append(("all_reduce", addend is not None))
+            return source if addend is None else (source + addend)
+
+    class _StubGlmMoe:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x, *, num_valid_tokens=None, combine_output=True):
+            mlp_calls.append((num_valid_tokens, combine_output))
+            routed = x * 2
+            shared = x * 3
+            if not combine_output:
+                return routed, shared
+            return routed + shared
+
+    real_ordered_rs = decoder.ordered_reduce_scatter
+    real_ordered_rs_addend = decoder.ordered_reduce_scatter_addend
+
+    def _spy_ordered_rs(*args):
+        ordered_calls.append(("ordered_reduce_scatter", False))
+        return real_ordered_rs(*args)
+
+    def _spy_ordered_rs_addend(*args):
+        ordered_calls.append(("ordered_reduce_scatter_addend", True))
+        return real_ordered_rs_addend(*args)
+
+    monkeypatch.setattr(decoder, "_install_mhc", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "PreparedMHC", _StubMHC)
+    monkeypatch.setattr(decoder, "PreparedMHCPost", _StubPost)
+    monkeypatch.setattr(decoder, "PreparedGlmMLA", _StubAttn)
+    monkeypatch.setattr(decoder, "PreparedGatherShards", _StubGather)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", _StubAllReduce)
+    monkeypatch.setattr(decoder, "PreparedGlmMoe", _StubGlmMoe)
+    monkeypatch.setattr(decoder, "ordered_reduce_scatter", _spy_ordered_rs)
+    monkeypatch.setattr(decoder, "ordered_reduce_scatter_addend", _spy_ordered_rs_addend)
+
+    runtime = _roce_runtime(world=2, supports_addend=fused_addend)
+    rows = 4
+    tokens = 8 if row_sharded else 4
+    hidden = 4096
+    hc_attn = MHCScratch.allocate(rows, hidden, "cpu")
+    hc_mlp = MHCScratch.allocate(rows, hidden, "cpu")
+    layer_scratch = SimpleNamespace(
+        attention_hc=hc_attn,
+        mlp_hc=hc_mlp,
+        attention=SimpleNamespace(output=torch.zeros((tokens, hidden), dtype=torch.bfloat16)),
+        mlp=SimpleNamespace(output=torch.zeros((tokens, hidden), dtype=torch.bfloat16)),
+        attention_output=torch.zeros((rows, hidden), dtype=torch.bfloat16),
+        mlp_output=torch.zeros((rows, hidden), dtype=torch.bfloat16),
+    )
+    module = SimpleNamespace(
+        block_type="indexed_attention",
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(),
+        attn_hc=SimpleNamespace(input_norm=SimpleNamespace(eps=1e-6), hc_eps=1e-6, hc_sinkhorn_iters=20),
+        input_layernorm=SimpleNamespace(variance_epsilon=1e-6),
+        ffn_hc=SimpleNamespace(),
+        post_attention_layernorm=SimpleNamespace(),
+    )
+    mlp_weights = MoEWeights(
+        router=None, correction=None, shared=None, experts=None, experts_a4_prefill=False,
+    )
+    gathered_input = torch.zeros((tokens, hidden), dtype=torch.bfloat16) if row_sharded else None
+    valid_tokens = torch.tensor([3], dtype=torch.int32)
+    source = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    output = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    layer = decoder.PreparedGlmLayer(
+        module, SimpleNamespace(), mlp_weights, SimpleNamespace(),
+        source, output, layer_scratch,
+        None, None,
+        mode="prefill", runtime=runtime, coordinator=SimpleNamespace(hosts=()), session=_Session(),
+        name="layer0", workspace=SimpleNamespace(overlap=False),
+        gathered_input=gathered_input,
+        num_valid_tokens=valid_tokens,
+    )
+
+    if row_sharded:
+        assert isinstance(layer.mlp_reduce, PreparedReduceScatter)
+        assert layer.mlp_reduce.fused_addend is fused_addend
+    else:
+        mlp_inits = [entry for entry in all_reduce_inits if "mlp_" in entry[0]]
+        assert mlp_inits == [("layer0.mlp_reduce", True)]
+
+    x = torch.ones((rows, hidden), dtype=torch.bfloat16)
+    channel_token = torch.zeros(1, dtype=torch.int32) if with_channel_token else None
+    out, _ = layer(x, metadata=None, channel_token=channel_token, num_valid_tokens=valid_tokens)
+    torch.testing.assert_close(out, torch.full((rows, hidden), 5.0, dtype=torch.bfloat16), rtol=0, atol=0)
+
+    expected_nvt = None if row_sharded else valid_tokens
+    assert mlp_calls == [(expected_nvt, not fused_addend)]
+    if row_sharded:
+        # Runtime received addend iff fused_addend is enabled.
+        assert (runtime.calls[-1][2] is not None) is fused_addend
+        if with_channel_token:
+            expected_op = "ordered_reduce_scatter_addend" if fused_addend else "ordered_reduce_scatter"
+            assert ordered_calls[-1] == (expected_op, fused_addend)
+        else:
+            assert ordered_calls == []
+    else:
+        assert ordered_calls[-1] == ("all_reduce", fused_addend)
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_fused"),
+    [
+        ("ring_rs_unfused", False),
+        ("ring_rs_kwonly_operation", False),
+        ("ring_rs_legacy_sig", False),
+        ("ring_rs_below_threshold", True),
+    ],
+)
+def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect_fused):
+    declared, _ = patched_roce
+    runtime = _roce_runtime(world=2, supports_addend=True)
+    if case == "ring_rs_unfused":
+        runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": operation == "ring_rs" and nbytes >= 1024
+    elif case == "ring_rs_kwonly_operation":
+        def _kwonly_uses_ring_rs(nbytes, *, operation="ring_rs"):
+            return operation == "ring_rs" and nbytes >= 1024
+
+        runtime._uses_ring_rs_ag = _kwonly_uses_ring_rs
+    elif case == "ring_rs_legacy_sig":
+        runtime._uses_ring_rs_ag = lambda nbytes: nbytes >= 1024
+    elif case == "ring_rs_below_threshold":
+        runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": nbytes >= 1 << 20
+
+    session = _Session()
+    source = torch.randn((8, 64), dtype=torch.bfloat16)  # 1024 bytes
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    addend = torch.randn_like(source)
+    op = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=session,
+        coordinator=SimpleNamespace(hosts=()), name=f"gate.{case}", has_addend=True,
+    )
+    assert op.fused_addend is expect_fused
+
+    declared[-1].prepare_call(runtime).run()
+    assert (runtime.calls[-1][2] is not None) is expect_fused
+    assert (session in collectives._ZERO_ADDENDS) is expect_fused
+
+    out = op(source, addend=addend)
+    torch.testing.assert_close(out, (source + addend)[:4], rtol=0, atol=0)
+    assert (runtime.calls[-1][2] is not None) is expect_fused
+
+
+@pytest.mark.parametrize(
+    ("world_size", "ring", "ring_open", "ring_rs_ag", "shape", "expect_fused"),
+    [
+        # 2-node direct: fused scatter-gather for all shapes
+        (2, False, False, False, (256, 4096), True),
+        (2, False, False, False, (4096, 4096), True),
+        # 3-node open ring: fused scatter-gather
+        (3, False, True, False, (3072, 4096), True),
+        # 4-node closed ring: below 4 MiB threshold uses fused scatter-gather; >= 4 MiB uses unfused ring_rs
+        (4, True, False, True, (256, 4096), True),
+        (4, True, False, True, (1024, 4096), False),
+        (4, True, False, True, (4096, 4096), False),
+    ],
+)
+def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
+    world_size, ring, ring_open, ring_rs_ag, shape, expect_fused
+):
+    from ignition.components.roce import _preparation as roce_prep
+    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
+
+    runtime = object.__new__(RoceOneshotAllReduce)
+    runtime.world_size = world_size
+    runtime.ring = ring
+    runtime.ring_open = ring_open
+    runtime.ring_rs_ag = ring_rs_ag
+    runtime._ring_rs_min_bytes = 4 << 20
+    runtime._ring_ag_min_bytes = 4 << 20
+
+    source = torch.empty(shape, dtype=torch.bfloat16)
+    assert collectives._accepts_keyword(RoceOneshotAllReduce.reduce_scatter, "addend") is True
+    assert collectives._accepts_keyword(roce_prep._PreparedRoce.reduce_scatter, "addend") is True
+    assert collectives._roce_supports_reduce_scatter_addend(runtime, source) is expect_fused
+
+
+def test_reduce_scatter_addend_defensive_guards(patched_roce):
+    runtime = _roce_runtime(world=2, supports_addend=False)
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    op = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="guard.rs", has_addend=True,
+    )
+    assert op.fused_addend is False
+
+    # Direct misuse of ordered_reduce_scatter_addend on an unfused multi-rank op fails fast.
+    channel = torch.zeros(1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="fused_addend"):
+        ordered_reduce_scatter_addend(source, torch.randn_like(source), shard, channel, [], op.handle)
+
+    # Geometry/contiguity mismatches fail fast at trace/call time.
+    with pytest.raises(ValueError, match="contiguous"):
+        op(source, addend=torch.randn((4, 64), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="contiguous"):
+        op(source, addend=torch.randn((8, 64), dtype=torch.float32))
+    with pytest.raises(ValueError, match="contiguous"):
+        op(source, addend=torch.randn((8, 128), dtype=torch.bfloat16)[:, ::2])
+
+
+def test_shared_zero_addend_releases_via_session_finalizer_before_session_gc(patched_roce):
+    declared, _ = patched_roce
+    runtime = _roce_runtime(world=2, supports_addend=True)
+
+    class _SessionWithFinalizers:
+        def __init__(self):
+            self.finalizers = []
+
+        def register_finalizer(self, callback):
+            self.finalizers.append(callback)
+
+    session = _SessionWithFinalizers()
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    PreparedReduceScatter(
+        source, shard, runtime=runtime, session=session,
+        coordinator=SimpleNamespace(hosts=()), name="layer0.mlp_reduce", has_addend=True,
+    )
+    PreparedReduceScatter(
+        source, shard, runtime=runtime, session=session,
+        coordinator=SimpleNamespace(hosts=()), name="layer1.mlp_reduce", has_addend=True,
+    )
+    # Exactly one cleanup finalizer registered per session.
+    assert len(session.finalizers) == 1
+
+    declared[-1].prepare_call(runtime).run()
+    assert session in collectives._ZERO_ADDENDS
+    assert session in collectives._ZERO_ADDEND_MAX
+
+    # Running session finalizers drops shared priming storage while the session is still live.
+    session.finalizers[0]()
+    assert session not in collectives._ZERO_ADDENDS
+    assert session not in collectives._ZERO_ADDEND_MAX

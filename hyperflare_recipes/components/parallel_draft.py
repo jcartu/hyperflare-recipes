@@ -4,6 +4,7 @@
 
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 
@@ -15,8 +16,10 @@ from .draft_sampling import (
     DRAFT_CANDIDATES,
     PreparedDraftBlockBroadcast,
     PreparedDraftDistribution,
+    can_fused_lattice_draft_walk,
     can_fused_selector_draft_walk,
     can_prepare_fused_selector_walk,
+    fused_lattice_draft_walk,
     fused_selector_draft_walk,
 )
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
@@ -41,6 +44,133 @@ def _draft_accepts_param(draft_factory, param_name: str) -> bool:
         return param_name in inspect.signature(draft_factory).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _draft_survival_table(
+    confidence: torch.Tensor | None,
+    *,
+    batch: int,
+    max_depth: int | None = None,
+) -> torch.Tensor | None:
+    if confidence is None or confidence.ndim != 2 or confidence.shape[0] != batch:
+        return None
+    conf = confidence if max_depth is None else confidence[:, :max_depth]
+    ones = torch.ones((batch, 1), dtype=torch.float32, device=confidence.device)
+    cum = torch.cumprod(conf.float().clamp(0.0, 1.0), dim=1)
+    return torch.cat((ones, 0.75 + 0.25 * cum), dim=1)
+
+
+def align_proposal_draft_surv(
+    confidence: torch.Tensor | None,
+    *,
+    batch: int,
+    width: int,
+    active: torch.Tensor | None = None,
+    query_lengths: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Build per-token confidence-prioritized survival weights for propose()-stage early prefetch.
+
+    Every admitted token executes in MoE verification (cannot be starved below threshold without
+    causing a synchronous demand stall), so admitted positions receive ``0.75 + 0.25 * cum_conf``
+    (exact ``1.0`` at position 0, priority-ordered by live draft confidence across draft depths)
+    while inactive or unadmitted positions receive ``0.0``.
+    """
+    if width <= 1 or batch * width > 8:
+        return None
+    weights = _draft_survival_table(confidence, batch=batch, max_depth=width - 1)
+    if weights is None:
+        return None
+    if weights.shape[1] < width:
+        weights = torch.nn.functional.pad(weights, (0, width - weights.shape[1]), value=0.0)
+    if active is not None:
+        weights = torch.where(active[:, None], weights, weights.new_zeros(()))
+    if query_lengths is not None:
+        cols = torch.arange(width, device=weights.device, dtype=torch.int64)[None, :]
+        admitted_col = cols < query_lengths[:batch].to(torch.int64)[:, None]
+        weights = torch.where(admitted_col, weights, weights.new_zeros(()))
+    return weights.reshape(batch * width).contiguous()
+
+
+def gather_packed_draft_surv(
+    confidence: torch.Tensor | None,
+    metadata: Metadata,
+    *,
+    batch: int,
+) -> torch.Tensor | None:
+    """Gather packed per-token confidence-prioritized survival weights aligned with ``metadata``."""
+    t_pack = int(metadata.positions.shape[0])
+    if t_pack <= 0 or t_pack > 8:
+        return None
+    surv_table = _draft_survival_table(confidence, batch=batch)
+    if surv_table is None:
+        return None
+    req = metadata.requests.long().clamp(0, batch - 1)
+    col = (
+        torch.arange(t_pack, device=surv_table.device, dtype=torch.int64)
+        - metadata.query_start_loc[req].long()
+    ).clamp(0, surv_table.shape[1] - 1)
+    gathered = surv_table[req, col]
+    valid = metadata.positions >= 0
+    return torch.where(valid, gathered, gathered.new_zeros(())).contiguous()
+
+
+def _head_hidden_3d(
+    features: Mapping[str, torch.Tensor] | None,
+    *,
+    batch: int,
+) -> torch.Tensor | None:
+    if not isinstance(features, Mapping):
+        return None
+    hh = features.get("head_hidden")
+    if hh is None:
+        return None
+    if hh.ndim == 2:
+        if hh.shape[0] % batch != 0:
+            return None
+        return hh.view(batch, -1, hh.shape[-1])
+    if hh.ndim == 3 and hh.shape[0] == batch:
+        return hh
+    return None
+
+
+def align_proposal_draft_ctx(
+    features: Mapping[str, torch.Tensor] | None,
+    *,
+    batch: int,
+    width: int,
+    logit_offset: int,
+    active: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Align proposal ``head_hidden`` to dense ``(batch * width, hidden)`` verification columns."""
+    hh = _head_hidden_3d(features, batch=batch)
+    if hh is None:
+        return None
+    cols = torch.arange(width, device=hh.device, dtype=torch.int64)
+    src_col = (cols - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
+    aligned = hh[:, src_col]
+    if active is not None:
+        aligned = torch.where(active[:, None, None], aligned, aligned.new_zeros(()))
+    return aligned.reshape(batch * width, hh.shape[-1]).contiguous()
+
+
+def gather_packed_draft_ctx(
+    features: Mapping[str, torch.Tensor] | None,
+    metadata: Metadata,
+    *,
+    batch: int,
+    logit_offset: int,
+) -> torch.Tensor | None:
+    """Gather packed verification draft context rows aligned with ``metadata``."""
+    hh = _head_hidden_3d(features, batch=batch)
+    if hh is None:
+        return None
+    t_pack = int(metadata.positions.shape[0])
+    req = metadata.requests.long()
+    col = torch.arange(t_pack, device=hh.device, dtype=torch.int64) - metadata.query_start_loc[req].long()
+    src_col = (col - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
+    gathered = hh[req, src_col]
+    valid = metadata.positions >= 0
+    return torch.where(valid[:, None], gathered, gathered.new_zeros(()))
 
 
 def prepare_sampling_broadcasts(proposals, verification, *, collectives, session, name, result_runtime=None):
@@ -70,6 +200,7 @@ class DraftProposalState:
     confidence: torch.Tensor | None = None
     support_ids: torch.Tensor | None = None
     support_probabilities: torch.Tensor | None = None
+    early_embed_prefetched: bool = False
 
 
 class PreparedParallelDraftRound:
@@ -607,6 +738,98 @@ class PreparedParallelDraftRound:
         self.decoder.release_outputs()
         self._release_examples()
 
+    @property
+    def _early_embed_prefetcher(self):
+        if self.width <= 1 or self.batch * self.width > 8:
+            return None
+        decoder = getattr(self, "decoder", None)
+        if decoder is not None:
+            if getattr(decoder, "supports_early_embed_prefetch", False) and callable(
+                getattr(decoder, "prefetch_early_from_draft", None)
+            ):
+                accepts_surv = bool(getattr(decoder, "accepts_draft_surv", False))
+                return lambda cands, ctx, surv: bool(
+                    decoder.prefetch_early_from_draft(
+                        cands,
+                        ctx,
+                        spec_width=self.width,
+                        **({"draft_surv": surv} if accepts_surv and surv is not None else {}),
+                    )
+                )
+            return None
+        if not getattr(self, "proposal_only", False):
+            return None
+        owner = getattr(self, "owner", None)
+        weights = getattr(owner, "target_weights", None) or getattr(owner, "weights", None)
+        if weights is None:
+            return None
+        emb_weight = getattr(weights, "embedding", None)
+        if not isinstance(emb_weight, torch.Tensor):
+            emb_weight = getattr(getattr(getattr(weights, "tree", None), "embed_tokens", None), "weight", None)
+        if not isinstance(emb_weight, torch.Tensor):
+            return None
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        rt = TieredMoeRuntime.from_weights(weights)
+        if rt is not None and getattr(rt, "supports_early_embed_prefetch", False):
+            return lambda cands, ctx, surv: bool(
+                rt.prefetch_early_from_tokens(
+                    cands,
+                    emb_weight,
+                    draft_ctx=ctx,
+                    spec_width=self.width,
+                    **({"draft_surv": surv} if surv is not None else {}),
+                )
+            )
+        return None
+
+    def _maybe_early_embed_prefetch(
+        self,
+        candidates: torch.Tensor,
+        features: Mapping[str, torch.Tensor] | None,
+        *,
+        active: torch.Tensor | None = None,
+        confidence: torch.Tensor | None = None,
+        query_lengths: torch.Tensor | None = None,
+    ) -> bool:
+        prefetcher = self._early_embed_prefetcher
+        if features is None or prefetcher is None:
+            return False
+        ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else self.owner.logit_offset
+        ctx_aligned = align_proposal_draft_ctx(
+            features,
+            batch=self.batch,
+            width=self.width,
+            logit_offset=ctx_offset,
+            active=active,
+        )
+        if ctx_aligned is None:
+            return False
+        surv_aligned = align_proposal_draft_surv(
+            confidence,
+            batch=self.batch,
+            width=self.width,
+            active=active,
+            query_lengths=query_lengths,
+        )
+        return prefetcher(candidates, ctx_aligned, surv_aligned)
+
+    def run_deferred_early_embed_prefetch(
+        self,
+        proposal: DraftProposalState,
+        *,
+        confidence: torch.Tensor | None = None,
+        query_lengths: torch.Tensor | None = None,
+    ) -> bool:
+        """Run deferred early ``embed_prefetch`` once live draft confidence & admitted lengths are known."""
+        return self._maybe_early_embed_prefetch(
+            proposal.candidates,
+            proposal.features,
+            active=proposal.active,
+            confidence=confidence,
+            query_lengths=query_lengths,
+        )
+
     def _round(self):
         probabilities = (
             None
@@ -640,7 +863,7 @@ class PreparedParallelDraftRound:
             values[f"commit.{field}"] = getattr(committed, field)
         return values
 
-    def propose(self, advance_rng=True, allowed=None, *, probabilities):
+    def propose(self, advance_rng=True, allowed=None, *, probabilities, defer_early_embed_prefetch=False):
         if not self.generate_proposals:
             raise RuntimeError("verification-only preparation cannot generate proposals")
         o, b, w = self.owner, self.batch, self.width
@@ -854,6 +1077,14 @@ class PreparedParallelDraftRound:
                 and unary is not None and shortlist_ids is not None and selector_features is not None
                 and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
             )
+            fused_lattice = (
+                not fused_walk and block_state is not None and bool(proposals) and self.markov is None
+                and self.shortlisted_selector is not None
+                and shortlist_ids is not None
+                and isinstance(selector_features, tuple) and len(selector_features) == 3
+                and isinstance(selector_features[0], torch.Tensor) and selector_features[0].ndim == 4
+                and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
+            )
             if fused_walk:
                 sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
                 step_features = None if selector_features is None else selector_features[:, sl]
@@ -872,8 +1103,20 @@ class PreparedParallelDraftRound:
                 )
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
+            if fused_lattice:
+                sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
+                step_scores = selector_features[0]
+                step_ids = shortlist_ids[:, sl]
+                lattice_args = (
+                    step_scores, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+                fused_lattice = can_fused_lattice_draft_walk(*lattice_args)
             if fused_walk:
                 fused_selector_draft_walk(*walk_args, **walk_kwargs)
+            elif fused_lattice:
+                fused_lattice_draft_walk(*lattice_args)
             else:
                 for i, sampler in enumerate(proposals):
                     position = i + o.logit_offset
@@ -924,7 +1167,14 @@ class PreparedParallelDraftRound:
                     )
                     if sparse_support is not None:
                         draft_support_ids, draft_support_probs = sparse_support
-        if advance_rng and self.draft is not None and seams is not None and b <= 64 and o.requests.capacity <= 64:
+        fused_commit = (
+            advance_rng
+            and self.draft is not None
+            and seams is not None
+            and b <= 64
+            and o.requests.capacity <= 64
+        )
+        if fused_commit:
             seams.launch_fused_commit_draft_rng_pdl(
                 o.inputs.row_slot_ids[:b].contiguous(),
                 active.contiguous(),
@@ -936,15 +1186,20 @@ class PreparedParallelDraftRound:
                 candidates,
                 int(w - 1),
             )
-            proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-                offsets, draft_tile_masses, confidence=draft_confidence,
-                support_ids=draft_support_ids, support_probabilities=draft_support_probs)
-            return proposal
-        candidates[:, 1:].copy_(drafts)
-        proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
+        else:
+            candidates[:, 1:].copy_(drafts)
+        early_embed_prefetched = (
+            False
+            if defer_early_embed_prefetch
+            else self._maybe_early_embed_prefetch(candidates, features, active=active, confidence=draft_confidence)
+        )
+        proposal = DraftProposalState(
+            before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
             offsets, draft_tile_masses, confidence=draft_confidence,
-            support_ids=draft_support_ids, support_probabilities=draft_support_probs)
-        if advance_rng and self.draft is not None:
+            support_ids=draft_support_ids, support_probabilities=draft_support_probs,
+            early_embed_prefetched=early_embed_prefetched,
+        )
+        if advance_rng and self.draft is not None and not fused_commit:
             self.commit_draft_rng(proposal=proposal)
         return proposal
 
@@ -987,7 +1242,31 @@ class PreparedParallelDraftRound:
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None))
-        hidden, logits, auxiliary, records = self.decoder(metadata)
+        if getattr(self.decoder, "accepts_draft_ctx", False):
+            ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
+            draft_ctx = gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
+        else:
+            draft_ctx = None
+        draft_surv = (
+            gather_packed_draft_surv(proposal.confidence, metadata, batch=b)
+            if getattr(self.decoder, "accepts_draft_surv", False)
+            else None
+        )
+        skip_embed_prefetch = (
+            bool(proposal.early_embed_prefetched)
+            and bool(getattr(self.decoder, "supports_early_embed_prefetch", False))
+        )
+        decoder_kw = {}
+        if draft_ctx is not None:
+            decoder_kw["draft_ctx"] = draft_ctx
+        if draft_surv is not None:
+            decoder_kw["draft_surv"] = draft_surv
+        if skip_embed_prefetch:
+            decoder_kw["skip_embed_prefetch"] = True
+        if decoder_kw:
+            hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
+        else:
+            hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
         if getattr(self, "overlap_context", False):

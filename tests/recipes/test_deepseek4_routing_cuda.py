@@ -29,7 +29,8 @@ def test_mixed_routing_matches_separate_text_and_image_selection(rows, token_rou
     logits = torch.randn((rows, 256), device=device)
     logits[0].zero_()
     metadata = SimpleNamespace(token_ids=torch.zeros(rows, device=device, dtype=torch.int64),
-                               positions=torch.arange(rows, device=device))
+                               positions=torch.arange(rows, device=device),
+                               live_counts=torch.zeros(2, device=device, dtype=torch.int32))
     weights = SimpleNamespace(correction=torch.randn(256, device=device) * .1,
         vision_correction=torch.randn(256, device=device) * .1,
         token_experts=((torch.arange(129280, device=device)[:, None]
@@ -41,7 +42,7 @@ def test_mixed_routing_matches_separate_text_and_image_selection(rows, token_rou
         routing = PreparedRouting(weights, SimpleNamespace(router_logits=logits, router=actual),
             metadata, mode="prefill", session=session, name="mixed")
         options = dict(session=session, score_func="sqrtsoftplus", renormalize=True,
-                       routed_scaling_factor=1.5)
+                       routed_scaling_factor=1.5, num_valid_tokens=metadata.live_counts[:1])
         reference_text = (None if token_routes else PreparedRouter(logits, text, name="text",
                           correction_bias=weights.correction, **options))
         reference_image = PreparedRouter(logits, image, name="image",
@@ -83,6 +84,7 @@ def test_mixed_routing_matches_separate_text_and_image_selection(rows, token_rou
                 metadata.token_ids[:images].add_(129280)
                 metadata.positions.fill_(-1)
                 metadata.positions[:valid].copy_(torch.arange(valid, device=device))
+                metadata.live_counts[0] = valid
                 logits.mul_(-.75)
                 torch.cuda.synchronize()
                 before = torch.cuda.memory_stats()

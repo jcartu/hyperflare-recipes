@@ -20,7 +20,10 @@ def test_qad_proposal_head_captured_arithmetic(format):
     from ignition.preparation.tuning import RecordedPreparationSession
     from hyperflare_recipes.recipes import resolve
 
-    snapshot = resolve("qwen3.8-27b-qad").snapshot(Path.home() / ".cache/huggingface/hub")
+    hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
+    snapshot = resolve("qwen3.8-27b-qad").snapshot(hub)
+    if not (snapshot / "config.json").is_file():
+        pytest.skip("requires pinned qwen3.8-27b-qad checkpoint")
     with DirectWeightLoader(inspect_indexed_checkpoint(snapshot), "cuda:0", prefixes=("lm_head.",)) as loader:
         target = loader.load_tensor("lm_head.weight")
     assert target.dtype == torch.bfloat16

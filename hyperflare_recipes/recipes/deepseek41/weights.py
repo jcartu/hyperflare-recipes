@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
+from functools import partial
 
 import torch
 
@@ -30,6 +31,8 @@ from ignition.preparation.rebuild_manifest import (
     partition_dim1,
     weight_container,
 )
+
+_UNSET = object()
 
 
 @weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
@@ -120,7 +123,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -130,7 +133,8 @@ class ModelWeights:
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
-                                 lcm_shards=lcm_shards) as loader:
+                                 lcm_shards=lcm_shards,
+                                 trellismx_source=trellismx_source) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -175,11 +179,17 @@ class ModelWeights:
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False, lcm_shards=None):
+                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
+        if trellismx_source is _UNSET:
+            from .trellismx import resolve_trellismx_source
+
+            self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        else:
+            self.trellismx_source = trellismx_source
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.lcm_shards = lcm_shards
@@ -192,8 +202,25 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.shard = shard
         self._expert_scale_scratch = {}
 
-    def load_experts(self, prefixes, interval, *, scale_compression=...):
+    def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
+        if not draft and self.trellismx_source is not None:
+            if layer is None:
+                raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
+            from .trellismx import load_ds41_trellis_experts
+
+            return load_ds41_trellis_experts(
+                self.trellismx_source,
+                layer=layer,
+                rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                hidden_size=text["hidden_size"],
+                global_intermediate_size=text["moe_intermediate_size"],
+                num_experts=text["n_routed_experts"],
+                top_k=text["num_experts_per_tok"],
+                swiglu_limit=text["swiglu_limit"],
+                device=self.device,
+            )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
@@ -216,7 +243,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
                     or name.startswith(("vision.", "aligner.", "image_"))
                     or name in ("embed.weight", "norm.weight", "head.weight"))
-                and ".engram.embed." not in name}
+                and ".engram.embed." not in name
+                and not (self.trellismx_source is not None
+                         and name.startswith("layers.") and ".ffn.experts." in name)}
 
     def load_replicated_attention(self, layer):
         text = self.config.text
@@ -262,22 +291,37 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
-            expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
-            experts = self.tiered_packer.load_or_ingest(
-                layer,
-                lambda: self.load_experts(
-                    expert_prefixes,
-                    interval,
-                    scale_compression=None,
-                ),
-                device=self.device,
-                logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
-            )
+            if self.trellismx_source is not None:
+                from .trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
+
+                experts = self.tiered_packer.ingest_trellismx_layer(
+                    layer,
+                    partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
+                    global_intermediate_size=text["moe_intermediate_size"],
+                    swiglu_limit=text["swiglu_limit"],
+                    device=self.device,
+                    manifest_sha256=self.trellismx_source.manifest_sha256,
+                    options=ds41_inline_csf_options(),
+                )
+            else:
+                expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
+                experts = self.tiered_packer.load_or_ingest(
+                    layer,
+                    lambda: self.load_experts(
+                        expert_prefixes,
+                        interval,
+                        scale_compression=None,
+                    ),
+                    device=self.device,
+                    logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
+                )
         else:
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
                 scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                layer=layer,
+                draft=draft,
             )
         shared_down = (
             self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
@@ -498,10 +542,13 @@ def _annotate_mxfp8_dim1(
         else:
             annotate_partition(scale_rows, Opaque())
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+    # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
+    # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
+    # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
     m_tiles = int(scale_mma.shape[2])
     if (
         is_unpadded
-        and k_local % 128 == 0
+        and k_local % (128 * count) == 0
         and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
     ):
         annotate_partition(
@@ -543,7 +590,7 @@ def _annotate_mxfp8_dual_half(
             annotate_partition(scale_rows, Opaque())
     if (
         unpadded
-        and local_intermediate % 128 == 0
+        and local_intermediate % (128 * count) == 0
         and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
     ):
         annotate_partition(scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2))
@@ -551,6 +598,132 @@ def _annotate_mxfp8_dual_half(
         annotate_partition(scale_mma, Opaque())
     if values_tiled is not None:
         annotate_partition(values_tiled, Opaque())
+
+
+_TRELLISMX_OPAQUE_ATTRS = (
+    "w13_sfb",
+    "w2_sfb",
+    "w13_scale_mx",
+    "w2_scale_mx",
+    "scale_component_packed",
+    "w13_stream",
+    "w2_stream",
+    "w13_dummy",
+    "w2_dummy",
+    "w13_expert_base",
+    "w2_expert_base",
+    "w13_expert_base_upload",
+    "w1_fp4",
+    "w2_fp4",
+    "w1_blockscale",
+    "w2_blockscale",
+)
+_TRELLISMX_REPLICATED_ATTRS = (
+    "ones",
+    "expert_rate",
+    "expert_rate_u8",
+    "expert_slot_u16",
+    "sentinel",
+    "zero_lut",
+    "zero_rotation",
+    "gate_suh",
+    "up_suh",
+    "down_svh",
+    "gate_up_suh",
+    "gate_up_suh_fp16",
+    "down_svh_fp16",
+    "coupled_sign_draw_u8",
+    "a1_gscale",
+    "w1_alphas",
+    "a2_gscale",
+    "w2_alphas",
+)
+
+
+def _is_resident_trellismx_experts(experts) -> bool:
+    if getattr(experts, "_trellismx_p8_runtime", None) is not None:
+        return True
+    from .trellismx import has_trellismx_p8_attachment
+
+    return has_trellismx_p8_attachment(experts)
+
+
+def _annotate_trellismx_experts(
+    experts,
+    *,
+    lcm_shards: int,
+    shard_indices: tuple[int, ...],
+    num_experts: int,
+    local_intermediate: int,
+    unpadded_intermediate: bool,
+) -> None:
+    """Attach LCM shard partition descriptors to resident or offloaded TrellisMX P8 experts."""
+    opaque = Opaque()
+    replicated = Replicated()
+    _annotate_tree(experts, opaque)
+
+    components: list[object] = [experts]
+    impl = getattr(experts, "_impl", None)
+    if impl is not None:
+        components.append(impl)
+    for attr in ("p8_runtime", "_trellismx_p8_runtime"):
+        rt = getattr(experts, attr, None)
+        if rt is not None:
+            components.append(rt)
+    try:
+        from b12x.moe.fused_moe.trellismx_p8 import _record, trellismx_p8_attachment
+    except ImportError:
+        trellismx_p8_attachment = None
+        _record = None
+    if trellismx_p8_attachment is not None:
+        att = trellismx_p8_attachment(experts)
+        if att is not None and getattr(att, "runtime", None) is not None:
+            components.append(att.runtime)
+    if _record is not None:
+        try:
+            rec = _record(experts)
+        except Exception:
+            rec = None
+        if rec is not None:
+            components.append(rec)
+
+    count = len(shard_indices)
+    seen_ids: set[int] = set()
+    for comp in components:
+        if id(comp) in seen_ids:
+            continue
+        seen_ids.add(id(comp))
+        for attr in _TRELLISMX_OPAQUE_ATTRS:
+            tensor = getattr(comp, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                annotate_partition(tensor, opaque)
+        for payload_attr in ("w13_csf_payload", "w2_csf_payload"):
+            payload = getattr(comp, payload_attr, None)
+            storage = getattr(payload, "storage", None)
+            if isinstance(storage, torch.Tensor):
+                annotate_partition(storage, opaque)
+        for attr in _TRELLISMX_REPLICATED_ATTRS:
+            tensor = getattr(comp, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                annotate_partition(tensor, replicated)
+        inter = getattr(comp, "intermediate_scales_fp16", None)
+        if isinstance(inter, torch.Tensor):
+            valid_shape = tuple(inter.shape) in (
+                (num_experts, 3 * local_intermediate),
+                (num_experts, 3, local_intermediate),
+            )
+            if (
+                unpadded_intermediate
+                and valid_shape
+                and inter.is_contiguous()
+                and (inter.numel() * inter.element_size()) % (num_experts * 3 * count) == 0
+            ):
+                annotate_partition(
+                    inter,
+                    _partition_2d(inter, lcm_shards, shard_indices, outer_rows=num_experts * 3),
+                )
+            else:
+                annotate_partition(inter, opaque)
 
 
 def annotate_deepseek41_weights(
@@ -634,6 +807,15 @@ def annotate_deepseek41_weights(
         )
         if draft:
             _annotate_tree(exp.experts, opaque)
+        elif getattr(exp.experts, "_is_trellis_p8", False):
+            _annotate_trellismx_experts(
+                exp.experts,
+                lcm_shards=lcm_shards,
+                shard_indices=my_shards,
+                num_experts=int(text["n_routed_experts"]),
+                local_intermediate=local_intermediate,
+                unpadded_intermediate=unpadded_intermediate,
+            )
         elif getattr(exp.experts, "_is_offloaded_layer_scales", False):
             _annotate_tree(exp.experts, replicated)
         else:
@@ -646,6 +828,15 @@ def annotate_deepseek41_weights(
                     tensor = getattr(impl, attr, None)
                     if isinstance(tensor, torch.Tensor):
                         annotate_partition(tensor, replicated)
+            if _is_resident_trellismx_experts(exp.experts):
+                _annotate_trellismx_experts(
+                    exp.experts,
+                    lcm_shards=lcm_shards,
+                    shard_indices=my_shards,
+                    num_experts=int(text["n_routed_experts"]),
+                    local_intermediate=local_intermediate,
+                    unpadded_intermediate=unpadded_intermediate,
+                )
 
         _annotate_tree(layer.residual, replicated)
         if layer.engram is not None:
@@ -669,7 +860,9 @@ def annotate_deepseek41_weights(
         alignment = max(64, block_size)
         if (main_rows is not None or shard.world_size == 1) and hidden_size % (lcm_shards * alignment) == 0:
             _annotate_mxfp8_dim0(draft.main_projection, lcm_shards, my_shards, unpadded=True)
-        elif main_rows is None and shard.world_size > 1:
+        elif main_rows is None and all(
+            hidden_size % (w * alignment) != 0 for w in (2, 3, 4, 6) if lcm_shards % w == 0
+        ):
             _annotate_tree(draft.main_projection, replicated)
         else:
             _annotate_tree(draft.main_projection, opaque)

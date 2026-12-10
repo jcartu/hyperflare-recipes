@@ -21,6 +21,7 @@ from hyperflare_recipes.components.collectives import (
     order_barrier,
     ordered_gather_shards,
     ordered_reduce_scatter,
+    ordered_reduce_scatter_addend,
     stream_event_wait,
 )
 from hyperflare_recipes.components.mhc import MHCScratch, MHCWeights, PreparedMHC, PreparedMHCPost
@@ -497,7 +498,7 @@ class PreparedGlmLayer:
             self.mlp = PreparedMLP(mlp_input, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp", workspace=workspace,
                 swiglu_limit=module.mlp.swiglu_limit)
-        mlp_reduce_kwargs = {"has_addend": True} if (gathered_input is None and isinstance(self.mlp, PreparedGlmMoe)) else {}
+        mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
         self.mlp_reduce = reduce(scratch.mlp.output, scratch.mlp_output,
             name=f"{name}.mlp_{suffix}", **mlp_reduce_kwargs, **collective)
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
@@ -522,15 +523,20 @@ class PreparedGlmLayer:
         return output
 
     @staticmethod
-    def _sync_reduce(op, source, channel_token, dependencies=()):
+    def _sync_reduce(op, source, channel_token, dependencies=(), *, addend=None):
         if channel_token is None or not isinstance(op, PreparedReduceScatter) or op.single:
-            return op(source)
+            return op(source) if addend is None else op(source, addend=addend)
         if getattr(op, "output", None) is not None:
             output = op.output
         else:
             shape, stride, dtype = op.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        ordered_reduce_scatter(source, output, channel_token, list(dependencies), op.handle)
+        if addend is not None and getattr(op, "fused_addend", False):
+            ordered_reduce_scatter_addend(source, addend, output, channel_token, list(dependencies), op.handle)
+        else:
+            if addend is not None:
+                source = source + addend
+            ordered_reduce_scatter(source, output, channel_token, list(dependencies), op.handle)
         return output
 
     def release_outputs(self, *, session):
@@ -646,10 +652,13 @@ class PreparedGlmLayer:
         )
         if pending_next_w is not None and channel_token is not None:
             order_barrier(mlp_input, [channel_token])
-        if (isinstance(self.mlp, PreparedGlmMoe) and self.mlp_gather is None
-                and getattr(self.mlp_reduce, "fused_addend", False)):
-            routed, shared = self.mlp(mlp_input, num_valid_tokens=num_valid_tokens, combine_output=False)
-            mlp = self.mlp_reduce(routed, addend=shared)
+        if isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce, "fused_addend", False):
+            routed, shared = self.mlp(
+                mlp_input,
+                num_valid_tokens=num_valid_tokens if self.mlp_gather is None else None,
+                combine_output=False,
+            )
+            mlp = self._sync_reduce(self.mlp_reduce, routed, channel_token, addend=shared)
         else:
             mlp_out = (self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
                        if isinstance(self.mlp, PreparedGlmMoe) and self.mlp_gather is None else self.mlp(mlp_input))

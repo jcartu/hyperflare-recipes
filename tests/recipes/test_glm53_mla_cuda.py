@@ -120,6 +120,8 @@ def assert_bf16_query_projection(actual, weights):
 def model_weights(request):
     snapshot = Path(os.environ.get("FLARE_GLM53_SNAPSHOT",
         "/data/checkpoint-releases/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD"))
+    if not snapshot.is_dir():
+        pytest.skip("GLM 5.3 Flash checkpoint is not available")
     tree = create_model_tree(snapshot)
     manifest = inspect_indexed_checkpoint(snapshot)
     world = request.param
@@ -342,6 +344,11 @@ def test_cp_prefill_query_reuse_matches_separate_values_across_slices(model_weig
                     expand = projection(attended.transpose(0, 1), expand_weights,
                         s.expanded[start:end].transpose(0, 1), major="k", session=session, name=name + ".expand")
                     op.slices.append((start, end, absorb, attention, expand))
+                op.context_gather.functional(session=session)
+                for _, _, absorb, attention, expand in op.slices:
+                    absorb.functional(session=session)
+                    attention.functional(session=session)
+                    expand.functional(session=session)
                 operations[key] = op
         session.tune()
         for key, op in operations.items():

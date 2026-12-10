@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native replay delivers canonical full-table rows from sealed resident planes."""
+"""Native replay delivers partitioned head rows from sealed resident planes."""
 
 import os
 import time
@@ -12,7 +12,7 @@ import torch
 import flare_heliopause
 from b12x.preparation import PreparationSession
 from b12x.sequence import engram
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 
 from ignition.components.engram import EngramInputs, PreparedEngramLookup
 from ignition.components.ngram_delivery import publish_requests
@@ -65,6 +65,9 @@ def test_native_replay_reads_full_tables_without_checkpoint_files(tmp_path, rank
                 records[:, 0, 1].copy_(sequence[0].expand(2))
                 records[:, 0, 4] = -1
                 records[:, 0, 5] = 1
+                records[:, 0, 12] = -1
+                records[:, 0, 15] = 1
+                records[:, 0, 16:] = -1
 
             compiled = compile_forward(forward)
             compiled()
@@ -72,8 +75,14 @@ def test_native_replay_reads_full_tables_without_checkpoint_files(tmp_path, rank
             graph = torch.cuda.CUDAGraph()
             with session.capture(), torch.cuda.graph(graph):
                 compiled()
+            shard = TensorParallelShard(rank, 4)
+            columns = torch.tensor(
+                [head * 256 + column for head in range(shard.rank, 24, shard.world_size) for column in range(256)],
+                dtype=torch.int64, device=device,
+            )
             tables = Tables(geometry, tuple(range(32)), {1: tuple(sources)}, {1: inputs}, {1: mailbox},
-                            sequence, TensorParallelShard(rank, 4), None)
+                            sequence, shard, {}, columns)
+            partition = tables.partition(0, rank)
             execution = PreparedExecution(device=0, graphs={"decode": graph},
                 buffers=dict(tables.buffers(), output=output, live_count=count, frame_index=frame,
                     submission_sequence=sequence, completion_records=records),
@@ -90,13 +99,16 @@ def test_native_replay_reads_full_tables_without_checkpoint_files(tmp_path, rank
             worker = flare_heliopause.GraphExecutor(execution, manifest)
             for generation, live in enumerate((4, 2, 0, 4), 1):
                 canonical = torch.full((tokens, 24), -1, dtype=torch.int64)
-                for head, (first, last) in enumerate(zip(geometry.offsets[0], (*geometry.offsets[0][1:], rows), strict=True)):
+                local = canonical.clone()
+                for head in partition.heads:
+                    first, last, destination = partition.row_mapping[head]
                     relative = (torch.arange(tokens) * 19 + generation) % (last - first)
                     canonical[:live, head] = first + relative[:live]
+                    local[:live, head] = destination + relative[:live]
                 output.fill_(float("nan"))
                 torch.cuda.synchronize()
                 allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
-                fence = worker.submit(0, [("engram_1_hashes", 0, canonical.numpy().tobytes()),
+                fence = worker.submit(0, [("engram_1_hashes", 0, local.numpy().tobytes()),
                     ("live_count", 0, torch.tensor([live], dtype=torch.int32).numpy().tobytes())])
                 deadline = time.monotonic() + 30
                 completion = worker.poll()

@@ -54,6 +54,10 @@ def _worker(directory, replica, connection):
 
 
 def test_two_gpus_share_candidates_and_replay_the_selected_plan(tmp_path):
+    import torch
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two assigned GPUs")
     context = multiprocessing.get_context("spawn")
     processes, connections = [], []
     try:
@@ -360,14 +364,25 @@ def test_confidence_projection_resumes_after_a_completed_batch(tmp_path):
                 with sqlite3.connect(path) as connection:
                     ((payload,),) = connection.execute('SELECT payload FROM races_v1').fetchall()
                 checkpoint = json.loads(payload)
-                assert {index for index, _ in checkpoint['measurements']} == {0, 1}
+                measured_first = {index for index, _ in checkpoint['measurements']}
+                assert len(measured_first) == 2
+                assert checkpoint['champion'] in measured_first
                 assert not list((tmp_path / 'selections').glob('*.json'))
             else:
                 result = root.recv()
-                assert result['report']['restored_candidates'] == 2
-                assert result['report']['benchmarked_candidates'] == 9
+                restored = result['report']['restored_candidates']
+                benchmarked = result['report']['benchmarked_candidates']
+                total = restored + benchmarked
+                assert restored == 2
+                assert benchmarked == 9
                 assert result['candidates'][0] == checkpoint['champion']
-                assert result['candidates'][1:] == list(range(2, 11))
+                remaining = result['candidates'][1:]
+                assert len(remaining) == benchmarked
+                assert len(set(remaining)) == len(remaining)
+                assert set(remaining).isdisjoint(measured_first)
+                assert measured_first | set(remaining) == set(range(total))
+                (selected,) = result['report']['selections']
+                assert selected['coverage']['measured_count'] == total
         finally:
             if process.is_alive():
                 process.kill()

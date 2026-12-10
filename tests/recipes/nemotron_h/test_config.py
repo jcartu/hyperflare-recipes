@@ -124,3 +124,147 @@ def test_host_ragged_rounds_separate_target_rows_from_sample_rows():
     plain = replace(config, parameters=replace(config.parameters, speculation=None), draft_checkpoint=None)
     assert plain.speculative_round_shapes == ()
     assert plain.decode_tokens == plain.decode_samples == 4
+
+
+def test_nrv2_mock_mode_validation_and_catalog_isolation():
+    from hyperflare_recipes.recipes import aliases, resolve
+    from hyperflare_recipes.recipes.nemotron_h.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+
+    assert resolve("nemotron-bolt-24gb").recipe == RECIPE
+    assert "nemotron-bolt-24gb-nrv2-mock" not in aliases()
+    for mode in ("hybrid", "a16", "a4"):
+        assert PreparationConfig(nrv2_mock_mode=mode).nrv2_mock_mode == mode
+    with pytest.raises(ValueError, match="NRV2 mock mode"):
+        PreparationConfig(nrv2_mock_mode="invalid")
+
+
+def test_download_draft_checkpoint_uses_snapshot_download_and_subdir(monkeypatch, tmp_path):
+    import huggingface_hub
+    from hyperflare_recipes.recipes.nemotron_h import draft_config
+
+    calls = []
+
+    def fake_download(repo, *, revision, cache_dir, allow_patterns):
+        calls.append((repo, revision, cache_dir, allow_patterns))
+        root = tmp_path / "snap"
+        (root / "sub").mkdir(parents=True, exist_ok=True)
+        return str(root)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_download)
+    monkeypatch.setitem(draft_config.DRAFT_SOURCES, "org/model", ("org/draft", "a" * 40, "sub"))
+    resolved = draft_config.download_draft_checkpoint("org/model", cache_dir=tmp_path / "cache")
+    assert resolved == tmp_path / "snap" / "sub"
+    assert calls == [(
+        "org/draft",
+        "a" * 40,
+        tmp_path / "cache",
+        ("sub/config.json", "sub/model.safetensors"),
+    )]
+
+
+def test_inspect_nemotron_checkpoint_tolerates_missing_total_size(tmp_path):
+    from safetensors.torch import save_file
+    import torch
+    from hyperflare_recipes.recipes.nemotron_h.weights import inspect_nemotron_checkpoint
+
+    save_file({"w": torch.zeros((2, 2), dtype=torch.bfloat16)}, tmp_path / "model-00001-of-00001.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {},
+        "weight_map": {"w": "model-00001-of-00001.safetensors"},
+    }))
+    manifest = inspect_nemotron_checkpoint(tmp_path)
+    assert set(manifest.tensors) == {"w"}
+    assert len(manifest.shards) == 1
+
+
+def test_draft_quantization_parameters_and_full_attention_config():
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.nemotron_h.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.nemotron_h.draft_config import DraftConfig
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    default_params = RECIPE.parameters
+    assert default_params.effective_draft_body_quantization() is None
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=default_params,
+                           defaults=default_params, gpus=(), world_size=1)
+    default_params.validate(ctx)
+
+    nvfp4_params = replace(
+        default_params,
+        draft_quantization=replace(default_params.draft_quantization, draft_body_quantization="nvfp4"),
+    )
+    nvfp4_params.validate(replace(ctx, root=nvfp4_params))
+    assert nvfp4_params.effective_draft_body_quantization() == "nvfp4"
+
+    mxfp8_params = replace(
+        default_params,
+        online_mxfp8=replace(default_params.online_mxfp8, enabled=True),
+    )
+    mxfp8_params.validate(replace(ctx, root=mxfp8_params))
+    assert mxfp8_params.effective_draft_body_quantization() == "mxfp8"
+
+    conflict_params = replace(
+        nvfp4_params,
+        online_mxfp8=replace(default_params.online_mxfp8, enabled=True),
+    )
+    with pytest.raises(UsageError, match="conflicts"):
+        conflict_params.validate(replace(ctx, root=conflict_params))
+    with pytest.raises(ValueError, match="requires an enabled draft checkpoint"):
+        PreparationConfig(
+            parameters=replace(nvfp4_params, speculation=None),
+            draft_checkpoint=None,
+        )
+    assert PreparationConfig(parameters=nvfp4_params, draft_checkpoint=Path("lilicorr")).draft_body_quantization == "nvfp4"
+
+    target = SimpleNamespace(hidden=4096, vocabulary=131072, layers=("mamba",) * 88)
+    raw = {
+        "architectures": ["LiLiCorrDraftModel"],
+        "model_type": "qwen3",
+        "block_size": 8,
+        "hidden_size": 4096,
+        "vocab_size": 131072,
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "rope_scaling": None,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "num_hidden_layers": 5,
+        "intermediate_size": 12288,
+        "use_sliding_window": True,
+        "sliding_window": 128,
+        "layer_types": ["full_attention"] * 5,
+        "attention_sink_bias": True,
+        "has_own_lm_head": False,
+        "rope_theta": 1000000.0,
+        "rms_norm_eps": 1e-5,
+        "dflash_config": {
+            "use_swa": True,
+            "swa_window_size": 128,
+            "causal": False,
+            "projector_type": "lilicorr",
+            "lilicorr_enabled": True,
+            "lilicorr_candidate_topk": 8,
+            "lilicorr_hidden_size": 1024,
+            "lilicorr_num_layers": 2,
+            "lilicorr_num_heads": 8,
+            "lilicorr_mlp_ratio": 2.0,
+            "lilicorr_factor_dim": 1024,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "attention_sink_bias": True,
+            "target_layer_ids": [1, 18, 35, 51, 68, 85],
+            "mask_token_id": 10,
+            "lilicorr_vector_eps": 1e-6,
+            "lilicorr_logit_scale": 1.0,
+        },
+    }
+    draft = DraftConfig.from_dict(raw, target)
+    assert draft.target_layers == (1, 18, 35, 51, 68, 85)
+    assert draft.has_sink_bias is True
+    assert draft.has_own_lm_head is False

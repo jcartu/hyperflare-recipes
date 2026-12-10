@@ -35,10 +35,14 @@ def test_checkpoint_compiled_packed_round_preserves_taps_and_inactive_state(chec
 
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = (Path(os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT",
-        "/home/luke/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
+        "/data/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
+        else Path(os.environ["FLARE_QWEN38_DENSE_SNAPSHOT"])
+        if checkpoint == "qwen3.8-27b" and os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT")
         else resolve(checkpoint).snapshot(hub))
-    draft = hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5"
-    assert (target / "config.json").is_file() and (draft / "model.safetensors").is_file()
+    draft = Path(os.environ.get("FLARE_QWEN_DFLASH_CHECKPOINT",
+        str(hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5")))
+    if not ((target / "config.json").is_file() and (draft / "model.safetensors").is_file()):
+        pytest.skip(f"requires {checkpoint} target and Qwen3.8-27B DFlash2 checkpoints")
     weights = ModelWeights.load(inspect_indexed_checkpoint(target), torch.device("cuda:0"), mtp=True, draft_snapshot=draft, online_mxfp8=online_mxfp8)
     if checkpoint in ("qwen3.8-27b-qad", "hybrid"):
         assert sum(name.endswith(".mlp.gate_up") for name in weights.projections) == 64

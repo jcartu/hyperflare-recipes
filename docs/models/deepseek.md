@@ -12,10 +12,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 - **Checkpoint and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (475.2 GiB
   stored / 285.5 GiB device, 1,048,576-token context, 128-token logical pages,
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`). Supports TP3, TP4,
-  TP6 (plus TP2 with `--enable-offload`, and explicit SM103 TP1). TP3 splits
-  2,304-wide experts cleanly into 768-wide shards, pads 8 attention output
-  groups to 9 (zero query/output weights on rank 2's extra group), and shards
-  vocabulary into 43,136-row slices (excluding 128 padded logits before
+  TP6 (plus TP1 and TP2 with `--enable-offload`, and explicit SM103 TP1). When a
+  snapshot-local TrellisMX sidecar (`trellismx_tp{W}/` or canonical
+  `trellismx_tp2/` resharded on the fly for `W` in `{1, 2, 3, 4, 6}`) is present,
+  resident TP2 is also supported without `--enable-offload`, and unified multi-TP
+  exports share canonical TrellisMX atoms across resident and offloaded topologies.
+  TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
+  output groups to 9 (zero query/output weights on rank 2's extra group), and
+  shards vocabulary into 43,136-row slices (excluding 128 padded logits before
   sampling).
 - **Engram tables:** 188.8 GiB stored once in the core in checkpoint row order
   (each host holds the full table; local ranks share reader/cache; TP4 assigns
@@ -42,19 +46,28 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     decoder-suffix truncation; see
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
-    on vocabulary-owning ranks (single-host PCIe requires TP4; cross-host SM121
-    RoCE supports TP3/TP4/TP6). Requires positive draft depth, BF16 or FP8
-    Markov weights (rejects NVFP4 Markov), and disabled top-k/top-p/min-p.
-    Changes Markov partition layout (needs fresh weight export). Qualified at
-    TP4 concurrency 1; higher concurrency is open in [docs/TODO.txt](../TODO.txt).
+    on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
+    cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits
+    TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
+    executes single-GPU full-vocabulary sampling while retaining the
+    vocabulary-parallel `markov_head` LCM partition layout). Requires positive
+    draft depth, BF16 or FP8 Markov weights (rejects NVFP4 Markov), and
+    disabled top-k/top-p/min-p. Changes Markov partition layout (needs fresh
+    weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
+    remain open in [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
-    requires `--row-shard-prefill`; incompatible with `--enable-offload`).
-    Qualified for text serving at TP4 on single-host SM120 PCIe; SM103, SM121,
-    TP3/TP6, RoCE, vision, and scored prefill remain open in
-    [docs/TODO.txt](../TODO.txt).
+    requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
+    when cross-host SM121 RoCE or PCIe `DcpAllToAll` TP3 support is available.
+    Rejected on standalone `--enable-offload` runs; permitted on unified
+    `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
+    and `--row-shard-attention` while resident entries retain them. Qualified for
+    text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
+    RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
-    SM120/SM121 (enables TP2).
+    SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
+    TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
+    TrellisMX sidecar is present).
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).

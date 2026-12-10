@@ -4,7 +4,6 @@
 
 """Prepare MiMo text, DFlash proposals and image encoder graphs for same-host or multi-host TP."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -43,6 +42,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from hyperflare_recipes.components.image_specs import MIMO_V2_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -175,9 +175,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         manifest = inspect_indexed_checkpoint(snapshot)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="MiMo")
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dflash=config.dflash)
     release_unused()
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
     with phase(progress, "Allocate model state and collectives"):
@@ -498,7 +497,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
             f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
         )
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages
@@ -531,12 +531,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {
-        role: {"path": str(path)}
-        for role, path in (
-            ("tokenizer", snapshot / "tokenizer.json"),
-        )
-    }
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     assets["chat_template"] = chat_template_asset(snapshot)
     cache_regions = [history_region(buffers, "cache." + name, tensor, contract_proto.PAGED_KEY_VALUE)
         for name, tensor in pool.pages.items()]

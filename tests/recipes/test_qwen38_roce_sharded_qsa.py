@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.comm import roce
+from ignition.components import roce
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.qwen38 import (
@@ -101,7 +101,7 @@ def test_roce_collective_runtimes_size_and_wire_sharded_qsa(
     )
     for name in (
         "create_all_reduce_runtime",
-        "create_dma_all_reduce_runtime",
+        "create_prefill_dma_all_reduce_runtime",
         "create_all_gather_runtime",
         "create_result_broadcast_runtime",
     ):
@@ -205,7 +205,11 @@ def test_single_host_pcie_collective_runtimes_preserve_qsa_channels(monkeypatch,
 
     monkeypatch.setattr(qwen_bootstrap, "create_roce_runtime", lambda *a, **kw: pytest.fail("unexpected RoCE call"))
     monkeypatch.setattr(qwen_bootstrap, "create_all_gather_runtime", fake_all_gather)
-    for name in ("create_all_reduce_runtime", "create_dma_all_reduce_runtime", "create_result_broadcast_runtime"):
+    for name in (
+        "create_all_reduce_runtime",
+        "create_prefill_dma_all_reduce_runtime",
+        "create_result_broadcast_runtime",
+    ):
         monkeypatch.setattr(qwen_bootstrap, name, lambda *a, **kw: SimpleNamespace(kind=name))
 
     runtimes = qwen_bootstrap._collective_runtimes(

@@ -8,64 +8,60 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
+from b12x.moe import fused_moe
+from b12x.preparation import PreparationSession, PreparedCall
+from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
+from ignition.preparation.tuning import declare, register_finalizer
 
-from b12x._lib.compile_plan import retain_compiled_programs
-from b12x.moe._shared.kernels.nvfp4_decode_tc import (
-    compile_nvfp4_decode_tc,
-    nvfp4_decode_tc_scratch_layout,
-    nvfp4_decode_tc_supported,
-)
-from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
-    compile_nvfp4_prefill_direct_pool_prepare,
-    compile_nvfp4_prefill_direct_pool_wave,
-    nvfp4_prefill_direct_pool_scratch_nbytes,
-    nvfp4_prefill_direct_pool_supported,
-)
-from b12x.preparation import PreparationSession
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.ops import (
+    _op_add_bf16_if_active,
     _op_demand_and_remap,
     _op_demand_and_wait,
+    _op_expand_csf_scales,
     _op_fork_direct_prefetch,
     _op_fork_predict_shadow_recur_handle,
     _op_prefill_plan,
     _op_prefill_prefetch_tile,
     _op_prefill_wave_prepare,
     _op_tile_prepare,
+    _op_trellis_tiled_plan,
+    _op_trellis_tiled_wave_prepare,
+    _op_wait_and_bind_p8,
     _op_wait_and_gather,
     _op_wait_only,
+    precompile_staged_csf_scales,
     register_pred_params,
+    validate_and_slice_resident_csf,
 )
-from hyperflare_recipes.components.tiered_moe.packer import OffloadedLayerScales
-from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
+from hyperflare_recipes.components.tiered_moe.packer import (
+    OffloadedLayerScales,
+    OffloadedTrellisLayer,
+)
+from hyperflare_recipes.components.tiered_moe.runtime import (
+    TieredMoeRuntime,
+    direct_pool_nvfp4_slab_compatible,
+)
 
 
-class _DirectPoolMemoryRequirements:
-    """Zero-arena requirement reported by direct-pool operators that allocate transient scratch."""
-
-    scratch_nbytes: int = 0
-    scratch: Any = None
-
-
-class _DirectPoolPlan:
-    """Lightweight plan stand-in for ScratchArena and ConcurrentSharedExpert when staging is omitted."""
-
-    _prepared: Any = None
-
-    def memory_requirements(self) -> _DirectPoolMemoryRequirements:
-        return _DirectPoolMemoryRequirements()
+def _direct_pool_scratch_nbytes(specs: Any) -> int:
+    """Validate that a direct-pool plan declares one byte workspace and return its size."""
+    if len(specs) != 1 or specs[0].dtype != torch.uint8:
+        raise ValueError("direct-pool experts require one prepared byte workspace")
+    return int(specs[0].nbytes)
 
 
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime."""
 
     _is_tiered_routed_experts: ClassVar[bool] = True
+    accepts_draft_ctx: ClassVar[bool] = True
 
     @classmethod
     def from_offloaded_scales(
         cls,
         source: torch.Tensor,
-        experts: OffloadedLayerScales,
+        experts: OffloadedLayerScales | OffloadedTrellisLayer,
         ids: torch.Tensor,
         weights: torch.Tensor,
         output: torch.Tensor,
@@ -136,16 +132,32 @@ class PreparedTieredRoutedExperts:
     ) -> None:
         from hyperflare_recipes.components.moe import validate_a4_prefill_terms
 
+        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+            raise ValueError("reserve_sms must be a non-negative integer")
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(a4_prefill))
+        if isinstance(workspace, ScratchArena):
+            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
+        self.preparation_arena = workspace
+        self.scratch: torch.Tensor | None = None
+        self.workspace_nbytes: int | None = None
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
+        self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
-        self._slab_bytes = runtime.layout.slab_bytes
-        self._b_w1 = runtime.layout.b_w1
-        self._b_w2 = runtime.layout.b_w2
-        self._b_w1s = runtime.layout.b_w1s
-        self._b_w2s = runtime.layout.b_w2s
+        self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
+        if self._is_trellis_p8:
+            self._slab_bytes = 0
+            self._b_w1 = 0
+            self._b_w2 = 0
+            self._b_w1s = 0
+            self._b_w2s = 0
+        else:
+            self._slab_bytes = runtime.layout.slab_bytes
+            self._b_w1 = runtime.layout.b_w1
+            self._b_w2 = runtime.layout.b_w2
+            self._b_w1s = runtime.layout.b_w1s
+            self._b_w2s = runtime.layout.b_w2s
         self._atoms_per_expert = int(getattr(runtime.layout, "atoms_per_expert", 0))
         self._atom_bytes = int(getattr(runtime.layout, "atom_bytes", 0))
         self._sfb_bytes = int(getattr(runtime.layout, "sfb_aligned_bytes", 0))
@@ -163,9 +175,17 @@ class PreparedTieredRoutedExperts:
 
         # Snapshot immutable tensor lists for clean AOT compilation.
         lay = runtime.layer_scales[layer]
-        self._layer_scales_list: list[torch.Tensor] = [
-            lay.a1_gscale, lay.w1_alphas, lay.a2_gscale, lay.w2_alphas,
-        ]
+        if self._is_trellis_p8:
+            assert isinstance(lay, OffloadedTrellisLayer)
+            self._layer_scales_list: list[torch.Tensor] = []
+            self._layer_w13_base_upload: torch.Tensor | None = lay.p8_runtime.w13_expert_base_upload
+            self._layer_w2_base: torch.Tensor | None = lay.p8_runtime.w2_expert_base
+        else:
+            self._layer_scales_list = [
+                lay.a1_gscale, lay.w1_alphas, lay.a2_gscale, lay.w2_alphas,
+            ]
+            self._layer_w13_base_upload = None
+            self._layer_w2_base = None
         self._tl_dma, self._tl_nvme = runtime.horizons_for_layer(layer)
         # Dynamo unbacked SymInt guards assert 0 <= handle; map disabled (-1) horizons to 0 and
         # let ops.py restore -1 when w_router_nvme is None.
@@ -216,65 +236,75 @@ class PreparedTieredRoutedExperts:
         hidden = int(source.shape[1])
         inter = int(runtime.config.intermediate_size)
         impl_plan = getattr(runtime.layout, "template_impl_plan", None)
-        quant_modes = getattr(impl_plan, "quant_modes", ())
         activation = str(getattr(impl_plan, "activation", "silu"))
         w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
         swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
-        off_w1 = 0
-        off_w2 = self._b_w1
-        off_w1s = self._b_w1 + self._b_w2
-        off_w2s = self._b_w1 + self._b_w2 + self._b_w1s
+        w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
+        w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
+        self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
+        if (w1_csf is None) != (w2_csf is None):
+            raise ValueError(f"layer {layer}: w1_csf and w2_csf must both be set or both None")
+        layout_csf_resident = bool(getattr(runtime.layout, "csf_resident_scales", False))
+        if not self._is_trellis_p8 and self._csf_resident != layout_csf_resident:
+            raise ValueError(
+                f"layer {layer}: resident CSF scales ({self._csf_resident}) "
+                f"disagree with layout.csf_resident_scales ({layout_csf_resident})"
+            )
+        if self._csf_resident and (self._b_w1s != 0 or self._b_w2s != 0):
+            raise ValueError(
+                f"layer {layer}: resident CSF scales require 2-tensor offload slabs "
+                f"(b_w1s=0, b_w2s=0), got {(self._b_w1s, self._b_w2s)}"
+            )
+        self._csf_w1s: torch.Tensor | None = w1_csf
+        self._csf_w2s: torch.Tensor | None = w2_csf
         self._direct_pool_inter = inter
         self._direct_pool_hidden = hidden
-        self._direct_pool_w13_layout = w13_layout
-        self._direct_pool_swiglu_limit = 1.0e30 if swiglu_limit is None else float(swiglu_limit)
-        self._direct_pool_swiglu_clamp_after_silu = swiglu_clamp_after_silu
-        self._direct_pool_scratch_bytes = 0
+        self._dp_off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
+        self._dp_off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
         self._direct_pool_prefill_tile_m = 64
-        self._direct_pool_prefill_scratch_bytes = 0
         self._direct_pool_prefill_share_a1 = False
         self._direct_pool_prefill_wave_cap = 0
         self._direct_pool_prefill_k_max = 0
 
+        allow_direct_pool = bool(getattr(runtime, "direct_pool_nvfp4", False))
         base_direct_pool_ok = (
-            not a4_prefill
-            and self._atoms_per_expert == 0
-            and source.device.type == "cuda"
-            and torch.cuda.get_device_capability(source.device)[0] >= 12
+            not self._is_trellis_p8
+            and not a4_prefill
             and source.dtype == torch.bfloat16
             and ids.dtype in (torch.int32, torch.int64)
-            and getattr(runtime.layout, "template_rep_spec", None) is None
-            and "nvfp4" in quant_modes
-            and getattr(runtime.layout, "w1_dtype", None) == torch.uint8
-            and getattr(runtime.layout, "w2_dtype", None) == torch.uint8
-            and self._b_w1 == 2 * inter * (hidden // 2)
-            and self._b_w2 == hidden * (inter // 2)
-            and self._b_w1s == 2 * inter * (hidden // 16)
-            and self._b_w2s == hidden * (inter // 16)
-            and self._slab_bytes % 256 == 0
-            and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+            and direct_pool_nvfp4_slab_compatible(
+                runtime.layout,
+                hidden=hidden,
+                inter=inter,
+                device=source.device,
+                csf_resident=self._csf_resident,
+            )
         )
 
+        csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
+            and allow_direct_pool
             and base_direct_pool_ok
             and weights.dtype in (torch.float32, torch.bfloat16)
-            and nvfp4_decode_tc_supported(
+            and fused_moe.nvfp4_decode_tc_direct_pool_supported(
                 k=hidden,
                 inter=inter,
                 m=self.tokens,
                 top_k=self.top_k,
                 activation=activation,
                 w13_layout=w13_layout,
+                **csf_kwargs,
             )
         )
         self._use_direct_pool_prefill = (
             self.is_tiled_prefill
+            and allow_direct_pool
             and base_direct_pool_ok
-            and weights.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and weights.dtype in (torch.float32, torch.bfloat16)
             and hasattr(runtime, "prefill_expert_tile_base")
-            and nvfp4_prefill_direct_pool_supported(
+            and fused_moe.nvfp4_prefill_direct_pool_supported(
                 k=hidden,
                 inter=inter,
                 m=self.tokens,
@@ -282,22 +312,35 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
                 w13_layout=w13_layout,
                 source_tile_m=self._direct_pool_prefill_tile_m,
+                **csf_kwargs,
             )
         )
+        if self._csf_resident:
+            assert self._csf_w1s is not None and self._csf_w2s is not None
+            self._csf_w1s_view, self._csf_w2s_view = validate_and_slice_resident_csf(
+                self._csf_w1s,
+                self._csf_w2s,
+                hidden=hidden,
+                inter=inter,
+                num_experts=runtime.config.num_experts,
+                device=source.device,
+            )
+        else:
+            self._csf_w1s_view = None
+            self._csf_w2s_view = None
 
-        self._retained_programs: Any = None
         if self._use_direct_pool_decode:
             self.staged = None
-            self.plan = _DirectPoolPlan()
             self._example_local_ids = None
             self._example_local_weights = None
-            _, req_bytes = nvfp4_decode_tc_scratch_layout(self.tokens, hidden, inter, self.top_k)
-            self._direct_pool_scratch_bytes = int(req_bytes)
-            with retain_compiled_programs() as retained:
-                bundle = compile_nvfp4_decode_tc(
-                    m=self.tokens,
-                    k=hidden,
-                    inter=inter,
+            # nvfp4_decode_tc launches non-cooperative multi-tile kernels without an
+            # SM-reservation parameter, so it does not forward reserve_sms or register
+            # a cooperative SM budget with ScratchArena.
+            self.plan = fused_moe.plan_nvfp4_decode_tc_direct_pool(
+                fused_moe.Nvfp4DecodeTcDirectPoolInvocation(
+                    max_tokens=self.tokens,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
                     top_k=self.top_k,
                     num_experts=runtime.config.num_experts,
                     ids_dtype=ids.dtype,
@@ -308,14 +351,67 @@ class PreparedTieredRoutedExperts:
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
-                    use_slot_map=True,
-                    device_ordinal=source.device.index,
+                    csf_inline_scales=self._csf_resident,
+                ),
+                device=source.device,
+            )
+            dp_plan = self.plan
+            dp_slab_bytes = self._slab_bytes
+            dp_off_w1 = 0
+            dp_off_w2 = self._b_w1
+            dp_off_w1s = self._dp_off_w1s
+            dp_off_w2s = self._dp_off_w2s
+            dp_scales = self._layer_scales_list
+            dp_w1s_csf = self._csf_w1s_view
+            dp_w2s_csf = self._csf_w2s_view
+            dp_csf_validated = self._csf_resident
+
+            def prepare_decode_call(state):
+                scratch = planned_scratch(dp_plan.scratch_specs(), workspace)
+                prime_ids = torch.zeros_like(ids)
+                prime_weights = torch.full_like(weights, 1.0 / self.top_k)
+                prime_ac = torch.zeros((1,), dtype=torch.int32, device=source.device)
+                prime_ae = torch.zeros((1,), dtype=torch.int32, device=source.device)
+                prime_slots = torch.zeros((1,), dtype=torch.int32, device=source.device)
+                return PreparedCall(
+                    run=lambda: state.run(
+                        a=source,
+                        local_ids=prime_ids,
+                        local_weights=prime_weights,
+                        device_pool=runtime.device_pool,
+                        active_count=prime_ac,
+                        active_expert_ids=prime_ae,
+                        gather_src_slots=prime_slots,
+                        a1_gscale=dp_scales[0],
+                        w1_alphas=dp_scales[1],
+                        a2_gscale=dp_scales[2],
+                        w2_alphas=dp_scales[3],
+                        scratch=scratch,
+                        output=output,
+                        slab_bytes=dp_slab_bytes,
+                        off_w1=dp_off_w1,
+                        off_w2=dp_off_w2,
+                        off_w1s=dp_off_w1s,
+                        off_w2s=dp_off_w2s,
+                        w1s_csf=dp_w1s_csf,
+                        w2s_csf=dp_w2s_csf,
+                        csf_scales_validated=dp_csf_validated,
+                    ),
+                    owners=prime_owners(
+                        workspace, scratch, prime_ids, prime_weights, prime_ac, prime_ae, prime_slots,
+                    ),
                 )
-                retained.owners[id(bundle)] = bundle
-            self._retained_programs = retained
+
+            declare(session, (dp_plan.request(name=name, prepare_call=prepare_decode_call),))
+
+            def finalize_decode():
+                specs = dp_plan.scratch_specs()
+                self.workspace_nbytes = _direct_pool_scratch_nbytes(specs)
+                self.scratch = planned_scratch(specs, workspace)
+
+            register_finalizer(session, finalize_decode, workspace=workspace)
         elif self._use_direct_pool_prefill:
             self.staged = None
-            self.plan = _DirectPoolPlan()
             self._example_local_ids = None
             self._example_local_weights = None
             E = runtime.config.num_experts
@@ -323,65 +419,112 @@ class PreparedTieredRoutedExperts:
                 lay.a1_gscale.numel() == 1
                 or torch.all(lay.a1_gscale == lay.a1_gscale[0]).item()
             )
-            self._direct_pool_prefill_scratch_bytes = int(
-                nvfp4_prefill_direct_pool_scratch_nbytes(
-                    self.tokens,
-                    hidden,
-                    inter,
-                    self.top_k,
-                    E,
-                    self._direct_pool_prefill_tile_m,
-                )
-            )
             self._direct_pool_prefill_wave_cap = int(runtime.prefill_wave_cap)
             max_active = min(E, self.tokens * self.top_k)
             self._direct_pool_prefill_k_max = (
                 max_active + self._direct_pool_prefill_wave_cap - 1
             ) // self._direct_pool_prefill_wave_cap
 
-            with retain_compiled_programs() as retained:
-                for has_valid in (False, True):
-                    prep_bundle = compile_nvfp4_prefill_direct_pool_prepare(
-                        m=self.tokens,
-                        k=hidden,
-                        inter=inter,
-                        top_k=self.top_k,
-                        num_experts=E,
-                        ids_dtype=ids.dtype,
-                        weights_dtype=weights.dtype,
-                        source_tile_m=self._direct_pool_prefill_tile_m,
-                        share_a1_gscale=self._direct_pool_prefill_share_a1,
-                        fast_math=True,
-                        has_valid_tokens=has_valid,
-                        device_ordinal=source.device.index,
-                    )
-                    retained.owners[id(prep_bundle)] = prep_bundle
-                wave_bundle = compile_nvfp4_prefill_direct_pool_wave(
-                    m=self.tokens,
-                    k=hidden,
-                    inter=inter,
+            self.plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+                fused_moe.Nvfp4PrefillDirectPoolInvocation(
+                    max_tokens=self.tokens,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
                     top_k=self.top_k,
                     num_experts=E,
+                    ids_dtype=ids.dtype,
+                    weights_dtype=weights.dtype,
                     w13_layout=w13_layout,
                     source_tile_m=self._direct_pool_prefill_tile_m,
+                    share_a1_gscale=self._direct_pool_prefill_share_a1,
                     per_expert_a2=int(lay.a2_gscale.numel()) > 1,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
-                    device_ordinal=source.device.index,
+                    csf_inline_scales=self._csf_resident,
+                    reserve_sms=reserve_sms,
+                ),
+                device=source.device,
+            )
+            if isinstance(workspace, ScratchArena):
+                workspace.register_cooperative_plan(self.plan, reserve_sms=reserve_sms)
+            dp_plan = self.plan
+            dp_slab_bytes = self._slab_bytes
+            dp_off_w1 = 0
+            dp_off_w2 = self._b_w1
+            dp_off_w1s = self._dp_off_w1s
+            dp_off_w2s = self._dp_off_w2s
+            dp_scales = self._layer_scales_list
+            dp_w1s_csf = self._csf_w1s_view
+            dp_w2s_csf = self._csf_w2s_view
+            dp_csf_validated = self._csf_resident
+
+            def prepare_prefill_call(state):
+                scratch = planned_scratch(dp_plan.scratch_specs(), workspace)
+                prime_ids = torch.zeros_like(ids)
+                prime_weights = torch.full_like(weights, 1.0 / self.top_k)
+                prime_tile_base = torch.zeros((E + 1,), dtype=torch.int32, device=source.device)
+                prime_slot_map = torch.full((E,), -1, dtype=torch.int32, device=source.device)
+                prime_active = torch.zeros((1,), dtype=torch.int32, device=source.device)
+
+                def _run_prime():
+                    state.run_prepare(
+                        a=source,
+                        topk_ids=prime_ids,
+                        topk_weights=prime_weights,
+                        a1_gscale=dp_scales[0],
+                        scratch=scratch,
+                        expert_tile_base=prime_tile_base,
+                        output=output,
+                    )
+                    state.run_wave(
+                        device_pool=runtime.device_pool,
+                        expert_tile_base=prime_tile_base,
+                        slot_map=prime_slot_map,
+                        active_flag=prime_active,
+                        w1_alphas=dp_scales[1],
+                        a2_gscale=dp_scales[2],
+                        w2_alphas=dp_scales[3],
+                        scratch=scratch,
+                        output=output,
+                        slab_bytes=dp_slab_bytes,
+                        off_w1=dp_off_w1,
+                        off_w2=dp_off_w2,
+                        off_w1s=dp_off_w1s,
+                        off_w2s=dp_off_w2s,
+                        w1s_csf=dp_w1s_csf,
+                        w2s_csf=dp_w2s_csf,
+                        csf_scales_validated=dp_csf_validated,
+                    )
+
+                return PreparedCall(
+                    run=_run_prime,
+                    owners=prime_owners(
+                        workspace, scratch, prime_ids, prime_weights, prime_tile_base, prime_slot_map, prime_active,
+                    ),
                 )
-                retained.owners[id(wave_bundle)] = wave_bundle
-            self._retained_programs = retained
+
+            declare(session, (dp_plan.request(name=name, prepare_call=prepare_prefill_call),))
+
+            def finalize_prefill():
+                specs = dp_plan.scratch_specs()
+                self.workspace_nbytes = _direct_pool_scratch_nbytes(specs)
+                self.scratch = planned_scratch(specs, workspace)
+
+            register_finalizer(session, finalize_prefill, workspace=workspace)
         else:
             self._example_local_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=source.device)
             self._example_local_weights = torch.full(
                 (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device,
             )
-            staged_weights = (
-                runtime.ensure_staging()
-                if hasattr(runtime, "ensure_staging")
-                else runtime.staged_experts_weights
-            )
+            if self._is_trellis_p8:
+                staged_weights = runtime.trellis_layer_experts[layer]
+            else:
+                staged_weights = (
+                    runtime.ensure_staging()
+                    if hasattr(runtime, "ensure_staging")
+                    else runtime.staged_experts_weights
+                )
             self.staged = PreparedRoutedExperts(
                 source,
                 staged_weights,
@@ -392,11 +535,20 @@ class PreparedTieredRoutedExperts:
                 name=name,
                 workspace=workspace,
                 router_plan=None,  # ids/weights are rewritten by tiered_moe_demand_and_remap before b12x runs.
-                a4_prefill=a4_prefill,
-                a4_prefill_terms=a4_prefill_terms,
+                a4_prefill=False if self._is_trellis_p8 else a4_prefill,
+                a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
                 reserve_sms=reserve_sms,
             )
             self.plan = self.staged.plan
+            if self._csf_resident:
+                assert self._csf_w1s is not None and self._csf_w2s is not None
+                self._staged_csf_programs = precompile_staged_csf_scales(
+                    self._csf_w1s,
+                    self._csf_w2s,
+                    hidden=hidden,
+                    inter=inter,
+                    num_experts=runtime.config.num_experts,
+                )
 
     @property
     def binding(self):
@@ -409,15 +561,52 @@ class PreparedTieredRoutedExperts:
     def functional(self, *, session: PreparationSession):
         if self.staged is not None:
             self.staged.functional(session=session)
+        elif self._use_direct_pool_decode or self._use_direct_pool_prefill:
+            register_finalizer(
+                session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
+            )
         self._example_local_ids = None
         self._example_local_weights = None
         return self
 
-    def __getstate__(self) -> dict[str, Any]:
-        """Omit non-picklable retained CuTe program handles when serializing forwards for AOT workers."""
-        state = self.__dict__.copy()
-        state["_retained_programs"] = None
-        return state
+    def _finalize_direct_pool_functional(self) -> None:
+        self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
+        self.scratch = None
+        self.preparation_arena = None
+
+    def _direct_pool_scratch(self, device: torch.device) -> torch.Tensor:
+        if self.scratch is not None:
+            return self.scratch
+        if self.workspace_nbytes is None:
+            raise RuntimeError("direct-pool experts must be finalized before execution")
+        return torch.empty((self.workspace_nbytes,), dtype=torch.uint8, device=device)
+
+    def _expand_staged_csf_scales(self, rt: TieredMoeRuntime) -> None:
+        if not self._csf_resident:
+            return
+        assert self._csf_w1s_view is not None and self._csf_w2s_view is not None
+        assert (
+            rt.stg_csf_exp_w1s is not None
+            and rt.stg_csf_exp_w2s is not None
+            and rt.stg_csf_active_ids is not None
+        )
+        _op_expand_csf_scales(
+            self._csf_w1s_view,
+            self._csf_w2s_view,
+            rt.active_count,
+            rt._active_reads[0],
+            rt._active_reads[1],
+            rt.stg_csf_active_ids,
+            rt.staging_tensors[2],
+            rt.staging_tensors[3],
+            rt.stg_csf_exp_w1s,
+            rt.stg_csf_exp_w2s,
+            rt.config.num_experts,
+            self._direct_pool_hidden,
+            self._direct_pool_inter,
+            self.s_active,
+            rt.cache_dir,
+        )
 
     def __call__(
         self,
@@ -434,6 +623,7 @@ class PreparedTieredRoutedExperts:
         a_scales: torch.Tensor | None = None,
         predictor_hidden: torch.Tensor | None = None,
         defer_join: bool = False,
+        has_draft_ctx: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[Any, ...] | None]:
         del router_logits, selected_logits, image_mask
         if a_scales is not None:
@@ -441,6 +631,31 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
+        if self._is_trellis_p8:
+            var_args: tuple[Any, ...] = (
+                rt.vram_slot_byte_off,
+                rt.ram_slot_byte_off,
+                rt.expert_rate_all,
+                rt.rate_bytes,
+                rt.num_rates,
+            )
+            demand_extra: tuple[Any, ...] = (*var_args, 1)
+            p8_unpack_args: tuple[Any, ...] = (
+                (
+                    rt.device_pool,
+                    rt.trellis_unpack_scratch,
+                    rt.ram_slot_byte_off,
+                    self._atoms_per_expert,
+                    self._hidden_size,
+                    1,
+                )
+                if self._atoms_per_expert > 1
+                else (None, None, None, self._atoms_per_expert, self._hidden_size, 0)
+            )
+        else:
+            var_args = ()
+            demand_extra = ()
+            p8_unpack_args = ()
 
         if not self.is_tiled_prefill:
             local_ids = torch.empty_like(ids)
@@ -454,13 +669,11 @@ class PreparedTieredRoutedExperts:
                 raise RuntimeError("direct-pool NVFP4 decode does not accept prequantized MXFP8 activations")
 
             def _run_direct_pool() -> torch.Tensor:
-                scratch = torch.empty(
-                    (self._direct_pool_scratch_bytes,), dtype=torch.uint8, device=source.device
-                )
+                scratch = self._direct_pool_scratch(source.device)
                 out_dp = torch.empty(
                     (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
                 )
-                torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                torch.ops.b12x.prepared_nvfp4_decode_tc_direct_pool(
                     source,
                     local_ids,
                     local_weights,
@@ -474,17 +687,15 @@ class PreparedTieredRoutedExperts:
                     self._layer_scales_list[3],
                     scratch,
                     out_dp,
-                    E,
-                    self._direct_pool_inter,
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    self._b_w1 + self._b_w2,
-                    self._b_w1 + self._b_w2 + self._b_w1s,
-                    self._direct_pool_w13_layout,
-                    self._direct_pool_swiglu_limit,
-                    self._direct_pool_swiglu_clamp_after_silu,
-                    True,
+                    self._dp_off_w1s,
+                    self._dp_off_w2s,
+                    self.plan.handle,
+                    self._csf_w1s_view,
+                    self._csf_w2s_view,
+                    self._csf_resident,
                 )
                 return out_dp
 
@@ -512,6 +723,33 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     )
                     out = _run_direct_pool()
+                elif self._is_trellis_p8:
+                    assert self.staged is not None
+                    assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
+                    assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
+                    _op_demand_and_remap(
+                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                        ids, weights, num_valid_tokens,
+                        local_ids, local_weights,
+                        self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                        *demand_extra,
+                    )
+                    _op_wait_and_bind_p8(
+                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                        rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
+                        self._layer_w13_base_upload, self._layer_w2_base,
+                        local_ids, rt.feat_scratch,
+                        self._layer_handle, E, rt.cache_dir,
+                        *p8_unpack_args,
+                    )
+                    out = self.staged(
+                        source,
+                        local_ids,
+                        local_weights,
+                        prequant_a_values=prequant_a_values,
+                        prequant_a_scales=prequant_a_scales,
+                    )
                 else:
                     assert self.staged is not None
                     _op_tile_prepare(
@@ -525,6 +763,7 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         self._hidden_size, self._i_atom, self._n64_repack,
                     )
+                    self._expand_staged_csf_scales(rt)
                     out = self.staged(
                         source,
                         local_ids,
@@ -541,12 +780,18 @@ class PreparedTieredRoutedExperts:
                 local_ids, local_weights,
                 self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                *demand_extra,
             )
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
             #    overlaps with Layer l's wait + Routed Experts compute (and optional
             #    post-MoE projections/collectives when defer_join is enabled).
             if rt.config.predictor_mode == "learned":
+                step_fn = getattr(rt, "step_shadow_params", None)
+                if step_fn is not None:
+                    kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx = step_fn(has_draft_ctx)
+                else:
+                    kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx = (0, 0, 0, 0)
                 _op_fork_predict_shadow_recur_handle(
                     rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
                     pred_source, ids, weights, num_valid_tokens,
@@ -559,6 +804,11 @@ class PreparedTieredRoutedExperts:
                     self._pred_params_handle, self.top_k,
                     self.stream_handle, rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    kv_slot_offset,
+                    start_slot,
+                    run_l0_gru if self._is_layer_zero else 0,
+                    l0_add_ctx if self._is_layer_zero else 0,
+                    *var_args,
                 )
             else:
                 _op_fork_direct_prefetch(
@@ -570,6 +820,7 @@ class PreparedTieredRoutedExperts:
                     self._w_eff, rt.config.router_score_code,
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    *var_args,
                 )
 
             if use_direct_pool:
@@ -581,6 +832,27 @@ class PreparedTieredRoutedExperts:
                 )
                 # 4. Run zero-copy NVFP4 Tensor-Core decode MoE directly over device_pool.
                 out = _run_direct_pool()
+            elif self._is_trellis_p8:
+                assert self.staged is not None
+                assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
+                assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
+                # 3. Wait for any Layer l misses and bind zero-copy P8 pointers into device_pool.
+                _op_wait_and_bind_p8(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
+                    self._layer_w13_base_upload, self._layer_w2_base,
+                    local_ids, rt.feat_scratch,
+                    self._layer_handle, E, rt.cache_dir,
+                    *p8_unpack_args,
+                )
+                # 4. Run unmodified b12x TrellisMX P8 Routed Experts directly over device_pool.
+                out = self.staged(
+                    source,
+                    local_ids,
+                    local_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
             else:
                 assert self.staged is not None
                 # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.
@@ -592,6 +864,7 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     self._hidden_size, self._i_atom, self._n64_repack,
                 )
+                self._expand_staged_csf_scales(rt)
                 # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
                 out = self.staged(
                     source,
@@ -614,13 +887,11 @@ class PreparedTieredRoutedExperts:
         if self._use_direct_pool_prefill:
             if prequant_a_values is not None or prequant_a_scales is not None:
                 raise RuntimeError("direct-pool NVFP4 prefill does not accept prequantized MXFP8 activations")
-            scratch = torch.empty(
-                (self._direct_pool_prefill_scratch_bytes,), dtype=torch.uint8, device=source.device
-            )
+            scratch = self._direct_pool_scratch(source.device)
             out = torch.empty(
                 (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
             )
-            torch.ops.b12x.nvfp4_prefill_direct_pool_prepare(
+            torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_prepare(
                 source,
                 ids,
                 weights,
@@ -628,11 +899,7 @@ class PreparedTieredRoutedExperts:
                 scratch,
                 rt.prefill_expert_tile_base,
                 out,
-                E,
-                self._direct_pool_inter,
-                self._direct_pool_prefill_tile_m,
-                self._direct_pool_prefill_share_a1,
-                True,
+                self.plan.handle,
                 num_valid_tokens,
             )
             _op_prefill_plan(
@@ -658,7 +925,7 @@ class PreparedTieredRoutedExperts:
                 self._sfb_bytes,
             )
             # Pass 0: compute all VRAM-resident experts directly from DEVICE_POOL while Cold Wave 0 transfers overlap.
-            torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
+            torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
                 rt.device_pool,
                 rt.prefill_expert_tile_base,
                 rt.prefill_slot_map,
@@ -668,21 +935,15 @@ class PreparedTieredRoutedExperts:
                 self._layer_scales_list[3],
                 scratch,
                 out,
-                self.tokens,
-                self._direct_pool_hidden,
-                self._direct_pool_inter,
-                self.top_k,
-                E,
                 self._slab_bytes,
                 0,
                 self._b_w1,
-                self._b_w1 + self._b_w2,
-                self._b_w1 + self._b_w2 + self._b_w1s,
-                self._direct_pool_w13_layout,
-                self._direct_pool_prefill_tile_m,
-                self._direct_pool_swiglu_limit,
-                self._direct_pool_swiglu_clamp_after_silu,
-                True,
+                self._dp_off_w1s,
+                self._dp_off_w2s,
+                self.plan.handle,
+                self._csf_w1s_view,
+                self._csf_w2s_view,
+                self._csf_resident,
             )
             # Waves 0..K_max-1: enqueue wave w+1 into alternate bypass buffer, wait for wave w, and accumulate into out.
             for wave_idx in range(self._direct_pool_prefill_k_max):
@@ -708,7 +969,7 @@ class PreparedTieredRoutedExperts:
                     self._atom_bytes,
                     self._sfb_bytes,
                 )
-                torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
+                torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
                     rt.device_pool,
                     rt.prefill_expert_tile_base,
                     rt.prefill_slot_map,
@@ -718,22 +979,120 @@ class PreparedTieredRoutedExperts:
                     self._layer_scales_list[3],
                     scratch,
                     out,
-                    self.tokens,
-                    self._direct_pool_hidden,
-                    self._direct_pool_inter,
-                    self.top_k,
-                    E,
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    self._b_w1 + self._b_w2,
-                    self._b_w1 + self._b_w2 + self._b_w1s,
-                    self._direct_pool_w13_layout,
-                    self._direct_pool_prefill_tile_m,
-                    self._direct_pool_swiglu_limit,
-                    self._direct_pool_swiglu_clamp_after_silu,
-                    True,
+                    self._dp_off_w1s,
+                    self._dp_off_w2s,
+                    self.plan.handle,
+                    self._csf_w1s_view,
+                    self._csf_w2s_view,
+                    self._csf_resident,
                 )
+            return (out, None) if defer_join else out
+
+        if self._is_trellis_p8:
+            # Resident-first zero-stall Pass 0 + overlapped Cold Waves over DEVICE_POOL.
+            # Pass 0 computes all VRAM-resident experts while Cold Wave 0 transfers asynchronously
+            # over PCIe into bypass_ring; empty waves exit in ~0.5 us with zero GDDR7 accumulation.
+            assert self.staged is not None
+            assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
+            assert (
+                rt.vram_slot_byte_off is not None
+                and rt.ram_slot_byte_off is not None
+                and rt.expert_rate_all is not None
+                and rt.rate_bytes is not None
+            )
+            wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
+            max_active = min(E, self.tokens * self.top_k)
+            k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
+            pass0_ids = torch.empty_like(ids)
+            pass0_weights = torch.empty_like(weights)
+            wave_ids = torch.empty_like(ids)
+            wave_weights = torch.empty_like(weights)
+            wave_n_cmds = getattr(rt, "prefill_wave_n_cmds", None)
+            _op_trellis_tiled_plan(
+                rt.dir_meta,
+                rt._state_reads,
+                ids,
+                weights,
+                num_valid_tokens,
+                pass0_ids,
+                pass0_weights,
+                rt.prefill_cold_experts,
+                rt.prefill_cold_count,
+                rt.prefill_wave_slots,
+                rt.prefill_wave_comp,
+                rt.prefill_wave_cookies,
+                rt.prefill_wave_rslots,
+                rt.vram_slot_byte_off,
+                rt.ram_slot_byte_off,
+                rt.expert_rate_all,
+                rt.rate_bytes,
+                self._layer_w13_base_upload,
+                self._layer_w2_base,
+                self._layer_handle,
+                E,
+                wave_cap,
+                rt.cache_dir,
+                wave_n_cmds,
+                self._atoms_per_expert,
+            )
+            out = self.staged(
+                source,
+                pass0_ids,
+                pass0_weights,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+            )
+            wave_dev_pool = rt.device_pool if self._atoms_per_expert > 1 else None
+            wave_unpack_scratch = rt.trellis_unpack_scratch if self._atoms_per_expert > 1 else None
+            wave_writeback = 1 if self._atoms_per_expert > 1 else 0
+            for wave_idx in range(k_max):
+                _op_trellis_tiled_wave_prepare(
+                    rt.dir_meta,
+                    rt._state_reads,
+                    out,
+                    ids,
+                    weights,
+                    num_valid_tokens,
+                    wave_ids,
+                    wave_weights,
+                    rt.prefill_active_flag,
+                    rt.active_count,
+                    rt._active_reads,
+                    rt.prefill_cold_experts,
+                    rt.prefill_cold_count,
+                    rt.prefill_wave_slots,
+                    rt.prefill_wave_comp,
+                    rt.prefill_wave_cookies,
+                    rt.prefill_wave_rslots,
+                    rt.vram_slot_byte_off,
+                    rt.ram_slot_byte_off,
+                    rt.expert_rate_all,
+                    rt.rate_bytes,
+                    self._layer_w13_base_upload,
+                    self._layer_w2_base,
+                    self._layer_handle,
+                    E,
+                    wave_idx,
+                    wave_cap,
+                    rt.cache_dir,
+                    wave_n_cmds,
+                    wave_dev_pool,
+                    wave_unpack_scratch,
+                    self._atoms_per_expert,
+                    self._hidden_size,
+                    wave_writeback,
+                )
+                part = self.staged(
+                    source,
+                    wave_ids,
+                    wave_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
+                _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
             return (out, None) if defer_join else out
 
         # Staged prefill chunk-tiled path (non-direct-pool formats such as MXFP4 or a4_prefill).
@@ -763,6 +1122,7 @@ class PreparedTieredRoutedExperts:
                     rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
+            self._expand_staged_csf_scales(rt)
             part = self.staged(
                 source,
                 local_ids,

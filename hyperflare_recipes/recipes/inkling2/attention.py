@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, validate_commit_counts
 from hyperflare_recipes.components.head_gate import PreparedHeadGate
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
@@ -154,6 +154,38 @@ class LayerCache:
                    pool.history(layer, "value_convolution"))
 
 
+@dataclass(frozen=True)
+class VerifyLayerBatch:
+    """Per-layer staging slab references and slot indices for batched verify forward."""
+
+    kv_raw: torch.Tensor
+    conv_slot: int
+    local_k_fp8: torch.Tensor | None = None
+    local_v_fp8: torch.Tensor | None = None
+    local_idx: int = -1
+    hidden_raw: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class VerifyBatchSlabs:
+    """Allocated verify-forward staging slabs consumed by PreparedDecoder.commit."""
+
+    kv_raw: torch.Tensor
+    hidden_raw: torch.Tensor
+    local_k_fp8: torch.Tensor | None
+    local_v_fp8: torch.Tensor | None
+
+    def for_layer(self, index: int, local_idx: int) -> VerifyLayerBatch:
+        return VerifyLayerBatch(
+            kv_raw=self.kv_raw,
+            conv_slot=2 * index,
+            local_k_fp8=self.local_k_fp8,
+            local_v_fp8=self.local_v_fp8,
+            local_idx=local_idx,
+            hidden_raw=self.hidden_raw,
+        )
+
+
 def ring_slots(positions, rows, ring, row_pages):
     """Flat cache slots of positions in their requests' rings."""
     slot = positions.clamp_min(0).remainder(ring)
@@ -191,6 +223,100 @@ def rotated_verify_ring(metadata, ring, window, row_pages):
     pages = m.state_rows[:, None] * row_pages + (first[:, None] + columns).remainder(count)
     lengths = torch.where(m.lengths > 0, m.starts + m.lengths - first * PAGE_TOKENS, 0)
     return pages.int(), lengths.int()
+
+
+class PreparedRingWindow:
+    """Prepared Triton staging and accepted-prefix retention for local sliding-window K/V rings."""
+
+    @staticmethod
+    def staged_page_count(window, max_query_tokens):
+        return -(-(window - 1 + max_query_tokens) // PAGE_TOKENS)
+
+    def __init__(self, key_rings, value_rings, key, value, metadata, *, ring, window, tokens,
+                 counts, mode="prefill", staged_key=None, staged_value=None, staged_lengths=None):
+        if mode not in ("prefill", "verify"):
+            raise ValueError(f"unsupported ring window mode: {mode}")
+        self.key_rings, self.value_rings = key_rings, value_rings
+        self.ring, self.window = ring, window
+        self.kv_heads, self.dim = key.shape[1], key.shape[2]
+        self._requests = metadata.lengths.numel()
+        self._tokens = tokens
+        if key.shape != (tokens, self.kv_heads, self.dim) or value.shape != (tokens, self.kv_heads, self.dim):
+            raise ValueError("ring window key and value examples must match (tokens, kv_heads, dim)")
+        if counts.numel() != self._requests:
+            raise ValueError("ring window retain counts must match the prepared request capacity")
+        row_elems = self.kv_heads * self.dim
+        block_e = triton.next_power_of_2(row_elems)
+        row_stride = key_rings.stride(0)
+        if value_rings.stride(0) != row_stride or key_rings.stride(1) != 1 or value_rings.stride(1) != 1:
+            raise ValueError("ring staging requires matching row strides and contiguous ring elements")
+        retain_w = min(metadata.max_query_tokens, ring)
+        self._retain_opts = dict(
+            RING_LEN=ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
+            BLOCK_E=block_e, num_warps=4,
+        )
+        self._retain_grid = (self._requests, retain_w, 1)
+        self._retain_compiled = prepare_triton(
+            _retain_kv_kernel,
+            (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
+             metadata.state_rows, metadata.starts, counts, metadata.query_start_loc),
+            self._retain_grid, **self._retain_opts,
+        ).compiled
+        self.staged_pages = 0
+        self._stage_prepared = False
+        self._stage_compiled = self._stage_opts = self._stage_grid = None
+        if mode == "prefill":
+            if staged_key is None or staged_value is None or staged_lengths is None:
+                raise ValueError("prefill ring staging requires example staged_key, staged_value, and staged_lengths")
+            self.staged_pages = self.staged_page_count(window, metadata.max_query_tokens)
+            cap = self.staged_pages * PAGE_TOKENS
+            self._stage_opts = dict(
+                RING_LEN=ring, RING_ROW_STRIDE=row_stride, WINDOW=window, CAPACITY=cap,
+                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+            )
+            self._stage_grid = (self._requests, cap, 1)
+            self._stage_compiled = prepare_triton(
+                _stage_kv_kernel,
+                (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
+                 metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
+                 staged_key, staged_value, staged_lengths),
+                self._stage_grid, **self._stage_opts,
+            ).compiled
+            self._stage_prepared = True
+
+    def _validate_inputs(self, key, value, m):
+        if m.lengths.numel() != self._requests:
+            raise ValueError("ring window metadata request count differs from the prepared grid")
+        expected = (self._tokens, self.kv_heads, self.dim)
+        if key.shape != expected or value.shape != expected:
+            raise ValueError("ring window key and value shapes differ from the prepared capacity")
+
+    def stage(self, key, value, m):
+        if not self._stage_prepared:
+            raise RuntimeError("ring staging is only prepared in prefill mode")
+        self._validate_inputs(key, value, m)
+        count = self._requests * self.staged_pages
+        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        lengths = torch.empty((self._requests,), dtype=torch.int32, device=key.device)
+        launch_triton(
+            _stage_kv_kernel, self._stage_compiled,
+            (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,
+             m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
+            self._stage_grid, **self._stage_opts,
+        )
+        return staged_key, staged_value, lengths
+
+    def retain(self, key, value, counts, m):
+        self._validate_inputs(key, value, m)
+        if counts.numel() != self._requests:
+            raise ValueError("ring window retain counts differ from the prepared request capacity")
+        launch_triton(
+            _retain_kv_kernel, self._retain_compiled,
+            (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,
+             m.state_rows, m.starts, counts, m.query_start_loc),
+            self._retain_grid, **self._retain_opts,
+        )
 
 
 class PreparedAttention(torch.nn.Module):
@@ -255,53 +381,35 @@ class PreparedAttention(torch.nn.Module):
         slots = example("inkling.attention.slots", (tokens,), torch.int64)
         requests = metadata.lengths.numel()
         self.writer = None
-        self._stage_compiled = self._stage_tail_compiled = self._retain_compiled = None
-        self._stage_opts = self._stage_tail_opts = self._retain_opts = None
-        self._stage_grid = self._stage_tail_grid = self._retain_grid = None
+        self._ring_window = None
+        self._stage_tail_compiled = self._stage_tail_opts = self._stage_tail_grid = None
         self.tail_pages = 0
         tail_arguments = {}
         tail_functional = {}
         if self.local and mode in ("prefill", "verify"):
-            row_elems = self.kv_heads * self.dim
-            block_e = triton.next_power_of_2(row_elems)
-            row_stride = cache.key_rings.stride(0)
-            if cache.value_rings.stride(0) != row_stride or cache.key_rings.stride(1) != 1 or cache.value_rings.stride(1) != 1:
-                raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-            retain_w = min(metadata.max_query_tokens, self.ring)
             counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
-            self._retain_opts = dict(
-                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
-                BLOCK_E=block_e, num_warps=4,
-            )
-            self._retain_grid = (requests, retain_w, 1)
-            self._retain_compiled = prepare_triton(
-                _retain_kv_kernel,
-                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                 metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
-                self._retain_grid, **self._retain_opts,
-            ).compiled
             if mode == "prefill":
-                self.staged_pages = -(-(self.window - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
+                self.staged_pages = PreparedRingWindow.staged_page_count(self.window, metadata.max_query_tokens)
                 count = requests * self.staged_pages
                 cache_key = example("inkling.attention.staged_key", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
                 cache_value = example("inkling.attention.staged_value", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
                 pages = torch.arange(count, dtype=torch.int32, device=device).view(requests, self.staged_pages)
                 self.staged_table = pages
-                cap = self.staged_pages * PAGE_TOKENS
                 out_len = example("inkling.attention.staged_lengths", (requests,), torch.int32)
-                self._stage_opts = dict(
-                    RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=cap,
-                    ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+                self._ring_window = PreparedRingWindow(
+                    cache.key_rings, cache.value_rings, key, value, metadata,
+                    ring=self.ring, window=self.window, tokens=tokens, mode=mode,
+                    counts=counts_ex, staged_key=cache_key, staged_value=cache_value, staged_lengths=out_len,
                 )
-                self._stage_grid = (requests, cap, 1)
-                self._stage_compiled = prepare_triton(
-                    _stage_kv_kernel,
-                    (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                     metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
-                     cache_key, cache_value, out_len),
-                    self._stage_grid, **self._stage_opts,
-                ).compiled
             else:
+                self._ring_window = PreparedRingWindow(
+                    cache.key_rings, cache.value_rings, key, value, metadata,
+                    ring=self.ring, window=self.window, tokens=tokens, mode=mode,
+                    counts=counts_ex,
+                )
+                row_elems = self.kv_heads * self.dim
+                block_e = triton.next_power_of_2(row_elems)
+                row_stride = cache.key_rings.stride(0)
                 cache_key, cache_value = cache.key, cache.value
                 pages = example("inkling.attention.verify_ring_table", (requests, self.ring // PAGE_TOKENS + 1), torch.int32)
                 self.tail_pages = -(-(PAGE_TOKENS - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
@@ -349,7 +457,7 @@ class PreparedAttention(torch.nn.Module):
                else {"relative_bias": None}),
             **tail_functional)
 
-    def project(self, streams, metadata):
+    def project(self, streams, metadata, *, verify_batch=None):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
         inputs = streams if len(streams) == len(self.projections) else streams * len(self.projections)
@@ -361,7 +469,17 @@ class PreparedAttention(torch.nn.Module):
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
         k_dyn = None if self.local else parts["key_lags"].reshape(dynamic_shape)
         v_dyn = None if self.local else parts["value_lags"].reshape(dynamic_shape)
-        if self.mode == "decode" and tokens == m.state_rows.numel():
+        if verify_batch is not None:
+            if self.mode != "verify":
+                raise ValueError(f"verify_batch is only valid when mode == 'verify', got {self.mode!r}")
+            key = self.key_convolution.forward_save_raw(
+                key_raw, m, verify_batch.kv_raw, verify_batch.conv_slot, dynamic=k_dyn
+            )
+            value = self.value_convolution.forward_save_raw(
+                value_raw, m, verify_batch.kv_raw, verify_batch.conv_slot + 1, dynamic=v_dyn
+            )
+            key_previous = value_previous = None
+        elif self.mode == "decode" and tokens == m.state_rows.numel():
             key = self.key_convolution.forward_and_commit(key_raw, m, dynamic=k_dyn)
             value = self.value_convolution.forward_and_commit(value_raw, m, dynamic=v_dyn)
             key_previous = value_previous = None
@@ -374,18 +492,25 @@ class PreparedAttention(torch.nn.Module):
         tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
         query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
                         tau=tau)
-        key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
-        value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
+        if verify_batch is not None and self.local and verify_batch.local_k_fp8 is not None:
+            key, value = _clip_k_norm_v_save_fp8_call(
+                key.reshape(tokens, kv_heads, dim), value.reshape(tokens, kv_heads, dim),
+                verify_batch.local_k_fp8, verify_batch.local_v_fp8, verify_batch.local_idx,
+                float(t.qk_clip), float(t.eps),
+            )
+        else:
+            key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
+            value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
         relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
                            scale=self.weights.relative_clip_scale, tau=tau)
         return dict(query=query, key=key, value=value, relative=relative, sink=parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format),
                     gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
                     key_previous=key_previous, value_previous=value_previous)
 
-    def attend(self, streams, metadata):
+    def attend(self, streams, metadata, *, verify_batch=None):
         """The gated attention `[tokens, heads * dim]` and its partial output projection."""
         m = metadata
-        values = self.project(streams, m)
+        values = self.project(streams, m, verify_batch=verify_batch)
         if self.mode == "prefill":
             attended = self._prefill(values, m)
         elif self.mode == "verify":
@@ -400,26 +525,10 @@ class PreparedAttention(torch.nn.Module):
         return self.attend(streams, metadata)[1]
 
     def _stage_kv(self, key, value, m):
-        requests = m.lengths.numel()
-        count = requests * self.staged_pages
-        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
-        launch_triton(
-            _stage_kv_kernel, self._stage_compiled,
-            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
-             m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
-            self._stage_grid, **self._stage_opts,
-        )
-        return staged_key, staged_value, lengths
+        return self._ring_window.stage(key, value, m)
 
     def _retain_kv(self, key, value, counts, m):
-        launch_triton(
-            _retain_kv_kernel, self._retain_compiled,
-            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
-             m.state_rows, m.starts, counts, m.query_start_loc),
-            self._retain_grid, **self._retain_opts,
-        )
+        self._ring_window.retain(key, value, counts, m)
 
     def _prefill(self, v, m):
         key, value = v["key"], v["value"]
@@ -486,6 +595,11 @@ class PreparedAttention(torch.nn.Module):
 
 
 @triton.jit
+def _to_fp8_e4m3(x):
+    return tl.minimum(tl.maximum(x.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+
+
+@triton.jit
 def _stage_kv_kernel(
     KeyRings, ValRings, KeyVals, ValVals,
     StateRows, Starts, Lengths, QueryStartLoc,
@@ -525,10 +639,8 @@ def _stage_kv_kernel(
         qstart = tl.load(QueryStartLoc + b).to(tl.int64)
         idx = tl.minimum(tl.maximum(qstart + pos - start, 0), MAX_TOKENS - 1)
         val_offset = idx * ROW_ELEMS
-        k_bf = tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        v_bf = tl.load(ValVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        k_fp8 = tl.minimum(tl.maximum(k_bf, -448.0), 448.0).to(tl.float8e4nv)
-        v_fp8 = tl.minimum(tl.maximum(v_bf, -448.0), 448.0).to(tl.float8e4nv)
+        k_fp8 = _to_fp8_e4m3(tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0))
+        v_fp8 = _to_fp8_e4m3(tl.load(ValVals + val_offset + cols, mask=mask, other=0.0))
         tl.store(OutKey + out_offset + cols, k_fp8, mask=mask)
         tl.store(OutVal + out_offset + cols, v_fp8, mask=mask)
 
@@ -569,10 +681,8 @@ def _stage_tail_kv_kernel(
         qstart = tl.load(QueryStartLoc + b).to(tl.int64)
         idx = tl.minimum(tl.maximum(qstart + j - prefix, 0), MAX_TOKENS - 1)
         val_offset = idx * ROW_ELEMS
-        k_bf = tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        v_bf = tl.load(ValVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        k_fp8 = tl.minimum(tl.maximum(k_bf, -448.0), 448.0).to(tl.float8e4nv)
-        v_fp8 = tl.minimum(tl.maximum(v_bf, -448.0), 448.0).to(tl.float8e4nv)
+        k_fp8 = _to_fp8_e4m3(tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0))
+        v_fp8 = _to_fp8_e4m3(tl.load(ValVals + val_offset + cols, mask=mask, other=0.0))
         tl.store(OutKey + out_offset + cols, k_fp8, mask=mask)
         tl.store(OutVal + out_offset + cols, v_fp8, mask=mask)
 
@@ -601,10 +711,8 @@ def _retain_kv_kernel(
 
     cols = tl.arange(0, BLOCK_E)
     mask = cols < ROW_ELEMS
-    k_bf = tl.load(KeyVals + tok_idx * ROW_ELEMS + cols, mask=mask, other=0.0).to(tl.float32)
-    v_bf = tl.load(ValVals + tok_idx * ROW_ELEMS + cols, mask=mask, other=0.0).to(tl.float32)
-    k_fp8 = tl.minimum(tl.maximum(k_bf, -448.0), 448.0).to(tl.float8e4nv)
-    v_fp8 = tl.minimum(tl.maximum(v_bf, -448.0), 448.0).to(tl.float8e4nv)
+    k_fp8 = _to_fp8_e4m3(tl.load(KeyVals + tok_idx * ROW_ELEMS + cols, mask=mask, other=0.0))
+    v_fp8 = _to_fp8_e4m3(tl.load(ValVals + tok_idx * ROW_ELEMS + cols, mask=mask, other=0.0))
     ring_offset = srow * RING_ROW_STRIDE + slot * ROW_ELEMS
     tl.store(KeyRings + ring_offset + cols, k_fp8, mask=mask)
     tl.store(ValRings + ring_offset + cols, v_fp8, mask=mask)
@@ -613,3 +721,122 @@ def _retain_kv_kernel(
 def _page_slots(m):
     page = m.token_page_table.gather(1, (m.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
     return torch.where((m.positions >= 0) & (page >= 0), page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
+
+
+@triton.jit
+def _clip_k_norm_v_save_fp8(
+    KIn, VIn, KOut, VOut, KSlab, VSlab, local_idx,
+    TOTAL_ROWS: tl.constexpr, DIM: tl.constexpr, CLIP_THRESH: tl.constexpr, EPS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Fused K L2-clip, unit-gain V RMSNorm, and FP8 ring staging into KSlab/VSlab[local_idx]."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < DIM
+    off = row * DIM + cols
+    slab_off = tl.cast(local_idx, tl.int64) * (TOTAL_ROWS * DIM) + off
+
+    k = tl.load(KIn + off, mask=mask, other=0.0).to(tl.float32)
+    k_norm = tl.sqrt(tl.sum(k * k, axis=0))
+    k_scale = tl.minimum(CLIP_THRESH / (k_norm + 1e-6), 1.0)
+    k_bf = (k * k_scale).to(tl.bfloat16)
+    tl.store(KOut + off, k_bf, mask=mask)
+    tl.store(KSlab + slab_off, _to_fp8_e4m3(k_bf), mask=mask)
+
+    v = tl.load(VIn + off, mask=mask, other=0.0).to(tl.float32)
+    v_inv = tl.rsqrt(tl.sum(v * v, axis=0) / DIM + EPS)
+    v_bf = (v * v_inv).to(tl.bfloat16)
+    tl.store(VOut + off, v_bf, mask=mask)
+    tl.store(VSlab + slab_off, _to_fp8_e4m3(v_bf), mask=mask)
+
+
+def _clip_k_norm_v_save_fp8_call(k_in, v_in, k_slab, v_slab, local_idx, clip_thresh, eps):
+    k_in = k_in.contiguous()
+    v_in = v_in.contiguous()
+    if k_in.ndim != 3 or k_in.shape != v_in.shape or k_in.dtype != torch.bfloat16 or v_in.dtype != torch.bfloat16:
+        raise ValueError("fused K-clip/V-norm requires matching 3D BF16 key and value tensors")
+    tokens, kv_heads, dim = k_in.shape
+    row_elems = kv_heads * dim
+    if (k_slab.ndim != 3 or v_slab.shape != k_slab.shape or k_slab.shape[1:] != (tokens, row_elems)
+            or k_slab.dtype != KV_DTYPE or v_slab.dtype != KV_DTYPE
+            or k_slab.device != k_in.device or v_slab.device != k_in.device
+            or not k_slab.is_contiguous() or not v_slab.is_contiguous()):
+        raise ValueError("local FP8 slabs must be contiguous KV_DTYPE [n_local, tokens, kv_heads * dim]")
+    if not isinstance(local_idx, int) or isinstance(local_idx, bool) or not (0 <= local_idx < k_slab.shape[0]):
+        raise ValueError(f"local_idx must be an int in [0, {k_slab.shape[0]}), got {local_idx!r}")
+    total_rows = tokens * kv_heads
+    k_out = torch.empty_like(k_in)
+    v_out = torch.empty_like(v_in)
+    block_d = triton.next_power_of_2(dim)
+    warps = 2 if block_d <= 128 else 4
+    torch.library.wrap_triton(_clip_k_norm_v_save_fp8)[(total_rows,)](
+        k_in, v_in, k_out, v_out, k_slab, v_slab, local_idx,
+        total_rows, dim, clip_thresh, eps, block_d, num_warps=warps, enable_fp_fusion=False,
+    )
+    return k_out, v_out
+
+
+@triton.jit
+def _batched_retain_kv_fp8_kernel(
+    KeySlabFP8, ValSlabFP8, BackingFP8, KeyOffsets, ValOffsets,
+    StateRows, Starts, Counts, QueryStartLoc,
+    RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr,
+    ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_E: tl.constexpr,
+):
+    """Batched commit of all local sliding-window FP8 K/V rings in one launch."""
+    layer = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    j = tl.program_id(2).to(tl.int64)
+    count = tl.load(Counts + b).to(tl.int64)
+    offset = tl.maximum(count - RING_LEN, 0)
+    k_idx = offset + j
+    if k_idx >= count:
+        return
+    srow = tl.load(StateRows + b).to(tl.int64)
+    if srow < 0:
+        return
+    start = tl.load(Starts + b).to(tl.int64)
+    pos = start + k_idx
+    if pos < 0:
+        return
+    qstart = tl.load(QueryStartLoc + b).to(tl.int64)
+    slot = pos % RING_LEN
+    tok_idx = tl.minimum(tl.maximum(qstart + k_idx, 0), MAX_TOKENS - 1)
+
+    k_off = tl.load(KeyOffsets + layer)
+    v_off = tl.load(ValOffsets + layer)
+    base = srow * RING_ROW_STRIDE + slot * ROW_ELEMS
+    slab_base = (layer * MAX_TOKENS + tok_idx) * ROW_ELEMS
+    for c0 in tl.static_range(0, ROW_ELEMS, BLOCK_E):
+        cols = c0 + tl.arange(0, BLOCK_E)
+        mask = cols < ROW_ELEMS
+        k_fp8 = tl.load(KeySlabFP8 + slab_base + cols, mask=mask)
+        v_fp8 = tl.load(ValSlabFP8 + slab_base + cols, mask=mask)
+        tl.store(BackingFP8 + base + k_off + cols, k_fp8, mask=mask)
+        tl.store(BackingFP8 + base + v_off + cols, v_fp8, mask=mask)
+
+
+def batched_retain_kv_fp8(
+    key_slab_fp8, val_slab_fp8, backing_fp8, key_offsets, val_offsets,
+    counts, metadata, *, ring_len, ring_row_stride, retain_w,
+):
+    if (key_slab_fp8.ndim != 3 or val_slab_fp8.shape != key_slab_fp8.shape
+            or key_slab_fp8.dtype != KV_DTYPE or val_slab_fp8.dtype != KV_DTYPE
+            or not key_slab_fp8.is_contiguous() or not val_slab_fp8.is_contiguous()):
+        raise ValueError("batched_retain_kv_fp8 requires matching contiguous KV_DTYPE [n_local, tokens, row_elems] slabs")
+    n_local, max_tokens, row_elems = key_slab_fp8.shape
+    if (backing_fp8.ndim != 2 or backing_fp8.dtype != KV_DTYPE or not backing_fp8.is_contiguous()
+            or backing_fp8.stride(0) != ring_row_stride or backing_fp8.device != key_slab_fp8.device):
+        raise ValueError("batched_retain_kv_fp8 requires contiguous 2D KV_DTYPE backing matching ring_row_stride")
+    if (key_offsets.shape != (n_local,) or val_offsets.shape != (n_local,)
+            or key_offsets.dtype != torch.int64 or val_offsets.dtype != torch.int64
+            or not key_offsets.is_contiguous() or not val_offsets.is_contiguous()):
+        raise ValueError("batched_retain_kv_fp8 offsets must be contiguous int64 [n_local]")
+    validate_commit_counts(counts, metadata, key_slab_fp8.device, "batched_retain_kv_fp8 counts must match request rows")
+    block_e = min(1024, triton.next_power_of_2(row_elems))
+    torch.library.wrap_triton(_batched_retain_kv_fp8_kernel)[(n_local, counts.numel(), retain_w)](
+        key_slab_fp8, val_slab_fp8, backing_fp8, key_offsets, val_offsets,
+        metadata.state_rows, metadata.starts, counts, metadata.query_start_loc,
+        RING_LEN=ring_len, RING_ROW_STRIDE=ring_row_stride, ROW_ELEMS=row_elems,
+        MAX_TOKENS=max_tokens, BLOCK_E=block_e, num_warps=4,
+    )

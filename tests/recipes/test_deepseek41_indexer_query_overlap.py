@@ -51,7 +51,7 @@ def test_attention_joins_indexer_before_selection_and_query_after():
     class _Concurrent:
         has_indexer = True
 
-        def start(self, query_low, source, layer_angles, *, index_angles=None, encoded_bases=None):
+        def start(self, query_low, source, layer_angles, *, index_angles=None, encoded_bases=None, anchors=()):
             events.append("start")
             return ("pending",)
 

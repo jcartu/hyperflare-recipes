@@ -67,7 +67,8 @@ def observe_moe(moe, readback):
 
     def project(source):
         logits = projection(source)
-        readback.router_logits.copy_(logits)
+        router_logits = logits[:, :moe.num_experts] if moe._packed_router_gate else logits
+        readback.router_logits.copy_(router_logits)
         return logits
 
     def route(logits):
@@ -90,11 +91,14 @@ def observe_moe(moe, readback):
 
 @pytest.fixture(scope="module")
 def manifest():
+    default = Path("/data/checkpoint-releases/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD")
+    snapshot = Path(os.environ.get("FLARE_QWEN38_SNAPSHOT", default))
+    if not snapshot.is_dir():
+        pytest.skip("exact Qwen checkpoint snapshot is unavailable")
     if not os.environ.get("CUDA_VISIBLE_DEVICES"):
         pytest.fail("assign a CUDA device explicitly")
     assert torch.cuda.get_device_capability(0) in ((12, 0), (12, 1))
-    default = Path("/data/checkpoint-releases/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD")
-    return inspect_qwen38_checkpoint(Path(os.environ.get("FLARE_QWEN38_SNAPSHOT", default)))
+    return inspect_qwen38_checkpoint(snapshot)
 
 
 def _metrics(actual, expected):

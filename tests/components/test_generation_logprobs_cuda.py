@@ -221,7 +221,7 @@ def test_native_two_frame_readback_copies_requesting_frames_and_decodes_requesti
     live = torch.tensor([2], dtype=torch.int32, device=device)
     frame = torch.tensor([0], dtype=torch.int32, device=device)
     sequence = torch.tensor([1], dtype=torch.int64, device=device)
-    from b12x.sequence._shared.disk_table import MappedHostAllocation
+    from ignition.preparation.storage_views import MappedHostAllocation
     from dataclasses import replace
     mapping = None
     if mapped:

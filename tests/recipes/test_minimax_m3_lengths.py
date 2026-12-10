@@ -46,13 +46,13 @@ def test_decoder_layers_share_invocation_cache_lengths(device, fused):
     decoder.norm = lambda source, indices: source[indices]
     decoder.head = lambda source: source.clone()
     assert decoder.scratch_tensors() == ()
-    forward = decoder if device == "cpu" else compile_forward(decoder)
+    forward = (lambda: decoder(metadata)) if device == "cpu" else compile_forward(lambda: decoder(metadata))
     graph = None
     if device != "cpu":
-        forward(metadata)
+        forward()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            forward(metadata)
+            forward()
     starts = [0, 127, 128, 4095, 4096, 1048570, 65535, 131071]
     for counts in ([1, 6, 0, 1, 6, 6, 0, 2], [0] * rows, [6, 1, 6, 0, 1, 0, 6, 6]):
         metadata.starts.copy_(torch.tensor(starts, dtype=torch.int32, device=device))
@@ -62,7 +62,7 @@ def test_decoder_layers_share_invocation_cache_lengths(device, fused):
         observed.fill_(-197)
         allocated = torch.cuda.memory_allocated() if graph is not None else None
         if graph is None:
-            result = forward(metadata)
+            result = forward()
             assert len(result) == 4 and result[2:] == (None, None)
         else:
             graph.replay()

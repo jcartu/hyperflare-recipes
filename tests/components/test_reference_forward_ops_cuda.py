@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 @pytest.mark.parametrize("repeat_direct", [False, True])
 @torch.no_grad()
 def test_reference_mhc_complete_compilation(rows, shifted, repeat_direct):
+    pytest.importorskip("deepinfer")
     from deepinfer.model_executor.layers.layernorm import RMSNorm
     from deepinfer.model_executor.layers.linear import bf16_gemm_nt
     from deepinfer.model_executor.layers.tilelang_ops.gather import gather
@@ -109,6 +110,7 @@ def test_reference_mhc_complete_compilation(rows, shifted, repeat_direct):
 @pytest.mark.parametrize("normalized", [False, True])
 @torch.no_grad()
 def test_reference_projection_compilation_and_accumulator(rows, normalized):
+    pytest.importorskip("deepinfer")
     import deep_gemm
     import tile_kernels
     from deepinfer.model_executor.layers.linear import get_fp8_cast_params
@@ -161,6 +163,7 @@ def test_reference_projection_compilation_and_accumulator(rows, normalized):
 @pytest.mark.parametrize("format_name", ["V41_FORMAT", "V41_FP4_FORMAT", "FP4_INDEX_KV_FORMAT"])
 @torch.no_grad()
 def test_reference_fused_transform_compilation(rows, format_name):
+    pytest.importorskip("deepinfer")
     from deepinfer.model_executor.layers.tilelang_ops import cache_common
     from deepinfer.model_executor.layers.tilelang_ops.fused_transform import (
         CastArgs, HadamardArgs, KVCacheOutArgs, NormArgs, RopeArgs,

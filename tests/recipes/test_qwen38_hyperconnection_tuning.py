@@ -321,7 +321,7 @@ def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
     noncontig_state = torch.empty((tokens, 10241), dtype=torch.bfloat16, device="meta")[:, :10240]
     noncontig_block = torch.empty((tokens, 2561), dtype=torch.bfloat16, device="meta")[:, :2560]
     noncontig_inj = torch.empty((4, tokens), dtype=torch.bfloat16, device="meta").t()
-    noncontig_gate = torch.empty((tokens, 2), dtype=torch.bfloat16, device="meta")[:, :1]
+    noncontig_gate = torch.empty_strided((tokens, 1), (4, 2), dtype=torch.bfloat16, device="meta")
 
     cn_grid = (tokens * 4, 1, 1)
     cn_opts = {"FUSE_MLP": False}
@@ -354,7 +354,7 @@ def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
     with pytest.raises(ValueError, match="shared_gate"):
         launch_combine_norm(
             state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
-            shared_projected=shared_proj, shared_gate=noncontig_gate,
+            shared_projected=shared_proj, shared_gate=shared_gate[: tokens - 1],
         )
 
     spec_plain = (cn_grid, {"FUSE_MLP": False}, (1, 1, 1), {}, 324, tokens)

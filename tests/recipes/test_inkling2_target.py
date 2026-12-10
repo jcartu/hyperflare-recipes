@@ -22,7 +22,7 @@ from hyperflare_recipes.recipes.inkling2.pool import RankGeometry, continuation_
 def configuration():
     path = Path(os.environ.get('FLARE_INKLING2_SNAPSHOT', '/data/models/Inkling-2-Small-NVFP4')) / 'config.json'
     if not path.is_file():
-        pytest.skip('requires the Inkling 2 checkpoint configuration')
+        path = Path(__file__).parent / 'fixtures/inkling2_small_nvfp4_config.json'
     return json.loads(path.read_text())
 
 
@@ -32,12 +32,12 @@ def test_target_and_draft_state_geometry(configuration):
     layout = continuation_layout(config.text, geometry, config.draft)
     assert (geometry.heads, geometry.kv_heads, geometry.ring) == (12, 2, 1152)
     assert config.text.global_layers == (5, 11, 17, 23, 29, 35, 41, 47)
-    assert sum(shape[0] for _, shape in page_specs(config.text, geometry, config.draft)) == 655360
-    assert layout.row_bytes == 31293440
+    assert sum(shape[0] for _, shape in page_specs(config.text, geometry, config.draft)) == 589824
+    assert layout.row_bytes == 29130752
     assert len([r for r in layout.regions if r.name.startswith('layer') and r.name.endswith('convolution')]) == 192
     for layer in (0, 1, 3, 4):
         assert layout.region(f'draft{layer}.key').shape == (1024, 2, 128)
-        assert layout.region(f'draft{layer}.key').dtype == torch.bfloat16
+        assert layout.region(f'draft{layer}.key').dtype == torch.float8_e4m3fn
     assert layout.region('draft.rnn_context').shape == (4608,)
     assert TensorParallelShard(3, 4).padded_partition(config.text.vocabulary, alignment=64) == (150912, 201216)
 
@@ -113,6 +113,8 @@ def test_checkpoint_attention_fp8_and_fp32_projection(configuration, layer, mode
     from hyperflare_recipes.recipes.inkling2.weights import InklingWeightLoader
 
     snapshot = Path(os.environ.get('FLARE_INKLING2_SNAPSHOT', '/data/models/Inkling-2-Small-NVFP4'))
+    if not (snapshot / 'config.json').is_file():
+        pytest.skip('requires the Inkling 2 checkpoint snapshot')
     device = torch.device('cuda', 0)
     config = ModelConfig.from_dict(configuration)
     shard = TensorParallelShard(0, 4)
@@ -164,44 +166,69 @@ def test_checkpoint_attention_fp8_and_fp32_projection(configuration, layer, mode
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
 def test_accepted_window_prefix_commits_replay_without_candidate_mutation():
-    from hyperflare_recipes.recipes.inkling2.attention import retain_batch, stage_batch
+    from hyperflare_recipes.recipes.inkling2.attention import PreparedRingWindow
+    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE, PAGE_TOKENS
 
     device = torch.device('cuda', 0)
     m = _metadata([8, 8, 8], [0, 1150, 3499], device)
     m.state_rows.copy_(torch.tensor([3, 1, 2], device=device))
-    initial = torch.randn(5, 1152, 2, 128, device=device).to(torch.float8_e4m3fn)
-    rings = initial.clone().view(torch.uint8).view(5, -1)
+    initial_k = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
+    initial_v = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
+    rings = initial_k.clone().view(torch.uint8).view(5, -1)
+    val_rings = initial_v.clone().view(torch.uint8).view(5, -1)
+    keys = torch.randn(24, 2, 128, dtype=torch.bfloat16, device=device)
     values = torch.randn(24, 2, 128, dtype=torch.bfloat16, device=device)
-    staged, lengths = stage_batch(rings, values, m, window=1024, pages=9)
-    torch.testing.assert_close(rings, initial.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    counts = torch.zeros(3, dtype=torch.int32, device=device)
+    staged_pages = PreparedRingWindow.staged_page_count(1024, m.max_query_tokens)
+    staged_key_ex = torch.empty((3 * staged_pages, PAGE_TOKENS, 2, 128), dtype=KV_DTYPE, device=device)
+    staged_val_ex = torch.empty((3 * staged_pages, PAGE_TOKENS, 2, 128), dtype=KV_DTYPE, device=device)
+    staged_len_ex = torch.empty((3,), dtype=torch.int32, device=device)
+    ring_window = PreparedRingWindow(
+        rings, val_rings, keys, values, m,
+        ring=1152, window=1024, tokens=24, mode='prefill', counts=counts,
+        staged_key=staged_key_ex, staged_value=staged_val_ex, staged_lengths=staged_len_ex,
+    )
+    assert ring_window.staged_pages == 9
+    with pytest.raises(ValueError, match="shapes differ"):
+        ring_window.stage(keys[:8], values[:8], m)
+    with pytest.raises(ValueError, match="retain counts differ"):
+        ring_window.retain(keys, values, counts[:2], m)
+    staged, staged_val, lengths = ring_window.stage(keys, values, m)
+    torch.testing.assert_close(rings, initial_k.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    torch.testing.assert_close(val_rings, initial_v.view(torch.uint8).view(5, -1), rtol=0, atol=0)
     assert lengths.tolist() == [8, 1031, 1031]
     for lane, start in enumerate(m.starts.tolist()):
         first = max(start - 1023, 0)
-        expected = torch.cat((initial[m.state_rows[lane], first % 1152:].bfloat16(), initial[m.state_rows[lane], :first % 1152].bfloat16()))
-        previous = expected[:start - first]
-        retained = torch.cat((previous, values[lane * 8:(lane + 1) * 8])).to(torch.float8_e4m3fn)
-        actual = staged.view(3, 1152, 2, 128)[lane]
-        torch.testing.assert_close(actual[:retained.shape[0]].view(torch.uint8), retained.view(torch.uint8), rtol=0, atol=0)
-        assert not actual[retained.shape[0]:].view(torch.uint8).any()
-    counts = torch.zeros(3, dtype=torch.int32, device=device)
-    retain_batch(rings, values, counts, m)
+        for initial, payload, staged_buf in ((initial_k, keys, staged), (initial_v, values, staged_val)):
+            expected = torch.cat((initial[m.state_rows[lane], first % 1152:].bfloat16(), initial[m.state_rows[lane], :first % 1152].bfloat16()))
+            previous = expected[:start - first]
+            retained = torch.cat((previous, payload[lane * 8:(lane + 1) * 8])).to(KV_DTYPE)
+            actual = staged_buf.view(3, 1152, 2, 128)[lane]
+            torch.testing.assert_close(actual[:retained.shape[0]].view(torch.uint8), retained.view(torch.uint8), rtol=0, atol=0)
+            assert not actual[retained.shape[0]:].view(torch.uint8).any()
+    ring_window.retain(keys, values, counts, m)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        retain_batch(rings, values, counts, m)
+        ring_window.retain(keys, values, counts, m)
     for accepted in range(9):
-        rings.copy_(initial.view(torch.uint8).view(5, -1))
+        rings.copy_(initial_k.view(torch.uint8).view(5, -1))
+        val_rings.copy_(initial_v.view(torch.uint8).view(5, -1))
         selected = [accepted, (accepted + 1) % 9, 8 - accepted]
         counts.copy_(torch.tensor(selected, dtype=torch.int32, device=device))
         before = torch.cuda.memory_stats()['allocation.all.allocated']
         graph.replay()
         torch.cuda.synchronize()
         assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
-        expected = initial.clone()
+        expected_k = initial_k.clone()
+        expected_v = initial_v.clone()
         for lane, count in enumerate(selected):
             for index in range(count):
                 position = (int(m.starts[lane]) + index) % 1152
-                expected[m.state_rows[lane], position] = values[lane * 8 + index].to(torch.float8_e4m3fn)
-        torch.testing.assert_close(rings, expected.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+                expected_k[m.state_rows[lane], position] = keys[lane * 8 + index].to(KV_DTYPE)
+                expected_v[m.state_rows[lane], position] = values[lane * 8 + index].to(KV_DTYPE)
+        torch.testing.assert_close(rings, expected_k.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+        torch.testing.assert_close(val_rings, expected_v.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    graph.reset()
 
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
@@ -209,10 +236,10 @@ def test_accepted_window_prefix_commits_replay_without_candidate_mutation():
     [(1, streams, sources, add) for streams in (1, 3) for sources in range(1, 10) for add in (False, True)]
     + [(64, 1, 5, True), (64, 3, 9, False), (4096, 1, 9, False), (4096, 3, 9, True)])
 def test_prepared_attention_residual_reference_and_capture(tokens, streams, sources, add):
+    from b12x.preparation import PreparationSession
     from cuda.bindings import driver
     from hyperflare_recipes.recipes.inkling2.arithmetic import rms_norm
     from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
-    from ignition.preparation.tuning import RecordedPreparationSession
 
     torch.manual_seed(19)
     device = torch.device('cuda', 0)
@@ -220,11 +247,9 @@ def test_prepared_attention_residual_reference_and_capture(tokens, streams, sour
     queries = torch.randn(streams, 4608, device=device) * 4608 ** -.5
     norms = tuple(torch.randn(4608, device=device).bfloat16() for _ in range(streams))
     addend = torch.randn_like(values[-1]) if add else None
-    with RecordedPreparationSession(device=device, checkpoint='inkling2-residual-fusion',
-            workload_schema='inkling2-residual', numerical_policy='default', autotune_effort='off') as session:
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
                                         session=session, name='residual', addend=add)
-        session.tune()
         reference = residual_mix(values, queries, addend=addend)
         mixture = operation.mix(values, addend=addend)
         for actual, expected in zip(mixture, reference, strict=True):
@@ -236,9 +261,10 @@ def test_prepared_attention_residual_reference_and_capture(tokens, streams, sour
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         with session.capture(), torch.cuda.graph(graph):
             outputs = operation(values, addend=addend)
+        session.freeze()
         status, _, count = driver.cuGraphGetNodes(graph.raw_cuda_graph())
         assert status == driver.CUresult.CUDA_SUCCESS
-        assert count == 1 + streams
+        assert count == 1
         for _ in range(3):
             before = torch.cuda.memory_stats()['allocation.all.allocated']
             graph.replay()
@@ -246,6 +272,7 @@ def test_prepared_attention_residual_reference_and_capture(tokens, streams, sour
             assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
             for got, want in zip(outputs, expected, strict=True):
                 torch.testing.assert_close(got, want, rtol=2 ** -7, atol=2e-5)
+        graph.reset()
 
 
 class _ResidualForward:
@@ -262,8 +289,10 @@ class _ResidualForward:
     + [(64, 1, 9, True), (8, 3, 2, False), (4096, 3, 9, False)])
 @torch.no_grad()
 def test_prepared_attention_residual_aot_restore_and_replay(tmp_path, tokens, streams, sources, add):
+    import hyperflare_recipes
+    from b12x.preparation import PreparationSession
     from ignition.preparation.aot import aot_forward
-    from ignition.preparation.tuning import RecordedPreparationSession
+    from ignition.preparation.source_identity import source_roots
     from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
 
     torch.manual_seed(47)
@@ -272,14 +301,14 @@ def test_prepared_attention_residual_aot_restore_and_replay(tmp_path, tokens, st
     queries = torch.randn(streams, 4608, device=device) * 4608 ** -.5
     norms = tuple(torch.randn(4608, device=device).bfloat16() for _ in range(streams))
     addend = torch.randn_like(values[-1]) if add else None
-    with RecordedPreparationSession(device=device, checkpoint='inkling2-residual-aot',
-            workload_schema='inkling2-residual-aot', numerical_policy='default') as session:
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
                                         session=session, name='residual', addend=add)
-        session.tune()
         forward = _ResidualForward(operation, values, addend)
         expected = forward()
-        compiled = aot_forward(forward)
+        package_root = Path(hyperflare_recipes.__file__).resolve().parent
+        with source_roots((('hyperflare_recipes', package_root),)):
+            compiled = aot_forward(forward)
         actual = compiled(forward)
         for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
@@ -304,6 +333,7 @@ def test_prepared_attention_residual_aot_restore_and_replay(tmp_path, tokens, st
             assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
             for got, want in zip(outputs, expected, strict=True):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+        graph.reset()
 
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')

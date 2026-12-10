@@ -4,7 +4,7 @@
 
 """Prepare a single- or multi-rank Gemma 4 text and Assistant MTP graph catalog."""
 
-import contextlib
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -22,6 +22,7 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.mixed_batch import (
     PreparedMixedBatch,
     PreparedMixedGeneration,
@@ -42,6 +43,7 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
+from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
@@ -221,9 +223,6 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient())
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
         from huggingface_hub import snapshot_download
@@ -236,13 +235,15 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             cache_dir=config.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         )
-    weights = ModelWeights.load(
-        manifest,
-        device,
-        shard=shard,
-        progress=progress,
-        draft_checkpoint=draft_checkpoint,
-    )
+    transient_weights = transient_storage_context(core_storage)
+    with transient_weights:
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_checkpoint=draft_checkpoint,
+        )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -699,7 +700,9 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     del m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    transient_tune = nullcontext() if core_storage is None else core_storage.transient(allow_pinned=True)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     examples.clear()
     if speculation is not None:
@@ -740,10 +743,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     if group is not None:
         torch.distributed.barrier(group=group)
     assets = {
-        "tokenizer": {
-            "path": str(snapshot / "tokenizer.json"),
-            "sha256": hashlib.sha256((snapshot / "tokenizer.json").read_bytes()).hexdigest(),
-        },
+        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
         "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
     }
     raw_eos = []

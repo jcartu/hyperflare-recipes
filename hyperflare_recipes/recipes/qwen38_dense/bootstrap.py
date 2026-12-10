@@ -4,7 +4,6 @@
 
 """Prepare a single-GPU dense Qwen text and image graph catalog with device-resident state."""
 
-import contextlib
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import partial
 import hashlib
@@ -56,6 +55,7 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
@@ -320,12 +320,11 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.mtp else [])
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
-        draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
-        draft_head_quantization=config.draft_head_quantization,
-        vision=config.image_concurrency > 0)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
+            draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
+            draft_head_quantization=config.draft_head_quantization,
+            vision=config.image_concurrency > 0)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)
@@ -654,7 +653,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     for owner in (() if speculation is None else (speculation,)) + tuple(study_owners.values()):
         owner.release_examples()
     del prefill_storage, decode_storage, m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
@@ -681,8 +681,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
-    assets = {role: {"path": str(snapshot / file)}
-              for role, file in (("tokenizer", "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     assets["chat_template"] = annotated_template_asset(
         (snapshot / "chat_template.jinja").read_bytes(), Path(__file__).parents[1] / "qwen38" / "assets" / "chat_template.patch.json")
     eos = weights.config.text["eos_token_id"]

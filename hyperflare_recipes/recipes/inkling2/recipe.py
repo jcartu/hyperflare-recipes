@@ -197,13 +197,27 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
             markov_head_choices=("nvfp4", "mxfp8", "fp8"),
         ),
     ),
-    ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
+    ranks=MappingProxyType({4: RankCosts(29_130_752, 589_824, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
 
 
 # Mini benchmark defaults: temperature 1, top_p 1, no top-k
 # filter, and neutral penalties. The TML encoder supplies reasoning effort 0.9.
 MINI_SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
+
+# Image feature slot: 16,384 BF16 vectors at Mini's language-model width 2,304.
+MINI_VISION_SLOT_BYTES = 16_384 * 2_304 * 2  # 75,497,472
+# Persistent VisionInputs upload and metadata tensors (vision_state.VisionInputs.allocate):
+# (65,536, 1,200) f32 pixels + (65,537, 2) i64 positions + (65,536, 4) i64 indices
+# + (65,536, 4) f32 weights + 6 scalar/counter tensors (32 B).
+MINI_VISION_INPUT_BYTES = (
+    65_536 * 1_200 * 4 + 65_537 * 2 * 8 + 65_536 * 4 * 8 + 65_536 * 4 * 4 + 32
+)  # 318,767,152
+# Resident BF16 vision tower weights measured on RTX 5090 (vision=True - vision=False).
+MINI_VISION_TOWER_BYTES = 637_200_384
+# Fixed persistent vision storage (weights and upload buffers); per-slot feature
+# arenas scale with MINI_VISION_SLOT_BYTES via RankCosts.with_image_slots.
+MINI_VISION_BYTES = MINI_VISION_TOWER_BYTES + MINI_VISION_INPUT_BYTES
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
@@ -221,16 +235,19 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
-        stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),
+        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120),
         Checkpoint(alias="tml-d24-varloop-research", repository="thinkingmachines/TML-d24-varloop-research",
         revision="657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2", architecture="Inkling2LoopForConditionalGeneration",
         served_model_name="TML-d24-varloop-research",
-        stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
-    ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
-    plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}),
+        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120),),
+    ranks=MappingProxyType({1: RankCosts(102_891_520, 2_359_296, 3 << 30,
+        vision_bytes=MINI_VISION_BYTES, vision_slot_bytes=MINI_VISION_SLOT_BYTES)}),
+    plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 2 << 30,
+        vision_bytes=MINI_VISION_BYTES, vision_slot_bytes=MINI_VISION_SLOT_BYTES)}),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(
-            MappingProxyType({1: RankCosts(119_406_592, 2_097_152, 4 << 30)}),
+            MappingProxyType({1: RankCosts(119_406_592, 2_097_152, 4 << 30,
+                vision_bytes=MINI_VISION_BYTES, vision_slot_bytes=MINI_VISION_SLOT_BYTES)}),
             draft_bytes=_DFLASH_WEIGHT_BYTES,
             label="DFlash2",
             mixed_prefill=False,

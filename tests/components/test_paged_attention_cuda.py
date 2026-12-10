@@ -324,8 +324,12 @@ def test_parallel_verification_has_per_query_windows(dimension, window, causal, 
 def test_attention_candidate_producer_restores_shared_schedule(monkeypatch, tmp_path, mode, selected):
     import inspect
 
+    from b12x.attention import paged_decode
     from b12x.attention.paged._preparation import _PagedState
     from b12x.preparation import _measurement
+
+    if not selected and mode == "verify":
+        monkeypatch.setattr(paged_decode, "supports", lambda **kwargs: False)
 
     bindings, checked, addresses = {}, [], set()
     original_bind = _PagedState.bind
@@ -390,11 +394,15 @@ def test_attention_candidate_producer_restores_shared_schedule(monkeypatch, tmp_
     assert len(addresses) == 1
 
 
-@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("dim,force_fallback", [(128, False), (256, False), (256, True)])
 @pytest.mark.parametrize("physical_pages", [3, 64])
-def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, dim, physical_pages):
+def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, dim, force_fallback, physical_pages):
     import hyperflare_recipes.components.paged_attention as module
+    from b12x.attention import paged_decode
     from b12x.preparation import autotune_effort
+
+    if force_fallback:
+        monkeypatch.setattr(paged_decode, "supports", lambda **kwargs: False)
 
     device = torch.device("cuda", 0)
     query = torch.randn((16, 6, dim), device=device, dtype=torch.bfloat16) * .1
@@ -421,8 +429,10 @@ def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, d
         return original(session, name, allocate)
 
     monkeypatch.setattr(module, "benchmark_resource", tracked)
-    effort = "audit" if dim == 128 else "default"
-    with autotune_effort(effort), RecordedPreparationSession(device=device, checkpoint=f"attention-page-footprint-{dim}-{physical_pages}",
+    expect_decode = not force_fallback
+    effort = "audit" if expect_decode else "default"
+    with autotune_effort(effort), RecordedPreparationSession(
+            device=device, checkpoint=f"attention-page-footprint-{dim}-{force_fallback}-{physical_pages}",
             workload_schema="attention-page-footprint", numerical_policy="default",
             autotune_effort=effort,
             namespace={"test_directory": str(tmp_path)}) as session:
@@ -430,7 +440,7 @@ def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, d
         session.register_scratch(arena)
         attention = PreparedPagedAttention(query, key, value, table, lengths, cu, output,
             mode="verify", width=8, session=session, workspace=arena, name="attention")
-        assert attention.decode == (dim == 128)
+        assert attention.decode == expect_decode
         assert attention.plan.query.autotune_effort == effort
         session.tune()
         attention()
@@ -441,6 +451,7 @@ def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, d
 
 def test_attention_tuning_respects_virtual_cache_backing(monkeypatch, tmp_path):
     import hyperflare_recipes.components.paged_attention as module
+    from b12x.preparation import autotune_effort
     from ignition.preparation.virtual_storage import VirtualStorage
 
     device = torch.device("cuda", 0)
@@ -473,8 +484,9 @@ def test_attention_tuning_respects_virtual_cache_backing(monkeypatch, tmp_path):
         return original(session, name, allocate)
 
     monkeypatch.setattr(module, "benchmark_resource", tracked)
-    with RecordedPreparationSession(device=device, checkpoint="attention-backed-pages",
+    with autotune_effort("audit"), RecordedPreparationSession(device=device, checkpoint="attention-backed-pages",
             workload_schema="attention-backed-pages", numerical_policy="default",
+            autotune_effort="audit",
             namespace={"test_directory": str(tmp_path)}) as session:
         arena = ScratchArena(device)
         session.register_scratch(arena)

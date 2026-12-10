@@ -17,7 +17,11 @@ from hyperflare_recipes.components.moe import RouteRecord, RouterScratch
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention, decoder, engram as ds_engram, recipe as ds_recipe
-from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _prefill_dma_tokens
+from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    PreparationConfig,
+    _prefill_dma_tokens,
+    _prefill_uses_dma,
+)
 from ignition.planning import Gpu, Plan, UsageError
 from ignition.preparation.scratch import ScratchArena
 
@@ -50,7 +54,7 @@ def _make_plan(*, gpus: tuple[Gpu, ...], row_shard_prefill: bool) -> Plan:
 def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
     from dataclasses import replace
 
-    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4,)
+    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (2, 4)
 
     default_cfg = PreparationConfig()
     assert default_cfg.row_shard_prefill is False
@@ -61,8 +65,11 @@ def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
         with pytest.raises(TypeError, match="row_shard_prefill must be a boolean"):
             replace(ds_recipe.RECIPE.parameters, row_shard_prefill=invalid)
 
+    for world in (2, 4):
+        valid_plan = _make_plan(gpus=_sm120_gpus(world), row_shard_prefill=True)
+        assert valid_plan.parameters.row_shard_prefill is True
+
     valid_plan = _make_plan(gpus=_sm120_gpus(4), row_shard_prefill=True)
-    assert valid_plan.parameters.row_shard_prefill is True
 
     captured = {}
 
@@ -83,9 +90,16 @@ def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
     assert result == "prepared"
     assert captured["config"].row_shard_prefill is True
 
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: False))
     for world in (3, 6):
         with pytest.raises(UsageError, match="--row-shard-prefill is not supported at TP"):
             _make_plan(gpus=_sm120_gpus(world), row_shard_prefill=True)
+
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
+    tp3_plan = _make_plan(gpus=_sm120_gpus(3), row_shard_prefill=True)
+    assert tp3_plan.parameters.row_shard_prefill is True
+    with pytest.raises(UsageError, match="--row-shard-prefill is not supported at TP"):
+        _make_plan(gpus=_sm120_gpus(6), row_shard_prefill=True)
 
     with pytest.raises(UsageError, match="not qualified on SM103"):
         _make_plan(gpus=_sm120_gpus(4, capability=(10, 3)), row_shard_prefill=True)
@@ -1689,7 +1703,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
     attn._project_q_b_with_rope = lambda ql, ang, encoded_bases=None: attn_events.append("q_b") or ql
 
     class FakeWinGather:
-        def start(self, wv):
+        def start(self, wv, *, anchors=()):
             attn_events.append("win_start")
             return ("pending_win", wv)
 
@@ -1732,7 +1746,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
     comp.project_values = lambda src: comp_events.append("proj_values") or torch.ones((2, 512), dtype=torch.float32)
 
     class FakeGatesGather:
-        def start(self, g):
+        def start(self, g, *, anchors=()):
             comp_events.append("gates_start")
             return ("pending_gates", g)
 
@@ -1865,6 +1879,41 @@ def test_prefill_dma_tokens_tight_row_shard_and_fallbacks():
     assert _prefill_dma_tokens(make_cfg(chunk=16384, overlap=False)) == 19712
     assert _prefill_dma_tokens(make_cfg(chunk=16384, prompt_logprobs=True)) == 19712
     assert _prefill_dma_tokens(make_cfg(chunk=8192, row_shard=False)) == 9856
+
+
+def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
+    from ignition.components.capacity import prefill_capacities
+
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
+
+    # At TP=3 (5120 % 3 != 0), DmaAllReduce requires rows % 3 == 0 (and half-chunk
+    # rows % 3 == 0 when stream_overlap pipelines >= 1024), so 512/1024 fall back to
+    # the PCIe all-reduce channel while 1536/3072/4608/6144 stay on DmaAllReduce.
+    for cap in (256, 512, 1024):
+        assert _prefill_uses_dma(cap, 3, stream_overlap=True) is False
+    for cap in (1536, 3072, 4608, 6144):
+        assert _prefill_uses_dma(cap, 3, stream_overlap=True) is True
+    # TP=2 and TP=4 satisfy 5120 % (world * 8) == 0 for every >= 512 capacity.
+    for world in (2, 4):
+        for cap in (512, 1024, 1536, 2048, 3072, 4096, 6144):
+            assert _prefill_uses_dma(cap, world, stream_overlap=True) is True
+
+    base = PreparationConfig()
+    cfg_6144 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base.parameters, prefill_chunk=6144, row_shard_prefill=True),
+    )
+    assert cfg_6144.pcie_all_reduce_tokens >= 1024
+    assert _prefill_dma_tokens(cfg_6144) == 3072
+
+    cfg_5120 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base.parameters, prefill_chunk=5120, row_shard_prefill=True),
+    )
+    assert cfg_5120.pcie_all_reduce_tokens >= 5120
+    assert _prefill_dma_tokens(cfg_5120) == 1536
+    assert prefill_capacities(6144) == (256, 512, 1024, 1536, 3072, 4608, 6144)
 
 
 def test_engram_all_to_all_chunk_math_at_tight_dma_tokens():
@@ -2301,7 +2350,10 @@ def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_
     assert captured["config"].vocabulary_parallel_sampling is True
     assert captured["config"].hosts == ("spark1", "spark2", "spark3")
 
-    # Single-host PCIe TP3 has no native TP3 gather and must be rejected explicitly.
+    # Single-host PCIe TP3 requires TP3 support in b12x DcpAllToAll; without it, reject explicitly.
+    from b12x.comm.pcie import pcie_dcp_a2a
+
+    monkeypatch.setattr(pcie_dcp_a2a, "SUPPORTED_WORLD_SIZES", (2, 4, 6))
     for kw in (
         {"vocabulary_parallel_sampling": True},
         {"row_shard_prefill": True},
@@ -2319,6 +2371,19 @@ def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_
                 hosts=("same-host", "same-host", "same-host"),
                 parameters=replace(ds_recipe.RECIPE.parameters, **kw),
             )
+
+    monkeypatch.setattr(pcie_dcp_a2a, "SUPPORTED_WORLD_SIZES", (2, 3, 4, 6))
+    for kw in (
+        {"vocabulary_parallel_sampling": True},
+        {"row_shard_prefill": True},
+        {"row_shard_prefill": True, "row_shard_attention": True},
+    ):
+        cfg = PreparationConfig(
+            devices=(0, 1, 2),
+            hosts=None,
+            parameters=replace(ds_recipe.RECIPE.parameters, **kw),
+        )
+        assert len(cfg.devices) == 3
 
 
 @pytest.mark.parametrize("tokens", [1536, 3072, 6144])

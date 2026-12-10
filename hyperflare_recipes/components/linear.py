@@ -261,7 +261,7 @@ class UnquantizedProjection:
         )
         rhs = self.weight if weight is None else weight
         if self.dense:
-            sm103_projection.bf16_out(source, rhs, output, self.plan.handle)
+            sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias)
 
@@ -276,6 +276,7 @@ class QuantizedProjection:
         session: PreparationSession,
         name: str,
         activation_mode: str = "quantized",
+        activation_scale: torch.Tensor | None = None,
         source_activation: str = "identity",
         bias: torch.Tensor | None = None,
         workspace: ScratchArena | torch.Tensor | None = None,
@@ -311,7 +312,11 @@ class QuantizedProjection:
 
         self.weight = weight
         self.output = output
-        self.activation_scale = getattr(weight, "activation_global_scale", None)
+        self.activation_scale = (
+            getattr(weight, "activation_global_scale", None)
+            if activation_scale is None
+            else activation_scale
+        )
         native = activation_mode == "auto" and getattr(session, "native_dense_activations", False)
         if native:
             activation_mode = "quantized"
@@ -454,7 +459,8 @@ class QuantizedProjection:
             query = blockscaled.query_from_call(source, weight, out=output, activation_mode=activation_mode,
                                                source_activation=source_activation,
                                                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
-                                               workspace=None if isinstance(workspace, ScratchArena) else workspace)
+                                               workspace=None if isinstance(workspace, ScratchArena) else workspace,
+                                               **({} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}))
             if workspace is None or isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
             self.plan = blockscaled.plan(query)
@@ -574,8 +580,10 @@ class QuantizedProjection:
             torch.ops.flare.sm103_packed_out(source, values, scales, gain, output, workspace,
                                              self.plan.handle)
         else:
+            activation_scale = getattr(self, "activation_scale", None)
             blockscaled.mm(source, self.weight if weight is None else weight,
-                           out=output, plan=self.plan, workspace=workspace)
+                           out=output, plan=self.plan, workspace=workspace,
+                           **({} if activation_scale is None else {"activation_global_scale": activation_scale}))
         if self.bias is not None:
             output.add_(self.bias)
         return output

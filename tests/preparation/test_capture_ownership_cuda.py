@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
-from ignition.preparation.aot import BindingMismatch, BoundForward, ForwardCache, aot_forward
+from ignition.preparation.aot import BindingMismatch, BoundForward, DeferredCompiledForward, ForwardCache, aot_forward
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.tuning import RecordedPreparationSession
@@ -82,7 +82,7 @@ def test_forward_warmup_captures_unprimed_plans_and_cached_restart(tmp_path, com
 @pytest.mark.parametrize("opaque", [False, True])
 @torch.no_grad()
 def test_capture_releases_guards_and_serialized_artifact_and_preserves_replay(tmp_path, opaque):
-    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner, StaticTritonCompileResult
     from ignition.preparation.inductor_tuning import _kernel_globals
 
     device = torch.device("cuda:0")
@@ -113,6 +113,12 @@ def test_capture_releases_guards_and_serialized_artifact_and_preserves_replay(tm
         current_callable = graph_state.current_callable
         module = _kernel_globals(graph_state)
         tuners = {name: value for name, value in module.items() if isinstance(value, CachingAutotuner)}
+        expected_kernels = tuple(
+            result.kernel if isinstance(result, StaticTritonCompileResult) else result
+            for tuner in tuners.values()
+            for result in tuner.compile_results
+        )
+        assert expected_kernels
         bundle_ref = weakref.ref(graph_state._triton_bundle)
         assert graph_state.source_code
         reference = weakref.ref(artifact)
@@ -140,8 +146,6 @@ def test_capture_releases_guards_and_serialized_artifact_and_preserves_replay(tm
         guards_ref = weakref.ref(bound.artifact.guards)
         manager_ref = weakref.ref(bound.artifact.guards._check_function_manager)
         backend = bound.backend
-        bindings = backend._bound
-        invocations = backend.invocations
         graph = torch.cuda.CUDAGraph()
         try:
             bound()
@@ -151,13 +155,14 @@ def test_capture_releases_guards_and_serialized_artifact_and_preserves_replay(tm
             gc.collect()
             assert guards_ref() is manager_ref() is None
             assert bound.backend is backend
-            assert backend._bound is bindings and backend.invocations is invocations
-            assert backend.artifact.inner_fn.compiled_fn is compiled
-            assert compiled.__wrapped__.compiled_fn is execution
-            assert graph_state.current_callable is current_callable
-            assert _kernel_globals(graph_state) is module
-            assert all(module[name] is tuner for name, tuner in tuners.items())
-            del backend, bindings, invocations, compiled, execution, graph_state, current_callable, module, tuners
+            assert backend._bound is None
+            assert backend.inputs == () and backend.signature == () and backend.invocations == ()
+            assert backend._serialized_artifact is None
+            assert backend.artifact is None
+            assert graph_state.current_callable is None
+            assert all(any(item is kernel for item in backend._retained_kernels) for kernel in expected_kernels)
+            assert all(getattr(kernel, "cubin_raw", None) is None for kernel in backend._retained_kernels)
+            del backend, compiled, execution, graph_state, current_callable, module, tuners, expected_kernels
             gc.collect()
             with pytest.raises(RuntimeError, match="no longer supports Python execution"):
                 bound()
@@ -186,13 +191,13 @@ def test_capture_failure_preserves_guarded_python_execution(tmp_path, monkeypatc
     device = torch.device("cuda:0")
     forward = Forward(torch.randn(128, device=device), torch.empty(128, device=device))
     bound_forwards, graphs = [], []
-    prepare_many = ForwardCache.prepare_many
+    materialize = DeferredCompiledForward.materialize_for_capture
     graph_type = torch.cuda.CUDAGraph
 
-    def prepare(self, *args, **kwargs):
-        result = prepare_many(self, *args, **kwargs)
-        bound_forwards.extend(result.values())
-        return result
+    def record_materialized(self):
+        bound = materialize(self)
+        bound_forwards.append(bound)
+        return bound
 
     @contextmanager
     def scope():
@@ -211,7 +216,7 @@ def test_capture_failure_preserves_guarded_python_execution(tmp_path, monkeypatc
                 raise RuntimeError("graph instantiation failed")
             return super().instantiate()
 
-    monkeypatch.setattr(ForwardCache, "prepare_many", prepare)
+    monkeypatch.setattr(DeferredCompiledForward, "materialize_for_capture", record_materialized)
     monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", Graph)
     session = SimpleNamespace(capture=scope, namespace=SimpleNamespace(to_dict=lambda: {}),
                               requested_compile_workers=1)
@@ -221,6 +226,7 @@ def test_capture_failure_preserves_guarded_python_execution(tmp_path, monkeypatc
                 session=session, device=device, stream=torch.cuda.Stream(device=device),
                 pool=torch.cuda.graph_pool_handle(), cache_root=tmp_path, retain_graphs=True)
         assert len(bound_forwards) == 1
+        assert isinstance(bound_forwards[0], BoundForward)
         gc.collect()
         forward.source.fill_(.5)
         bound_forwards[0]()

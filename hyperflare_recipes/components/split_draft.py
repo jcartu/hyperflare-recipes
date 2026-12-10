@@ -93,7 +93,18 @@ class PreparedDraftConfidence:
             name=name + ".canonical_predecessors").functional(session=owner.session, dynamic_inputs=True)
         self.projection = UnquantizedProjection(features, weight, logits,
             session=owner.session, name=name, bias=bias).functional(session=owner.session)
-        self.batch, self.depth, self.offset = batch, width - 1, owner.logit_offset
+        head_hidden_pre_sliced = bool(getattr(source.draft, "head_hidden_pre_sliced", False))
+        if head_hidden_pre_sliced:
+            expected_slice = (owner.logit_offset, owner.logit_offset + width - 1)
+            actual_slice = getattr(source.draft, "logit_slice", None)
+            if actual_slice != expected_slice:
+                raise ValueError(
+                    f"pre-sliced draft head_hidden slice {actual_slice} does not match expected {expected_slice}"
+                )
+            offset = 0
+        else:
+            offset = owner.logit_offset
+        self.batch, self.depth, self.offset = batch, width - 1, offset
         self.feature_dtype = weight.dtype
 
     def __call__(self, proposal):

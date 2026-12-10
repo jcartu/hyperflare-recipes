@@ -14,6 +14,7 @@ from transformers.models.radio.modeling_radio import RadioLayer
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
@@ -76,7 +77,46 @@ class VisionWeights:
         prefixes = (PREFIX, "mlp1.") + ((FINAL_NORM_PREFIX,) if config.final_layernorm else ())
         with DirectWeightLoader(manifest, device, prefixes=prefixes, progress=progress) as loader:
             names = sorted(name for name in loader._selected_names() if not name.endswith("video_embedder.weight"))
-            tensors = dict(zip(names, loader.load_tensors(names), strict=True))
+            fp8_weights = [
+                name for name in names
+                if name.endswith(".weight") and loader._sources[name].dtype == torch.float8_e4m3fn
+            ]
+            fp8_set = set(fp8_weights)
+            scale_names = {}
+            for weight_name in fp8_weights:
+                scale_name = weight_name.removesuffix(".weight") + ".weight_scale"
+                if scale_name not in loader._sources:
+                    raise ValueError(f"{weight_name}: FP8_WO vision weight requires {scale_name}")
+                scale = loader._sources[scale_name]
+                if (scale.dtype != torch.float32 or scale.numel() != 1
+                        or not bool((torch.isfinite(scale) & (scale > 0)).all())):
+                    raise ValueError(f"{scale_name}: expected a positive finite FP32 scalar")
+                scale_names[weight_name] = scale_name
+            consumed_scales = set(scale_names.values())
+            plain_names = [name for name in names if name not in fp8_set and name not in consumed_scales]
+            tensors = dict(zip(plain_names, loader.load_tensors(plain_names), strict=True))
+            for weight_name in fp8_weights:
+                scale_value = float(loader._sources[scale_names[weight_name]].item())
+                source = loader._sources[weight_name]
+                dequantized = persistent_empty(source.shape, dtype=torch.bfloat16, device=device)
+                if source.ndim == 0 or source.shape[0] <= 2048:
+                    weight_fp8 = loader.load_tensor(weight_name, temporary=True)
+                    dequantized.copy_((weight_fp8.to(torch.float32) * scale_value).to(torch.bfloat16))
+                    del weight_fp8
+                else:
+                    chunk_rows = 2048
+                    chunk_buf = torch.empty((chunk_rows, *source.shape[1:]), dtype=torch.float8_e4m3fn, device=device)
+                    for start in range(0, source.shape[0], chunk_rows):
+                        rows = min(chunk_rows, source.shape[0] - start)
+                        chunk = chunk_buf[:rows]
+                        loader._copy(chunk, source[start:start + rows], numeric=False)
+                        loader._session.flush()
+                        dequantized[start:start + rows].copy_(
+                            (chunk.to(torch.float32) * scale_value).to(torch.bfloat16)
+                        )
+                    del chunk_buf
+                record_numeric_tensor(dequantized)
+                tensors[weight_name] = dequantized
         stem = PREFIX + "patch_generator."
         patch = tensors.pop(stem + "embedder.weight")
         if patch.shape != (VISION_HIDDEN, PIXEL_WIDTH):

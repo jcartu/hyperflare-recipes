@@ -299,12 +299,13 @@ def test_compile_before_materializing_storage(tmp_path, monkeypatch):
         forward = BufferForward(73)
         forward.output = deferred_tensor((32,), dtype=torch.float32, device="cuda:0", mode=deferred_mode())
         def materialize():
-            assert len(pools) == 1 + int(warm)
+            assert len(pools) == 1
             forward.output = torch.empty(32, device="cuda")
         if warm:
             def unexpected(*args, **kwargs):
                 raise AssertionError("cached deferred compilation must not trace or start workers")
             monkeypatch.setattr(aot, "aot_forward", unexpected)
+            monkeypatch.setattr(CompilePool, "__enter__", unexpected)
             monkeypatch.setattr(CompilePool, "submit", unexpected)
         compiled = cache.prepare_many({"decode": forward}, {"decode": GraphSignature("decode", 1, 1)},
                                       materialize=materialize)

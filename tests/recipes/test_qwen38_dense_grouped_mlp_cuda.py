@@ -31,9 +31,10 @@ def test_checkpoint_grouped_mlp_matches_separate_projections(rows, down_mode, ch
 
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     snapshot = (Path(os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT",
-        "/home/luke/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
+        "/data/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
         else resolve(checkpoint).snapshot(hub))
-    assert (snapshot / "config.json").is_file()
+    if not (snapshot / "config.json").is_file():
+        pytest.skip(f"requires {checkpoint} checkpoint")
     manifest = inspect_indexed_checkpoint(snapshot)
     config = ModelConfig.load(snapshot)
     names = tuple(f"{TEXT_PREFIX}.layers.0.mlp.{field}" for field in ("gate_proj", "up_proj", "down_proj"))

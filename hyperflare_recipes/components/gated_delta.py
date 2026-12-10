@@ -149,8 +149,10 @@ class GDNScratch:
             return (torch.zeros((tokens, width), device=device, dtype=torch.bfloat16) if buffers is None
                     else buffers.zeros((tokens, width), torch.bfloat16))
         if pack_ba:
-            packed = zeros(qkvz_dim + ba_dim)
-            qkvz, ba = packed.split((qkvz_dim, ba_dim), dim=-1)
+            packed_width = _aligned_qkvzba_dim(qkvz_dim, ba_dim)
+            packed = zeros(packed_width)
+            qkvz = packed[:, :qkvz_dim]
+            ba = packed[:, qkvz_dim : qkvz_dim + ba_dim]
         else:
             qkvz = zeros(qkvz_dim)
             ba = zeros(ba_dim)
@@ -187,6 +189,14 @@ class GDNScratch:
         return GDNScratch(
             *(getattr(self, field.name)[:tokens] for field in fields(self))
         )
+
+
+QKVZBA_ROW_ALIGNMENT = 32
+
+
+def _aligned_qkvzba_dim(qkvz_dim: int, ba_dim: int, alignment: int = QKVZBA_ROW_ALIGNMENT) -> int:
+    total = qkvz_dim + ba_dim
+    return (total + alignment - 1) // alignment * alignment
 
 
 def _validate_geometry(module: torch.nn.Module) -> None:
@@ -444,7 +454,10 @@ class PreparedGDN:
 
         if prepare_projections:
             if self.fused_qkvzba:
-                width = self.qkvzba_dim
+                weight = projections["in_proj_qkvzba"]
+                width = weight.out_features if hasattr(weight, "out_features") else weight.shape[0]
+                if width < self.qkvzba_dim:
+                    raise ValueError("combined GDN projection weight is narrower than QKV/Z + B/A")
                 if (qkvz_stride != width or ba_stride != width
                         or scratch.projected_ba.data_ptr() != scratch.projected_qkvz.data_ptr() + 2 * self.qkvz_dim):
                     raise ValueError("combined GDN projection requires adjacent QKV/Z and B/A column views")
@@ -471,14 +484,15 @@ class PreparedGDN:
                 )
             self.parallel_projections = None
             if (self.fused_qkvz and mode == "decode" and self.tokens <= 16
-                    and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap
-                    and all(isinstance(self.projections[key], QuantizedProjection)
-                            for key in ("in_proj_qkvz", "in_proj_ba"))):
+                    and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap):
                 from hyperflare_recipes.components.linear import ParallelProjections
 
-                self.parallel_projections = ParallelProjections(
-                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
-                    session=session, workspace=projection_workspace)
+                if ParallelProjections.supports(
+                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"]
+                ):
+                    self.parallel_projections = ParallelProjections(
+                        self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
+                        session=session, workspace=projection_workspace)
         self.partitions = partitions
         if partitions is not None:
             self.sequences_by_role = tuple(
@@ -986,7 +1000,8 @@ class PreparedGDN:
 
         if self.fused_qkvzba:
             packed = call_input_proj("in_proj_qkvzba")
-            qkvz, ba = packed.split((qkvz_dim, ba_dim), dim=-1)
+            qkvz = packed[:, :qkvz_dim]
+            ba = packed[:, qkvz_dim : qkvz_dim + ba_dim]
         elif self.parallel_projections is not None and input_encoded_bases is None and precomputed_ba is None:
             qkvz, ba = self.parallel_projections(source)
         else:

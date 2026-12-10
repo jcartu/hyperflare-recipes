@@ -44,7 +44,7 @@ def test_packed_qkv_attention_compiled_replay(rows):
     ) as session:
         arena = ScratchArena(device)
         session.register_scratch(arena)
-        attention = _Attention(weights, scratch, cu, positions, session=session,
+        attention = _Attention(weights, scratch, cu, positions, local_heads=12, session=session,
                                workspace=arena, name="vision.attention")
         session.tune()
         del packed, query, key, value, scratch

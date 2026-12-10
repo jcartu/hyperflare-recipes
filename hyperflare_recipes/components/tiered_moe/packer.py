@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
@@ -21,6 +22,7 @@ import torch
 
 from b12x.moe import fused_moe
 from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
+from hyperflare_recipes.components.weights import retained_storage_context
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -41,7 +43,20 @@ CANONICAL_DIR_FORMAT = "canonical_mxfp4_v2"
 
 DEFAULT_PREDICTOR_REPOSITORY = "local-inference-lab/hyperflare-offload-predictors"
 DEFAULT_PREDICTOR_REVISION = "1ce9d152dbce94db317fa7314e11530b0d27520d"
-DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({"glm53", "qwen38", "deepseek41"})
+DEFAULT_PREDICTOR_REVISIONS: Mapping[str, str] = {
+    "deepseek41-trellismx-2.35bpw": "b09964561d8f5cfdf5667c5bdd09733faa5db0c6",
+}
+DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({
+    "glm53",
+    "qwen38",
+    "deepseek41",
+    "deepseek41-trellismx-2.35bpw",
+})
+
+
+def default_predictor_revision(model_tag: str) -> str:
+    """Return the pinned Hugging Face revision for a published offload predictor tag."""
+    return DEFAULT_PREDICTOR_REVISIONS.get(model_tag, DEFAULT_PREDICTOR_REVISION)
 
 MAX_SUPPORTED_EXPERTS = 1024
 MAX_SHADOW_LAYERS = 128
@@ -70,12 +85,158 @@ SHADOW_LAYER_NVME_KEYS: tuple[str, ...] = (
 SHADOW_LAYER_KEYS: tuple[str, ...] = (*SHADOW_LAYER_REQUIRED_KEYS, *SHADOW_LAYER_NVME_KEYS)
 SHADOW_LAYER_QUANT_KEYS: frozenset[str] = frozenset({"lora_a", "lora_b", "e_emb", "q_dma_w", "q_nvme_w"})
 EMBED_RESHAPER_KEYS: tuple[str, ...] = ("fc1_w", "fc1_b", "fc2_w", "fc2_b")
+SHADOW_CTX_KEYS: tuple[str, ...] = (
+    "ctx.norm_w",
+    "ctx.fc1_w",
+    "ctx.fc1_b",
+    "ctx.fc2_w",
+    "ctx.fc2_b",
+)
+SHADOW_CTX_OPTIONAL_KEYS: tuple[str, ...] = (
+    "ctx.h0_gate",
+    "ctx.h0_null",
+    "ctx.meta",
+)
 
 ROUTER_SCORE_MODES: dict[str, int] = {
     "softmax": 0,
     "sigmoid": 1,
     "sqrtsoftplus": 2,
 }
+
+try:
+    from b12x.moe._shared.p8.rates import (
+        RATE_CODE as TRELLIS_RATE_CODE,
+        RATE_TILE_U32 as TRELLIS_RATE_TILE_U32,
+        normalize_rate_set as normalize_trellis_rate_set,
+    )
+except ImportError:
+    TRELLIS_RATE_CODE: dict[str, int] = {"k2": 0, "p25": 1, "k3": 2, "k4": 3, "k5": 4}
+    TRELLIS_RATE_TILE_U32: dict[str, int] = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
+
+    def normalize_trellis_rate_set(raw: str) -> tuple[str, ...]:
+        return tuple(r.strip() for r in raw.split(",") if r.strip())
+
+
+def trellis_min_dummy_pool_bytes(num_experts: int, hidden_size: int, intermediate_size: int) -> int:
+    """Return the minimum placeholder byte pool size required for external-pool P8NativeTPMoE init."""
+    return max(32 << 20, num_experts * max(2 * intermediate_size, hidden_size) * 16)
+
+
+def layer_transient_scope(storage: Any = None):
+    """Return an isolated per-layer CoreStorage transient scope when outside an outer retention scope."""
+    if storage is None:
+        from ignition.preparation.persistent import active_core_storage
+
+        storage = active_core_storage()
+    if storage is not None and not storage._retention_scope:
+        return storage.transient()
+    return contextlib.nullcontext()
+
+
+def trellismx_lcm_atom_bytes(
+    rate: str,
+    *,
+    hidden: int,
+    global_intermediate: int,
+    lcm_shards: int,
+) -> tuple[int, int]:
+    """Return ``(half_atom_bytes, atom_bytes)`` for one ``[gate, up, down]`` LCM canonical atom."""
+    if rate not in TRELLIS_RATE_TILE_U32:
+        raise ValueError(f"unsupported TrellisMX rate {rate!r}")
+    if lcm_shards <= 0 or global_intermediate % lcm_shards != 0:
+        raise ValueError(
+            f"global_intermediate={global_intermediate} must be divisible by lcm_shards={lcm_shards}"
+        )
+    atom_inter = global_intermediate // lcm_shards
+    if hidden % 16 != 0 or atom_inter % 16 != 0:
+        raise ValueError(
+            f"TrellisMX LCM atoms require 16-aligned tiles; got hidden={hidden}, atom_inter={atom_inter}"
+        )
+    tile_bytes = 4 * TRELLIS_RATE_TILE_U32[rate]
+    half_atom_bytes = (hidden // 16) * (atom_inter // 16) * tile_bytes
+    return half_atom_bytes, 3 * half_atom_bytes
+
+
+def pack_trellismx_lcm_atoms(
+    tensors: Mapping[str, torch.Tensor],
+    meta: Mapping[str, str],
+    *,
+    lcm_shards: int,
+    align_bytes: int = ALIGN_4K,
+) -> tuple[dict[int, torch.Tensor], dict[str, tuple[int, int, int]]]:
+    """Slice one TP-rank (or TP=1 full) TrellisMX layer into canonical rate-grouped LCM shard slabs.
+
+    Each returned shard ``s`` (for the ``C = lcm_shards // src_tp`` canonical shards owned by ``rank``)
+    is a flat contiguous ``uint8`` tensor grouped contiguously by rate in ``meta["rate_set"]`` order.
+    Within each rate group, expert slot ``j`` stores ``[gate_atom | up_atom | down_atom]`` with
+    exact ``align_bytes`` (4 KiB) alignment and zero padding.
+
+    Returns ``(shard_bytes, rate_layout)`` where ``rate_layout[rate] = (source_offset, atom_bytes, count)``.
+    """
+    src_tp = int(meta.get("tp_size", meta.get("world_size", "1")))
+    src_rank = int(meta.get("rank", "0"))
+    hidden = int(meta["hidden_size"])
+    local_inter = int(meta["local_intermediate_size"])
+    global_inter = local_inter * src_tp
+    if lcm_shards <= 0 or lcm_shards % src_tp != 0:
+        raise ValueError(f"lcm_shards={lcm_shards} must be a positive multiple of source tp_size={src_tp}")
+    if not (0 <= src_rank < src_tp):
+        raise ValueError(f"source rank={src_rank} out of range for source tp_size={src_tp}")
+
+    chunks_per_rank = lcm_shards // src_tp
+    atom_inter = global_inter // lcm_shards
+    atom_tiles = atom_inter // 16
+    rates_u8 = tensors["expert_rate_u8"].detach().cpu().contiguous()
+    rate_set = normalize_trellis_rate_set(meta.get("rate_set", "k2,p25,k3,k4"))
+
+    shard_ids = [src_rank * chunks_per_rank + c for c in range(chunks_per_rank)]
+    shard_parts: dict[int, list[torch.Tensor]] = {sid: [] for sid in shard_ids}
+    rate_layout: dict[str, tuple[int, int, int]] = {}
+    running_offset = 0
+
+    for rate in rate_set:
+        code = TRELLIS_RATE_CODE[rate]
+        count = int((rates_u8 == code).sum().item())
+        if count == 0:
+            continue
+        half_atom_bytes, atom_bytes = trellismx_lcm_atom_bytes(
+            rate,
+            hidden=hidden,
+            global_intermediate=global_inter,
+            lcm_shards=lcm_shards,
+        )
+        if align_bytes > 0 and (atom_bytes % align_bytes) != 0:
+            raise ValueError(
+                f"TrellisMX LCM atom for rate={rate!r} (M={lcm_shards}) is {atom_bytes} B, "
+                f"not aligned to {align_bytes} B"
+            )
+        w13 = tensors[f"w13_trellis_{rate}"].detach().cpu().contiguous()
+        w2 = tensors[f"w2_trellis_{rate}"].detach().cpu().contiguous()
+        tile_i16 = 2 * TRELLIS_RATE_TILE_U32[rate]
+        expected_w13 = (2, count, hidden // 16, local_inter // 16, tile_i16)
+        expected_w2 = (count, local_inter // 16, hidden // 16, tile_i16)
+        if tuple(w13.shape) != expected_w13:
+            raise ValueError(f"w13_trellis_{rate} expected {expected_w13}, got {tuple(w13.shape)}")
+        if tuple(w2.shape) != expected_w2:
+            raise ValueError(f"w2_trellis_{rate} expected {expected_w2}, got {tuple(w2.shape)}")
+
+        rate_layout[rate] = (running_offset, atom_bytes, count)
+        running_offset += count * atom_bytes
+
+        for c, sid in enumerate(shard_ids):
+            t0 = c * atom_tiles
+            gate_c = w13[0, :, :, t0 : t0 + atom_tiles, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            up_c = w13[1, :, :, t0 : t0 + atom_tiles, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            down_c = w2[:, t0 : t0 + atom_tiles, :, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            packed = torch.cat((gate_c, up_c, down_c), dim=1).reshape(-1).contiguous()
+            shard_parts[sid].append(packed)
+
+    shard_bytes = {
+        sid: (torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8))
+        for sid, parts in shard_parts.items()
+    }
+    return shard_bytes, rate_layout
 
 
 def _round_up(n: int, align: int) -> int:
@@ -455,6 +616,53 @@ class _SegmentWriterState:
             shutil.rmtree(self.staging_dir, ignore_errors=True)
 
 
+@dataclass
+class _TrellisAtomWriterState:
+    seg_idx: int = -1
+    cur_seg_bytes: int = 0
+    file: Any = None
+    segment_bytes: list[int] = field(default_factory=list)
+    layer_placements: list[dict[str, Any]] = field(default_factory=list)
+
+    def write_layer(
+        self,
+        layer_u8: torch.Tensor,
+        *,
+        rate_counts: list[int],
+        max_seg_bytes: int,
+        seg_path_fn: Callable[[int], Path],
+    ) -> tuple[int, int]:
+        nbytes = int(layer_u8.numel())
+        if self.file is None or (self.cur_seg_bytes + nbytes > max_seg_bytes and self.cur_seg_bytes > 0):
+            if self.file is not None:
+                self.file.flush()
+                self.file.close()
+                self.segment_bytes.append(self.cur_seg_bytes)
+            self.seg_idx += 1
+            seg_path = seg_path_fn(self.seg_idx)
+            seg_path.parent.mkdir(parents=True, exist_ok=True)
+            self.file = seg_path.open("wb")
+            self.cur_seg_bytes = 0
+        offset = self.cur_seg_bytes
+        if nbytes > 0:
+            self.file.write(memoryview(layer_u8.contiguous().numpy()))
+            self.cur_seg_bytes += nbytes
+        self.layer_placements.append({
+            "seg_idx": self.seg_idx,
+            "offset": offset,
+            "nbytes": nbytes,
+            "rate_counts": list(rate_counts),
+        })
+        return self.seg_idx, offset
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.flush()
+            self.file.close()
+            self.segment_bytes.append(self.cur_seg_bytes)
+            self.file = None
+
+
 def parse_hf_weights_uri(spec: str) -> tuple[str, str, str | None] | None:
     """Parse ``hf://<owner>/<repo>/<filename>[@<revision>]`` into ``(repo_id, filename, revision)``.
 
@@ -524,7 +732,7 @@ def resolve_predictor_weights(
         downloaded = hf_hub_download(
             repo_id=DEFAULT_PREDICTOR_REPOSITORY,
             filename=f"{model_tag}/model.safetensors",
-            revision=DEFAULT_PREDICTOR_REVISION,
+            revision=default_predictor_revision(model_tag),
             cache_dir=None if hub_cache is None else str(hub_cache),
         )
         return Path(downloaded)
@@ -629,46 +837,46 @@ def validate_offload_checkpoint(
         for suf in ("gw", "uw", "dw"):
             _expect_shape(f"{prefix}.{suf}", (d_model, d_model))
 
-    for l in range(num_layers - 1):
-        missing_req = [f"L{l}.{k}" for k in SHADOW_LAYER_REQUIRED_KEYS if f"L{l}.{k}" not in raw]
+    for layer_i in range(num_layers - 1):
+        missing_req = [f"L{layer_i}.{k}" for k in SHADOW_LAYER_REQUIRED_KEYS if f"L{layer_i}.{k}" not in raw]
         if missing_req:
             raise ValueError(
-                f"predictor checkpoint missing required ShadowRecurDepthAttn layer tensors for L{l}: "
+                f"predictor checkpoint missing required ShadowRecurDepthAttn layer tensors for L{layer_i}: "
                 f"{', '.join(missing_req)}"
             )
-        allowed_keys.update(f"L{l}.{k}" for k in SHADOW_LAYER_REQUIRED_KEYS)
-        allowed_keys.add(f"L{l}.meta")
+        allowed_keys.update(f"L{layer_i}.{k}" for k in SHADOW_LAYER_REQUIRED_KEYS)
+        allowed_keys.add(f"L{layer_i}.meta")
 
-        lora_a_shape = tuple(raw[f"L{l}.lora_a"].shape)
+        lora_a_shape = tuple(raw[f"L{layer_i}.lora_a"].shape)
         if len(lora_a_shape) != 2 or lora_a_shape[1] != hidden_size:
             raise ValueError(
-                f"predictor checkpoint tensor 'L{l}.lora_a' has shape {lora_a_shape}, expected (R_in, {hidden_size})"
+                f"predictor checkpoint tensor 'L{layer_i}.lora_a' has shape {lora_a_shape}, expected (R_in, {hidden_size})"
             )
         r_in = int(lora_a_shape[0])
         if r_in <= 0 or r_in > 512 or (r_in % 8) != 0:
-            raise ValueError(f"ShadowRecurDepthAttn L{l}.lora_a rank must be a multiple of 8 in (0, 512], got {r_in}")
-        _expect_shape(f"L{l}.lora_b", (d_model, r_in))
-        _expect_shape(f"L{l}.p_in_b", (d_model,))
-        _expect_shape(f"L{l}.e_emb", (num_experts, e_dim))
-        _expect_shape(f"L{l}.film_g", (4, d_model))
-        _expect_shape(f"L{l}.film_b", (4, d_model))
-        _expect_shape(f"L{l}.q_dma_w", (num_experts, d_model))
-        _expect_shape(f"L{l}.q_dma_b", (num_experts,))
+            raise ValueError(f"ShadowRecurDepthAttn L{layer_i}.lora_a rank must be a multiple of 8 in (0, 512], got {r_in}")
+        _expect_shape(f"L{layer_i}.lora_b", (d_model, r_in))
+        _expect_shape(f"L{layer_i}.p_in_b", (d_model,))
+        _expect_shape(f"L{layer_i}.e_emb", (num_experts, e_dim))
+        _expect_shape(f"L{layer_i}.film_g", (4, d_model))
+        _expect_shape(f"L{layer_i}.film_b", (4, d_model))
+        _expect_shape(f"L{layer_i}.q_dma_w", (num_experts, d_model))
+        _expect_shape(f"L{layer_i}.q_dma_b", (num_experts,))
 
-        nvme_present = [k for k in SHADOW_LAYER_NVME_KEYS if f"L{l}.{k}" in raw]
+        nvme_present = [k for k in SHADOW_LAYER_NVME_KEYS if f"L{layer_i}.{k}" in raw]
         if nvme_present and len(nvme_present) != len(SHADOW_LAYER_NVME_KEYS):
-            missing_nv = [f"L{l}.{k}" for k in SHADOW_LAYER_NVME_KEYS if f"L{l}.{k}" not in raw]
+            missing_nv = [f"L{layer_i}.{k}" for k in SHADOW_LAYER_NVME_KEYS if f"L{layer_i}.{k}" not in raw]
             raise ValueError(
-                f"predictor checkpoint has partial NVMe horizon tensors for L{l}; missing: {', '.join(missing_nv)}"
+                f"predictor checkpoint has partial NVMe horizon tensors for L{layer_i}; missing: {', '.join(missing_nv)}"
             )
         if nvme_present:
-            allowed_keys.update(f"L{l}.{k}" for k in SHADOW_LAYER_NVME_KEYS)
-            _expect_shape(f"L{l}.nv_film_g", (d_model,))
-            _expect_shape(f"L{l}.nv_film_b", (d_model,))
-            _expect_shape(f"L{l}.q_nvme_w", (num_experts, d_model))
-            _expect_shape(f"L{l}.q_nvme_b", (num_experts,))
+            allowed_keys.update(f"L{layer_i}.{k}" for k in SHADOW_LAYER_NVME_KEYS)
+            _expect_shape(f"L{layer_i}.nv_film_g", (d_model,))
+            _expect_shape(f"L{layer_i}.nv_film_b", (d_model,))
+            _expect_shape(f"L{layer_i}.q_nvme_w", (num_experts, d_model))
+            _expect_shape(f"L{layer_i}.q_nvme_b", (num_experts,))
 
-        meta_k = f"L{l}.meta"
+        meta_k = f"L{layer_i}.meta"
         if meta_k in raw and (raw[meta_k].ndim != 1 or raw[meta_k].numel() < 6):
             raise ValueError(
                 f"predictor checkpoint tensor {meta_k!r} has shape {tuple(raw[meta_k].shape)}, expected 1D with >= 6 elements"
@@ -686,6 +894,7 @@ def validate_offload_checkpoint(
             raise ValueError(f"predictor checkpoint missing Embed-Reshaper tensors: {', '.join(missing_emb)}")
         allowed_keys.update(f"{prefix}{k}" for k in EMBED_RESHAPER_KEYS)
         allowed_keys.add(f"{prefix}meta")
+        allowed_keys.add(f"{prefix}fc1_ctx_w")
 
         fc1_shape = tuple(raw[f"{prefix}fc1_w"].shape)
         if len(fc1_shape) != 2 or fc1_shape[1] != hidden_size:
@@ -698,12 +907,65 @@ def validate_offload_checkpoint(
         _expect_shape(f"{prefix}fc1_b", (r_e,))
         _expect_shape(f"{prefix}fc2_w", (num_experts, r_e))
         _expect_shape(f"{prefix}fc2_b", (num_experts,))
+        if f"{prefix}fc1_ctx_w" in raw:
+            _expect_shape(f"{prefix}fc1_ctx_w", (r_e, hidden_size))
+            if not raw[f"{prefix}fc1_ctx_w"].is_floating_point():
+                raise ValueError(
+                    f"predictor checkpoint tensor '{prefix}fc1_ctx_w' must have floating-point dtype, "
+                    f"got {raw[f'{prefix}fc1_ctx_w'].dtype}"
+                )
         if f"{prefix}meta" in raw and (raw[f"{prefix}meta"].ndim != 1 or raw[f"{prefix}meta"].numel() < 3):
             raise ValueError(
                 f"predictor checkpoint tensor '{prefix}meta' has shape {tuple(raw[f'{prefix}meta'].shape)}, "
                 f"expected 1D with >= 3 elements"
             )
         max_embed_r = max(max_embed_r, r_e)
+
+    ctx_present = any(k.startswith("ctx.") for k in raw)
+    if ctx_present:
+        missing_ctx = [k for k in SHADOW_CTX_KEYS if k not in raw]
+        if missing_ctx:
+            raise ValueError(
+                f"predictor checkpoint has partial draft-context tensors; missing: {', '.join(missing_ctx)}"
+            )
+        allowed_keys.update(SHADOW_CTX_KEYS)
+        allowed_keys.update(SHADOW_CTX_OPTIONAL_KEYS)
+        for ck in SHADOW_CTX_KEYS:
+            if not raw[ck].is_floating_point():
+                raise ValueError(
+                    f"predictor checkpoint tensor {ck!r} must have floating-point dtype, got {raw[ck].dtype}"
+                )
+        _expect_shape("ctx.norm_w", (hidden_size,))
+        ctx_fc1_shape = tuple(raw["ctx.fc1_w"].shape)
+        if len(ctx_fc1_shape) != 2 or ctx_fc1_shape[1] != hidden_size:
+            raise ValueError(
+                f"predictor checkpoint tensor 'ctx.fc1_w' has shape {ctx_fc1_shape}, expected (R_ctx, {hidden_size})"
+            )
+        ctx_r = int(ctx_fc1_shape[0])
+        if ctx_r <= 0 or ctx_r > 1024 or (ctx_r % 8) != 0:
+            raise ValueError(f"ShadowRecurDepthAttn 'ctx.fc1_w' rank must be a multiple of 8 in (0, 1024], got {ctx_r}")
+        _expect_shape("ctx.fc1_b", (ctx_r,))
+        _expect_shape("ctx.fc2_w", (d_model, ctx_r))
+        _expect_shape("ctx.fc2_b", (d_model,))
+        for opt_vec in ("ctx.h0_gate", "ctx.h0_null"):
+            if opt_vec in raw:
+                _expect_shape(opt_vec, (d_model,))
+                if not raw[opt_vec].is_floating_point():
+                    raise ValueError(
+                        f"predictor checkpoint tensor {opt_vec!r} must have floating-point dtype, "
+                        f"got {raw[opt_vec].dtype}"
+                    )
+        if "ctx.meta" in raw:
+            cm = raw["ctx.meta"]
+            if cm.ndim != 1 or cm.numel() < 1:
+                raise ValueError(
+                    f"predictor checkpoint tensor 'ctx.meta' has shape {tuple(cm.shape)}, expected 1D with >= 1 element"
+                )
+            if not (cm.is_floating_point() or cm.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)):
+                raise ValueError(f"predictor checkpoint tensor 'ctx.meta' has unsupported dtype {cm.dtype}")
+            raw_mode = float(cm.float().reshape(-1)[0].item())
+            if raw_mode not in (0.0, 1.0, 2.0):
+                raise ValueError(f"predictor checkpoint 'ctx.meta' ctx_mode must be 0, 1, or 2, got {raw_mode}")
 
     unexpected = sorted(set(raw.keys()) - allowed_keys)
     if unexpected:
@@ -800,7 +1062,7 @@ class _RepresentationSpec:
 
 @dataclass(frozen=True)
 class ExpertSlabLayout:
-    """Byte geometry of one 4 KiB-aligned packed 4-tensor b12x FP4 expert slab."""
+    """Byte geometry of one 4 KiB-aligned packed b12x FP4 expert slab (4-tensor, or 2-tensor with resident CSF scales)."""
 
     b_w1: int
     b_w2: int
@@ -827,12 +1089,108 @@ class ExpertSlabLayout:
     i_atom: int = 0
     first_atom: int = 0
     lcm_shards: int = 0
+    csf_resident_scales: bool = False
 
 
-@weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
+@dataclass(frozen=True)
+class TrellisSlabLayout:
+    """Variable-rate per-expert byte geometry for zero-copy TrellisMX P8 offloading."""
+
+    rate_bytes: tuple[int, ...]
+    max_slab_bytes: int
+    total_model_bytes: int
+    atoms_per_expert: int = 0
+    first_atom: int = 0
+    lcm_shards: int = 0
+    rate_set: tuple[str, ...] = ()
+    atom_rate_bytes: tuple[int, ...] = ()
+
+
+def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> None:
+    """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata."""
+    import dataclasses
+
+    if include_streams:
+        old = p8_rt.w13_stream
+        p8_rt.w13_stream = persistent_copy(old)
+        del old
+        old = p8_rt.w2_stream
+        p8_rt.w2_stream = persistent_copy(old)
+        del old
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        experts = p8_rt.experts
+        hidden = p8_rt.hidden
+        intermediate = p8_rt.intermediate
+        w13_row_bytes = p8_rt.w13_stream.numel() * 4 // (experts * 2 * intermediate)
+        w2_row_bytes = p8_rt.w2_stream.numel() * 4 // (experts * hidden)
+        p8_rt.w13_dummy = (
+            p8_rt.w13_stream.view(torch.uint8)
+            .reshape(-1)[: experts * 2 * intermediate * w13_row_bytes]
+            .reshape(experts, 2 * intermediate, w13_row_bytes)
+        )
+        p8_rt.w2_dummy = (
+            p8_rt.w2_stream.view(torch.uint8)
+            .reshape(-1)[: experts * hidden * w2_row_bytes]
+            .reshape(experts, hidden, w2_row_bytes)
+        )
+
+    old_w13_p = p8_rt.w13_csf_payload
+    w13_storage = persistent_copy(old_w13_p.storage)
+    p8_rt.w13_csf_payload = dataclasses.replace(old_w13_p, storage=w13_storage)
+    del old_w13_p
+    old_w2_p = p8_rt.w2_csf_payload
+    w2_storage = persistent_copy(old_w2_p.storage)
+    p8_rt.w2_csf_payload = dataclasses.replace(old_w2_p, storage=w2_storage)
+    del old_w2_p
+    p8_rt.w13_sfb = w13_storage.view(torch.int32).reshape(-1)
+    p8_rt.w2_sfb = w2_storage.view(torch.int32).reshape(-1)
+    p8_rt.w13_scale_mx = p8_rt.w13_sfb
+    p8_rt.w2_scale_mx = p8_rt.w2_sfb
+    if include_streams and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    for attr in (
+        "scale_component_packed",
+        "ones",
+        "expert_rate",
+        "w13_expert_base",
+        "w2_expert_base",
+        "w13_expert_base_upload",
+        "sentinel",
+        "zero_lut",
+        "zero_rotation",
+    ):
+        t = getattr(p8_rt, attr, None)
+        if t is not None:
+            pt = persistent_copy(t)
+            setattr(p8_rt, attr, pt)
+            record_numeric_tensor(pt)
+    if include_streams:
+        for t in (p8_rt.w13_stream, p8_rt.w2_stream):
+            record_numeric_tensor(t)
+    for t in (p8_rt.w13_sfb, p8_rt.w2_sfb):
+        record_numeric_tensor(t)
+
+
+def _trellismx_p8_runtime(prepared: Any) -> Any | None:
+    """Return the bound P8NativeTPMoE runtime for a resident TrellisMX PreparedExperts, or None."""
+    direct = getattr(prepared, "_trellismx_p8_runtime", None)
+    if direct is not None:
+        return direct
+    try:
+        from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+    except ImportError:
+        return None
+    attachment = trellismx_p8_attachment(prepared)
+    return None if attachment is None else getattr(attachment, "runtime", None)
+
+
+@weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas", "w1_csf", "w2_csf"))
 @dataclass(frozen=True)
 class OffloadedLayerScales:
-    """Tiny resident per-expert FP32 scales kept in VRAM (~8 KiB per layer).
+    """Resident per-expert FP32 scales (and optional resident NVFP4 CSF planes) kept in VRAM.
 
     Carries its MoE layer index and a private back-reference to the bound
     :class:`TieredMoeRuntime` so shared ``PreparedRoutedExperts`` dispatches
@@ -849,6 +1207,8 @@ class OffloadedLayerScales:
     hidden_size: int
     intermediate_size: int
     layer: int = -1
+    w1_csf: torch.Tensor | None = None
+    w2_csf: torch.Tensor | None = None
 
     @property
     def runtime(self) -> TieredMoeRuntime | None:
@@ -884,6 +1244,53 @@ def _normalize_expert_scale(
     raise ValueError(
         f"tiered MoE {name} must have 1 or {num_experts} elements, got shape {tuple(tensor.shape)}"
     )
+
+
+@weight_container((
+    "w13_sfb", "w2_sfb", "scale_component_packed",
+    "ones", "expert_rate", "sentinel", "zero_lut", "zero_rotation",
+))
+@dataclass(frozen=True)
+class OffloadedTrellisLayer:
+    """Resident inline-CSF scales & coupled vectors for one offloaded TrellisMX P8 layer."""
+
+    _is_offloaded_layer_scales: ClassVar[bool] = True
+    _is_trellis_p8: ClassVar[bool] = True
+
+    w13_sfb: torch.Tensor
+    w2_sfb: torch.Tensor
+    scale_component_packed: torch.Tensor
+    ones: torch.Tensor
+    expert_rate: torch.Tensor
+    sentinel: torch.Tensor
+    zero_lut: torch.Tensor
+    zero_rotation: torch.Tensor
+    num_experts: int
+    hidden_size: int
+    intermediate_size: int
+    global_intermediate_size: int
+    top_k: int
+    swiglu_limit: float
+    layer: int = -1
+
+    @property
+    def runtime(self) -> TieredMoeRuntime | None:
+        return getattr(self, "_runtime", None)
+
+    @property
+    def p8_runtime(self) -> Any:
+        return getattr(self, "_p8_runtime", None)
+
+    @property
+    def sidecar_metadata(self) -> dict[str, str]:
+        return getattr(self, "_sidecar_metadata", {})
+
+    def bind_runtime(self, runtime: TieredMoeRuntime) -> None:
+        object.__setattr__(self, "_runtime", runtime)
+
+    def bind_p8_runtime(self, p8_runtime: Any, metadata: Mapping[str, str]) -> None:
+        object.__setattr__(self, "_p8_runtime", p8_runtime)
+        object.__setattr__(self, "_sidecar_metadata", dict(metadata))
 
 
 class TieredExpertExtentPacker:
@@ -922,13 +1329,22 @@ class TieredExpertExtentPacker:
             Path(config.shared_base_dir) if config.shared_base_dir is not None else self.extents_dir
         )
         self.canonical_dir = self.shared_base_dir / "canonical_mxfp4_atoms"
+        self.canonical_trellis_dir = self.shared_base_dir / "canonical_trellismx_atoms"
         self.sfb_dir = self.shared_base_dir / f"sfb_tp{config.world_size}_r{config.rank}"
 
         self.layout: ExpertSlabLayout | None = None
+        self.trellis_layout: TrellisSlabLayout | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
         self._gen_id = f"gen-{uuid.uuid4().hex[:16]}"
+        self.trellis_layers: list[OffloadedTrellisLayer] = []
+        self.expert_rates_cpu: list[torch.Tensor] = []
+        self._trellis_rate_set: tuple[str, ...] | None = None
+        self._trellis_rate_bytes: tuple[int, ...] | None = None
+        self._trellis_atom_rate_bytes: tuple[int, ...] | None = None
+        self._trellis_manifest_sha256: str = ""
         self._reuse_existing = False
         self._canonical_mode = False
+        self._canonical_trellis_mode = False
         self._atom_reuse: dict[int, bool] = {}
         self._atom_writers: dict[int, _SegmentWriterState] = {}
         self._atom_seg_dirs: dict[int, Path] = {}
@@ -936,6 +1352,11 @@ class TieredExpertExtentPacker:
         self._atom_generations: dict[int, str] = {}
         self._atom_seg_sha256: dict[int, list[str]] = {}
         self._atom_layer_sha256: dict[int, list[str]] = {}
+        self._trellis_atom_reuse: dict[int, bool] = {}
+        self._trellis_atom_manifests: dict[int, dict[str, Any]] = {}
+        self._trellis_atom_writers: dict[int, _TrellisAtomWriterState] = {}
+        self._trellis_layer_dir_entries: list[list[tuple[int, int, int]]] = []
+        self._trellis_dummy_pool: torch.Tensor | None = None
         self._sfb_reuse = False
         self._sfb_writer = _SegmentWriterState()
         self._sfb_seg_dir: Path | None = None
@@ -950,7 +1371,7 @@ class TieredExpertExtentPacker:
         self._manifest_path = self.extents_dir / "extents_manifest.json"
         self._dir_path = self.extents_dir / "directory.bin"
         self._scales_path = self.extents_dir / "layer_scales.pt"
-        self._cached_scales_cpu: list[dict[str, torch.Tensor]] | None = None
+        self._cached_scales_cpu: list[dict[str, torch.Tensor] | None] | None = None
         self._scales_to_save: list[dict[str, torch.Tensor]] = []
         self._seg_paths: list[Path] = []
         self._seg_names: list[str] = []
@@ -960,12 +1381,22 @@ class TieredExpertExtentPacker:
         self._dir_entries: list[tuple[int, int, int]] = []
         self._existing_dir_entries: list[tuple[int, int, int]] | None = None
         self._resident_layers: list[tuple[fused_moe.PreparedExperts, int, int]] = []
+        # Per-layer resident TrellisMX bindings: (p8_runtime, seg_idx, rate_spans)
+        # where each rate_span is (rate_idx, count, seg_offset, w13_byte_off, w2_byte_off, half_local_bytes).
+        self._resident_trellis_layers: list[
+            tuple[Any, int, tuple[tuple[int, int, int, int, int, int], ...]]
+        ] = []
         self._finalized = False
 
     @property
     def uses_canonical_atoms(self) -> bool:
         """True when canonical multi-extent MXFP4 logical atom packing is active."""
         return self._canonical_mode
+
+    @property
+    def uses_canonical_trellis_atoms(self) -> bool:
+        """True when canonical multi-TP LCM TrellisMX atom packing is active."""
+        return self._canonical_trellis_mode
 
     @property
     def segment_names(self) -> tuple[str, ...]:
@@ -975,9 +1406,18 @@ class TieredExpertExtentPacker:
     def resident_zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges covering all attached resident MoE weight/scale buffers."""
         ranges: list[tuple[int, int]] = []
+        csf_resident = bool(self.layout is not None and self.layout.csf_resident_scales)
         for prepared, _, _ in self._resident_layers:
             impl = prepared._impl
-            for tensor in (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale):
+            tensors = (
+                (impl.w1_fp4, impl.w2_fp4)
+                if (csf_resident or impl.nvfp4_csf is not None)
+                else (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale)
+            )
+            for tensor in tensors:
+                ranges.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
+        for p8_rt, _, _ in self._resident_trellis_layers:
+            for tensor in (p8_rt.w13_stream, p8_rt.w2_stream):
                 ranges.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
         return tuple(ranges)
 
@@ -985,6 +1425,7 @@ class TieredExpertExtentPacker:
         self,
         *,
         a4_prefill_scales: bool | None = None,
+        csf_resident_scales: bool | None = None,
     ) -> None:
         if self._cached_scales_cpu is not None or not self._scales_path.exists():
             return
@@ -994,6 +1435,10 @@ class TieredExpertExtentPacker:
                 isinstance(loaded, dict)
                 and loaded.get("version") == SCALES_CACHE_VERSION
                 and (a4_prefill_scales is None or loaded.get("a4_prefill_scales") is a4_prefill_scales)
+                and (
+                    csf_resident_scales is None
+                    or bool(loaded.get("csf_resident_scales", False)) is bool(csf_resident_scales)
+                )
                 and loaded.get("num_experts") == self.config.num_experts
                 and isinstance(loaded.get("layers"), list)
                 and len(loaded["layers"]) == self.config.num_layers
@@ -1021,6 +1466,7 @@ class TieredExpertExtentPacker:
             or meta.get("b_w2") != layout.b_w2
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
+            or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]
@@ -1033,8 +1479,12 @@ class TieredExpertExtentPacker:
             self._scales_path.exists()
             and meta.get("scales_version") == SCALES_CACHE_VERSION
             and meta.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+            and bool(meta.get("csf_resident_scales", False)) == bool(layout.csf_resident_scales)
         ):
-            self._load_cached_scales_if_present(a4_prefill_scales=layout.template_a4_prefill_scales)
+            self._load_cached_scales_if_present(
+                a4_prefill_scales=layout.template_a4_prefill_scales,
+                csf_resident_scales=layout.csf_resident_scales,
+            )
         self._seg_paths = segs
         raw_dir = self._dir_path.read_bytes()
         self._existing_dir_entries = [
@@ -1530,8 +1980,44 @@ class TieredExpertExtentPacker:
             layer_idx > 0
             and self._reuse_existing
             and self._cached_scales_cpu is not None
+            and layer_idx < len(self._cached_scales_cpu)
+            and self._cached_scales_cpu[layer_idx] is not None
             and self.layout is not None
         )
+
+    def _scale_layout_metadata(
+        self,
+        impl: Any,
+        w1s: torch.Tensor | None,
+        w2s: torch.Tensor | None,
+        *,
+        csf_resident: bool,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype]:
+        """Derive expanded block-scale shapes and dtypes for ExpertSlabLayout."""
+        if csf_resident:
+            src_w1s = getattr(impl, "w1_blockscale", None)
+            src_w2s = getattr(impl, "w2_blockscale", None)
+            w1s_shape = (
+                tuple(src_w1s.shape[1:])
+                if src_w1s is not None
+                else (
+                    ((2 * self.config.intermediate_size + 127) // 128) * 128,
+                    ((self.config.hidden_size // 16 + 3) // 4) * 4,
+                )
+            )
+            w2s_shape = (
+                tuple(src_w2s.shape[1:])
+                if src_w2s is not None
+                else (
+                    ((self.config.hidden_size + 127) // 128) * 128,
+                    ((self.config.intermediate_size // 16 + 3) // 4) * 4,
+                )
+            )
+            w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
+            w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn
+            return w1s_shape, w2s_shape, w1s_dtype, w2s_dtype
+        assert w1s is not None and w2s is not None
+        return tuple(w1s.shape[1:]), tuple(w2s.shape[1:]), w1s.dtype, w2s.dtype
 
     def load_cached_layer(self, layer_idx: int, *, device: torch.device) -> OffloadedLayerScales:
         """Fast-path layer ingest when verified external extents and layer scales already exist."""
@@ -1541,7 +2027,15 @@ class TieredExpertExtentPacker:
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         assert self._cached_scales_cpu is not None and self.layout is not None
         entry = self._cached_scales_cpu[layer_idx]
+        if entry is None:
+            raise RuntimeError(f"cached layer scales already released for layer {layer_idx}")
         num_experts = self.config.num_experts
+        w1_csf = w2_csf = None
+        if self.layout.csf_resident_scales:
+            if "w1_csf" not in entry or "w2_csf" not in entry:
+                raise RuntimeError(f"cached layer scales at layer {layer_idx} lack resident CSF planes")
+            w1_csf = persistent_copy(entry["w1_csf"].to(device=device, dtype=torch.uint8).contiguous())
+            w2_csf = persistent_copy(entry["w2_csf"].to(device=device, dtype=torch.uint8).contiguous())
         scales = OffloadedLayerScales(
             a1_gscale=_normalize_expert_scale(entry["a1_gscale"], num_experts=num_experts, device=device, name="a1_gscale"),
             w1_alphas=_normalize_expert_scale(entry["w1_alphas"], num_experts=num_experts, device=device, name="w1_alphas"),
@@ -1551,9 +2045,14 @@ class TieredExpertExtentPacker:
             hidden_size=self.config.hidden_size,
             intermediate_size=self.config.intermediate_size,
             layer=layer_idx,
+            w1_csf=w1_csf,
+            w2_csf=w2_csf,
         )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
+        # Release this layer's CPU scale copy once persistent GPU tensors are materialized.
+        self._cached_scales_cpu[layer_idx] = None
+        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas, scales.w1_csf, scales.w2_csf):
+            if t is not None:
+                record_numeric_tensor(t)
         self.layer_scales.append(scales)
         return scales
 
@@ -1609,11 +2108,16 @@ class TieredExpertExtentPacker:
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         impl = prepared._impl
         if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
+            getattr(impl, "mxfp4_csf", None) is not None
             or getattr(impl, "mxfp4_csf_inline", None) is not None
         ):
-            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+            raise ValueError("tiered MoE packer does not support MXFP4 CSF scales")
+        csf_resident = impl.nvfp4_csf is not None
+        if csf_resident and (impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False))):
+            raise ValueError(
+                "tiered MoE resident NVFP4 CSF scales require W4A4 NVFP4 experts "
+                "(without a4_prefill_scales or custom representation)"
+            )
 
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
@@ -1664,16 +2168,16 @@ class TieredExpertExtentPacker:
 
         w1 = impl.w1_fp4.contiguous()
         w2 = impl.w2_fp4.contiguous()
-        w1s = impl.w1_blockscale.contiguous()
-        w2s = impl.w2_blockscale.contiguous()
+        w1s = None if csf_resident else impl.w1_blockscale.contiguous()
+        w2s = None if csf_resident else impl.w2_blockscale.contiguous()
         E = int(w1.shape[0])
         if E != self.config.num_experts:
             raise ValueError(f"expert count mismatch at layer {layer_idx}: expected {self.config.num_experts}, got {E}")
 
         b_w1 = w1[0].numel() * w1.element_size()
         b_w2 = w2[0].numel() * w2.element_size()
-        b_w1s = w1s[0].numel() * w1s.element_size()
-        b_w2s = w2s[0].numel() * w2s.element_size()
+        b_w1s = 0 if csf_resident else w1s[0].numel() * w1s.element_size()
+        b_w2s = 0 if csf_resident else w2s[0].numel() * w2s.element_size()
         if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
             raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
@@ -1681,7 +2185,8 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         want_canonical = (
-            self.lcm_shards is not None
+            not csf_resident
+            and self.lcm_shards is not None
             and self.lcm_shards > 1
             and _is_w4a8_mxfp4_layer(impl)
         )
@@ -1693,18 +2198,27 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                    w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
+                    w1_dtype=w1.dtype, w2_dtype=w2.dtype,
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    csf_resident_scales=csf_resident,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
             raise ValueError(f"layer {layer_idx} canonical MXFP4 mode ({want_canonical}) differs from layer 0 ({self._canonical_mode})")
+        elif csf_resident != self.layout.csf_resident_scales:
+            raise ValueError(
+                f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
         ):
@@ -1718,8 +2232,18 @@ class TieredExpertExtentPacker:
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
             )
 
-        # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer), broadcasting shared
-        # 1-element calibration scales to (num_experts,) so staged gathers index safely by expert ID.
+        # Persist tiny FP32 per-expert scales (and optional resident NVFP4 CSF planes) in VRAM,
+        # broadcasting shared 1-element calibration scales to (num_experts,).
+        w1_csf = (
+            persistent_copy(impl.nvfp4_csf.first.scales.storage.detach().to(device=device, dtype=torch.uint8).contiguous())
+            if csf_resident
+            else None
+        )
+        w2_csf = (
+            persistent_copy(impl.nvfp4_csf.second.scales.storage.detach().to(device=device, dtype=torch.uint8).contiguous())
+            if csf_resident
+            else None
+        )
         scales = OffloadedLayerScales(
             a1_gscale=_normalize_expert_scale(impl.a1_gscale, num_experts=E, device=device, name="a1_gscale"),
             w1_alphas=_normalize_expert_scale(impl.w1_alphas, num_experts=E, device=device, name="w1_alphas"),
@@ -1729,9 +2253,12 @@ class TieredExpertExtentPacker:
             hidden_size=prepared.hidden_size,
             intermediate_size=prepared.intermediate_size,
             layer=layer_idx,
+            w1_csf=w1_csf,
+            w2_csf=w2_csf,
         )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
+        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas, scales.w1_csf, scales.w2_csf):
+            if t is not None:
+                record_numeric_tensor(t)
         self.layer_scales.append(scales)
         live_scales_cpu = {
             "a1_gscale": scales.a1_gscale.detach().cpu(),
@@ -1739,9 +2266,13 @@ class TieredExpertExtentPacker:
             "a2_gscale": scales.a2_gscale.detach().cpu(),
             "w2_alphas": scales.w2_alphas.detach().cpu(),
         }
+        if csf_resident:
+            assert scales.w1_csf is not None and scales.w2_csf is not None
+            live_scales_cpu["w1_csf"] = scales.w1_csf.detach().cpu()
+            live_scales_cpu["w2_csf"] = scales.w2_csf.detach().cpu()
         if self._canonical_mode and layer_idx == 0 and self._cached_scales_cpu is not None:
             cached0 = self._cached_scales_cpu[0]
-            if any(
+            if cached0 is None or any(
                 not torch.equal(
                     live_scales_cpu[key],
                     _normalize_expert_scale_cpu(cached0[key], num_experts=E, name=key),
@@ -1768,13 +2299,15 @@ class TieredExpertExtentPacker:
 
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             packed[:, 0:b_w1].copy_(w1_cpu)
             packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
 
             self._cur_seg_file.write(memoryview(packed.numpy()))
             for e in range(E):
@@ -1782,6 +2315,676 @@ class TieredExpertExtentPacker:
             self._cur_seg_offset += E * slab_bytes
 
         return scales
+
+    def _canonical_trellis_atom_manifest_path(self, atom_idx: int) -> Path:
+        return self.canonical_trellis_dir / f"atom_{atom_idx:02d}.manifest.json"
+
+    def _canonical_trellis_atom_seg_path(self, atom_idx: int, seg_idx: int) -> Path:
+        return self.canonical_trellis_dir / f"atom_{atom_idx:02d}_seg_{seg_idx:03d}.bin"
+
+    def _check_existing_trellis(
+        self,
+        rate_set: tuple[str, ...],
+        rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> bool:
+        if not (self._manifest_path.exists() and self._dir_path.exists()):
+            return False
+        try:
+            meta = json.loads(self._manifest_path.read_text())
+        except Exception:
+            return False
+        if (
+            meta.get("format") != "trellismx_p8_rate_grouped"
+            or meta.get("num_layers") != self.config.num_layers
+            or meta.get("num_experts") != self.config.num_experts
+            or meta.get("hidden_size") != self.config.hidden_size
+            or meta.get("intermediate_size") != self.config.intermediate_size
+            or meta.get("rank", 0) != self.config.rank
+            or meta.get("world_size", 1) != self.config.world_size
+            or tuple(meta.get("rate_set", ())) != rate_set
+            or tuple(meta.get("rate_bytes", ())) != rate_bytes
+        ):
+            return False
+        saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
+        if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
+            return False
+        segs = [self.extents_dir / name for name in meta.get("segments", ())]
+        if not segs or not all(p.exists() for p in segs):
+            return False
+        expected_dir_bytes = self.config.num_layers * self.config.num_experts * 24
+        if self._dir_path.stat().st_size != expected_dir_bytes:
+            return False
+        self._seg_paths = segs
+        raw_dir = self._dir_path.read_bytes()
+        self._existing_dir_entries = [
+            (seg_idx, rel_off, nbytes)
+            for seg_idx, _pad, rel_off, nbytes in struct.iter_unpack("<IIQQ", raw_dir)
+        ]
+        return True
+
+    def _check_existing_trellis_atom(
+        self,
+        atom_idx: int,
+        rate_set: tuple[str, ...],
+        atom_rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> dict[str, Any] | None:
+        assert self.lcm_shards is not None and self.lcm_shards > 1
+        manifest_path = self._canonical_trellis_atom_manifest_path(atom_idx)
+        if not manifest_path.exists():
+            return None
+        try:
+            meta = json.loads(manifest_path.read_text())
+        except Exception:
+            return None
+        global_inter = self.config.intermediate_size * self.config.world_size
+        atom_inter = global_inter // self.lcm_shards
+        if (
+            meta.get("format") != "canonical_trellismx_atom_v1"
+            or meta.get("model_tag") != self.config.model_tag
+            or meta.get("checkpoint_key") != self.config.checkpoint_key
+            or meta.get("atom_index") != atom_idx
+            or meta.get("lcm_shards") != self.lcm_shards
+            or meta.get("num_layers") != self.config.num_layers
+            or meta.get("num_experts") != self.config.num_experts
+            or meta.get("hidden_size") != self.config.hidden_size
+            or meta.get("global_intermediate_size") != global_inter
+            or meta.get("atom_intermediate_size") != atom_inter
+            or tuple(meta.get("rate_set", ())) != rate_set
+            or tuple(meta.get("atom_rate_bytes", ())) != atom_rate_bytes
+            or meta.get("segment_max_bytes") != self._canonical_segment_max_bytes
+        ):
+            return None
+        saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
+        if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
+            return None
+        segments = meta.get("segments")
+        segment_bytes = meta.get("segment_bytes")
+        layer_placements = meta.get("layer_placements")
+        if (
+            not isinstance(segments, list)
+            or not isinstance(segment_bytes, list)
+            or not isinstance(layer_placements, list)
+            or not segments
+            or len(segments) != len(segment_bytes)
+            or len(layer_placements) != self.config.num_layers
+        ):
+            return None
+        for k, (seg_name, expected_size) in enumerate(zip(segments, segment_bytes, strict=True)):
+            expected_name = f"atom_{atom_idx:02d}_seg_{k:03d}.bin"
+            seg_path = self._canonical_trellis_atom_seg_path(atom_idx, k)
+            if seg_name != expected_name or not seg_path.exists() or seg_path.stat().st_size != int(expected_size):
+                return None
+        return meta
+
+    def _check_existing_canonical_trellis_dir(
+        self,
+        rate_set: tuple[str, ...],
+        rate_bytes: tuple[int, ...],
+        atom_rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> bool:
+        assert self.lcm_shards is not None and self.lcm_shards > 1
+        if not (self._manifest_path.exists() and self._dir_path.exists()):
+            return False
+        try:
+            meta = json.loads(self._manifest_path.read_text())
+        except Exception:
+            return False
+        C = self.lcm_shards // self.config.world_size
+        extents_per_expert = C if C > 1 else 1
+        expected_dir_bytes = self.config.num_layers * self.config.num_experts * extents_per_expert * 24
+        saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
+        if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
+            return False
+        return (
+            meta.get("format") == "canonical_trellismx_v1"
+            and meta.get("num_layers") == self.config.num_layers
+            and meta.get("num_experts") == self.config.num_experts
+            and meta.get("hidden_size") == self.config.hidden_size
+            and meta.get("intermediate_size") == self.config.intermediate_size
+            and meta.get("rank") == self.config.rank
+            and meta.get("world_size") == self.config.world_size
+            and meta.get("lcm_shards") == self.lcm_shards
+            and meta.get("atoms_per_expert") == C
+            and tuple(meta.get("rate_set", ())) == rate_set
+            and tuple(meta.get("rate_bytes", ())) == rate_bytes
+            and tuple(meta.get("atom_rate_bytes", ())) == atom_rate_bytes
+            and self._dir_path.stat().st_size == expected_dir_bytes
+        )
+
+    def _init_trellis_mode(
+        self,
+        rate_set: tuple[str, ...],
+        rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> None:
+        self._trellis_rate_set = rate_set
+        self._trellis_rate_bytes = rate_bytes
+        self._trellis_manifest_sha256 = manifest_sha256
+        if self.lcm_shards is not None and self.lcm_shards > 1:
+            M = self.lcm_shards
+            C = M // self.config.world_size
+            first_atom = self.config.rank * C
+            I_local = self.config.intermediate_size
+            if I_local % C != 0:
+                raise ValueError(
+                    f"canonical TrellisMX packing requires intermediate_size ({I_local}) "
+                    f"divisible by atoms_per_expert ({C})"
+                )
+            i_atom = I_local // C
+            if (i_atom % 16) != 0:
+                raise ValueError(
+                    f"canonical TrellisMX packing requires atom intermediate_size ({i_atom}) divisible by 16"
+                )
+            atom_rate_bytes = tuple(rb // C for rb in rate_bytes)
+            if any(ab * C != rb or (ab % ALIGN_4K) != 0 or (ab % 12) != 0 for ab, rb in zip(atom_rate_bytes, rate_bytes, strict=True)):
+                raise ValueError(
+                    f"canonical TrellisMX per-rate atom bytes must be exact 4 KiB- and 12B-aligned divisions "
+                    f"(M={M}, C={C}): atom_rate_bytes={atom_rate_bytes}"
+                )
+            self._canonical_trellis_mode = True
+            self._trellis_atom_rate_bytes = atom_rate_bytes
+            my_atoms = range(first_atom, first_atom + C)
+            for c in my_atoms:
+                manifest = self._check_existing_trellis_atom(c, rate_set, atom_rate_bytes, manifest_sha256)
+                if manifest is not None:
+                    self._trellis_atom_reuse[c] = True
+                    self._trellis_atom_manifests[c] = manifest
+                else:
+                    self._trellis_atom_reuse[c] = False
+                    self._trellis_atom_writers[c] = _TrellisAtomWriterState()
+            self._reuse_existing = (
+                all(self._trellis_atom_reuse.values())
+                and self._check_existing_canonical_trellis_dir(rate_set, rate_bytes, atom_rate_bytes, manifest_sha256)
+            )
+        else:
+            if any((rb % ALIGN_4K) != 0 or (rb % 12) != 0 for rb in rate_bytes):
+                raise ValueError(f"TrellisMX per-rate extent bytes must be 4 KiB- and 12B-aligned: {rate_bytes}")
+            self._canonical_trellis_mode = False
+            self._reuse_existing = self._check_existing_trellis(rate_set, rate_bytes, manifest_sha256)
+
+    def _trellis_needs_weight_banks(self) -> bool:
+        if self._canonical_trellis_mode:
+            return not all(self._trellis_atom_reuse.values())
+        return not self._reuse_existing
+
+    def _register_trellis_geometry(
+        self,
+        layer_idx: int,
+        rate_set: tuple[str, ...],
+        manifest_sha256: str,
+    ) -> tuple[int, ...]:
+        H = self.config.hidden_size
+        inter = self.config.intermediate_size
+        if (H % 16) != 0 or (inter % 16) != 0:
+            raise ValueError(f"TrellisMX requires H and I divisible by 16; got H={H}, I={inter}")
+        rate_bytes = tuple(
+            3 * (H // 16) * (inter // 16) * TRELLIS_RATE_TILE_U32[name] * 4 for name in rate_set
+        )
+        if layer_idx == 0:
+            self._init_trellis_mode(rate_set, rate_bytes, manifest_sha256)
+        elif rate_set != self._trellis_rate_set or rate_bytes != self._trellis_rate_bytes:
+            raise ValueError(
+                f"TrellisMX layer {layer_idx} rate_set {rate_set} differs from layer 0 {self._trellis_rate_set}"
+            )
+        return rate_bytes
+
+    def ingest_trellismx_layer(
+        self,
+        layer_idx: int,
+        layer_loader: Callable[[int, bool], tuple[dict[str, torch.Tensor], dict[str, str]]],
+        *,
+        global_intermediate_size: int,
+        swiglu_limit: float,
+        device: torch.device,
+        manifest_sha256: str,
+        options: Any = None,
+    ) -> OffloadedTrellisLayer:
+        """Stream variable-rate TrellisMX bitstreams to rate-grouped 4 KiB segments and persist CSF scales.
+
+        In standalone mode (``lcm_shards`` unset or ``1``), writes one rate-grouped slab segment
+        series under ``extents_dir``. In canonical multi-TP LCM mode (``lcm_shards > 1``), writes
+        shared 4 KiB-aligned rate-grouped canonical atoms under ``canonical_trellismx_atoms/``
+        (``shard-{c:02d}/extents-experts-seg-{k:03d}``) shared losslessly across TP=1/2/3/4/6
+        resident and offloaded deployments.
+        """
+        from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, P8TensorSource
+
+        if layer_idx != len(self.trellis_layers):
+            raise ValueError(
+                f"TrellisMX layers must be ingested in order: expected {len(self.trellis_layers)}, got {layer_idx}"
+            )
+        H = self.config.hidden_size
+        inter = self.config.intermediate_size
+        E = self.config.num_experts
+
+        w13_banks: dict[str, torch.Tensor] = {}
+        w2_banks: dict[str, torch.Tensor] = {}
+        scale_tensors: dict[str, torch.Tensor] = {}
+
+        want_streams = layer_idx == 0 or self._trellis_needs_weight_banks()
+        raw_tensors, metadata = layer_loader(layer_idx, want_streams)
+        rate_set = normalize_trellis_rate_set(metadata["rate_set"])
+        rate_bytes = self._register_trellis_geometry(layer_idx, rate_set, manifest_sha256)
+        verify_reuse = (
+            layer_idx == 0
+            and self._canonical_trellis_mode
+            and any(self._trellis_atom_reuse.values())
+        )
+        keep_weights = self._trellis_needs_weight_banks() or verify_reuse
+        for k, v in raw_tensors.items():
+            if k.startswith("w13_trellis_"):
+                if keep_weights:
+                    w13_banks[k[len("w13_trellis_"):]] = v
+            elif k.startswith("w2_trellis_"):
+                if keep_weights:
+                    w2_banks[k[len("w2_trellis_"):]] = v
+            elif k not in ("w13_trellis", "w2_trellis"):
+                scale_tensors[k] = v
+        del raw_tensors
+
+        expert_rate_u8 = scale_tensors["expert_rate_u8"]
+        expert_slot_u16 = scale_tensors["expert_slot_u16"]
+        if int(expert_rate_u8.shape[0]) != E:
+            raise ValueError(f"expert count mismatch at layer {layer_idx}: expected {E}, got {expert_rate_u8.shape[0]}")
+        code_to_idx = {TRELLIS_RATE_CODE[name]: idx for idx, name in enumerate(rate_set)}
+        local_rates = [code_to_idx[int(c)] for c in expert_rate_u8.tolist()]
+        self.expert_rates_cpu.append(torch.tensor(local_rates, dtype=torch.int32))
+
+        if self._canonical_trellis_mode:
+            assert self.lcm_shards is not None and self._trellis_atom_rate_bytes is not None
+            M = self.lcm_shards
+            C = M // self.config.world_size
+            first_atom = self.config.rank * C
+            my_atoms = tuple(range(first_atom, first_atom + C))
+            atom_rate_bytes = self._trellis_atom_rate_bytes
+            rate_counts = [sum(1 for r in local_rates if r == r_idx) for r_idx in range(len(rate_set))]
+            atoms_to_write = [c for c in my_atoms if not self._trellis_atom_reuse[c]]
+            atoms_to_verify = [c for c in my_atoms if self._trellis_atom_reuse[c]] if layer_idx == 0 else []
+
+            layer_seg_k: int | None = None
+            layer_off: int | None = None
+            shard_bytes: dict[int, torch.Tensor] | None = None
+            if atoms_to_write or (atoms_to_verify and w13_banks):
+                pack_tensors: dict[str, torch.Tensor] = dict(scale_tensors)
+                for r_name, t13 in w13_banks.items():
+                    pack_tensors[f"w13_trellis_{r_name}"] = t13
+                for r_name, t2 in w2_banks.items():
+                    pack_tensors[f"w2_trellis_{r_name}"] = t2
+                pack_meta = dict(metadata)
+                pack_meta["tp_size"] = str(self.config.world_size)
+                pack_meta["world_size"] = str(self.config.world_size)
+                pack_meta["rank"] = str(self.config.rank)
+                pack_meta["hidden_size"] = str(H)
+                pack_meta["local_intermediate_size"] = str(inter)
+                pack_meta["rate_set"] = ",".join(rate_set)
+                shard_bytes, _rate_layout = pack_trellismx_lcm_atoms(
+                    pack_tensors, pack_meta, lcm_shards=M, align_bytes=ALIGN_4K,
+                )
+                del pack_tensors
+                for c in atoms_to_write:
+                    seg_k, off = self._trellis_atom_writers[c].write_layer(
+                        shard_bytes[c],
+                        rate_counts=rate_counts,
+                        max_seg_bytes=self._canonical_segment_max_bytes,
+                        seg_path_fn=lambda k, c=c: self._canonical_trellis_atom_seg_path(c, k),
+                    )
+                    if layer_seg_k is None:
+                        layer_seg_k, layer_off = seg_k, off
+                    elif (seg_k, off) != (layer_seg_k, layer_off):
+                        raise RuntimeError(
+                            f"canonical TrellisMX atom {c} placement {(seg_k, off)} diverged from {(layer_seg_k, layer_off)}"
+                        )
+            for c in my_atoms:
+                if self._trellis_atom_reuse[c]:
+                    pl = self._trellis_atom_manifests[c]["layer_placements"][layer_idx]
+                    if list(pl["rate_counts"]) != rate_counts:
+                        raise ValueError(
+                            f"existing canonical TrellisMX atom {c} layer {layer_idx} rate_counts "
+                            f"{pl['rate_counts']} != expected {rate_counts}"
+                        )
+                    seg_k, off = int(pl["seg_idx"]), int(pl["offset"])
+                    if layer_seg_k is None:
+                        layer_seg_k, layer_off = seg_k, off
+                    elif (seg_k, off) != (layer_seg_k, layer_off):
+                        raise ValueError(
+                            f"existing canonical TrellisMX atom {c} layer {layer_idx} placement {(seg_k, off)} "
+                            f"diverged from {(layer_seg_k, layer_off)}"
+                        )
+                    if shard_bytes is not None and c in atoms_to_verify:
+                        expected_blob = shard_bytes[c]
+                        blob_len = int(expected_blob.numel())
+                        seg_path = self._canonical_trellis_atom_seg_path(c, seg_k)
+                        check_len = min(ALIGN_4K, blob_len)
+                        with seg_path.open("rb") as sf:
+                            sf.seek(off)
+                            head_disk = sf.read(check_len)
+                            if len(head_disk) != check_len or head_disk != bytes(expected_blob[:check_len].numpy()):
+                                raise ValueError(
+                                    f"existing canonical TrellisMX atom {c} segment {seg_path} does not match "
+                                    f"layer {layer_idx}; use a fresh --offload-extents-dir"
+                                )
+                            if blob_len > check_len:
+                                tail_off = blob_len - check_len
+                                sf.seek(off + tail_off)
+                                tail_disk = sf.read(check_len)
+                                if len(tail_disk) != check_len or tail_disk != bytes(expected_blob[tail_off:].numpy()):
+                                    raise ValueError(
+                                        f"existing canonical TrellisMX atom {c} segment {seg_path} does not match "
+                                        f"layer {layer_idx} tail; use a fresh --offload-extents-dir"
+                                    )
+            if shard_bytes is not None:
+                del shard_bytes
+            assert layer_seg_k is not None and layer_off is not None
+            layer_dir_entries: list[tuple[int, int, int] | None] = [None] * E
+            cur_off = layer_off
+            for r_idx in range(len(rate_set)):
+                slots_for_rate = sorted(
+                    (int(expert_slot_u16[e]), e) for e in range(E) if local_rates[e] == r_idx
+                )
+                if not slots_for_rate:
+                    continue
+                ab = atom_rate_bytes[r_idx]
+                for slot, e in slots_for_rate:
+                    layer_dir_entries[e] = (layer_seg_k, cur_off + slot * ab, ab)
+                cur_off += len(slots_for_rate) * ab
+            self._trellis_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
+            del w13_banks, w2_banks
+        elif not self._reuse_existing:
+            layer_bytes = sum(rate_bytes[r] for r in local_rates)
+            if self._cur_seg_file is None or (
+                self._cur_seg_offset + layer_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0
+            ):
+                self._open_next_segment()
+            layer_dir_entries = [None] * E
+            for r_idx, r_name in enumerate(rate_set):
+                slots_for_rate = sorted(
+                    (int(expert_slot_u16[e]), e) for e in range(E) if local_rates[e] == r_idx
+                )
+                if not slots_for_rate:
+                    continue
+                nb = rate_bytes[r_idx]
+                w13_bank = w13_banks[r_name]
+                w2_bank = w2_banks[r_name]
+                for slot, e in slots_for_rate:
+                    g_u8 = w13_bank[0, slot].contiguous().view(torch.uint8).reshape(-1)
+                    u_u8 = w13_bank[1, slot].contiguous().view(torch.uint8).reshape(-1)
+                    d_u8 = w2_bank[slot].contiguous().view(torch.uint8).reshape(-1)
+                    if g_u8.numel() + u_u8.numel() + d_u8.numel() != nb:
+                        raise RuntimeError(
+                            f"TrellisMX extent size mismatch at L{layer_idx} E{e}: "
+                            f"got {g_u8.numel() + u_u8.numel() + d_u8.numel()}, expected {nb}"
+                        )
+                    self._cur_seg_file.write(memoryview(g_u8.numpy()))
+                    self._cur_seg_file.write(memoryview(u_u8.numpy()))
+                    self._cur_seg_file.write(memoryview(d_u8.numpy()))
+                    layer_dir_entries[e] = (self._cur_seg_idx, self._cur_seg_offset, nb)
+                    self._cur_seg_offset += nb
+            self._dir_entries.extend(entry for entry in layer_dir_entries if entry is not None)
+            del w13_banks, w2_banks
+
+        # Share one temporary placeholder external pool across all layers until TieredMoeRuntime binds device_pool.
+        if self._trellis_dummy_pool is None:
+            dummy_min_bytes = trellis_min_dummy_pool_bytes(E, H, inter)
+            with retained_storage_context(), temporary_expert_loading():
+                self._trellis_dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
+        with layer_transient_scope():
+            p8_rt = P8NativeTPMoE(
+                P8TensorSource(scale_tensors, metadata),
+                layer=layer_idx,
+                tp_rank=self.config.rank,
+                world_size=self.config.world_size,
+                device=device,
+                topk=self.config.top_k,
+                hidden=H,
+                intermediate=inter,
+                swiglu_limit=float(swiglu_limit),
+                options=options,
+                external_stream_pool=self._trellis_dummy_pool,
+            )
+            del scale_tensors
+            persist_p8_runtime_fields(p8_rt, include_streams=False)
+
+        layer_obj = OffloadedTrellisLayer(
+            w13_sfb=p8_rt.w13_sfb,
+            w2_sfb=p8_rt.w2_sfb,
+            scale_component_packed=p8_rt.scale_component_packed,
+            ones=p8_rt.ones,
+            expert_rate=p8_rt.expert_rate,
+            sentinel=p8_rt.sentinel,
+            zero_lut=p8_rt.zero_lut,
+            zero_rotation=p8_rt.zero_rotation,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=inter,
+            global_intermediate_size=int(global_intermediate_size),
+            top_k=self.config.top_k,
+            swiglu_limit=float(swiglu_limit),
+            layer=layer_idx,
+        )
+        layer_obj.bind_p8_runtime(p8_rt, metadata)
+        self.trellis_layers.append(layer_obj)
+        return layer_obj
+
+    def _attach_resident_trellismx_layer(self, layer_idx: int, p8_rt: Any) -> tuple[int, int]:
+        """Bind one resident TrellisMX P8 layer to rate-grouped 4 KiB segments (standalone or canonical LCM)."""
+        if layer_idx != len(self._resident_trellis_layers):
+            raise ValueError(
+                f"resident TrellisMX layers must be attached in order: "
+                f"expected {len(self._resident_trellis_layers)}, got {layer_idx}"
+            )
+        H = self.config.hidden_size
+        inter = self.config.intermediate_size
+        E = self.config.num_experts
+        if int(p8_rt.hidden) != H or int(p8_rt.intermediate) != inter or int(p8_rt.experts) != E:
+            raise ValueError(
+                f"resident TrellisMX geometry mismatch at layer {layer_idx}: "
+                f"got ({p8_rt.experts}, {p8_rt.hidden}, {p8_rt.intermediate}), expected ({E}, {H}, {inter})"
+            )
+        w13 = p8_rt.w13_stream
+        w2 = p8_rt.w2_stream
+        if not (w13.is_contiguous() and w2.is_contiguous()):
+            raise ValueError(f"resident TrellisMX streams at layer {layer_idx} must be contiguous for strided init")
+        rate_set = tuple(p8_rt.rate_set)
+        manifest_sha = str(getattr(p8_rt, "sidecar_manifest_sha256", ""))
+        rate_bytes = self._register_trellis_geometry(layer_idx, rate_set, manifest_sha)
+
+        rates_cpu = p8_rt.expert_rate.detach().to(device="cpu", dtype=torch.int32).tolist()
+        code_to_idx = {TRELLIS_RATE_CODE[name]: idx for idx, name in enumerate(rate_set)}
+        local_rates = [code_to_idx[int(c)] for c in rates_cpu]
+        self.expert_rates_cpu.append(torch.tensor(local_rates, dtype=torch.int32))
+
+        w13_u8 = w13.detach().view(torch.uint8).reshape(-1).cpu()
+        w2_u8 = w2.detach().view(torch.uint8).reshape(-1).cpu()
+
+        # Reconstruct exact per-rate groups matching pack_per_expert_streams_cpu order.
+        rate_groups: list[tuple[int, list[int], int, int, int]] = []  # (r_idx, experts, w13_off, w2_off, half_b)
+        w13_off = 0
+        w2_off = 0
+        for r_idx, _r_name in enumerate(rate_set):
+            experts_in_rate = [e for e in range(E) if local_rates[e] == r_idx]
+            count = len(experts_in_rate)
+            half_b = rate_bytes[r_idx] // 3
+            if count > 0:
+                rate_groups.append((r_idx, experts_in_rate, w13_off, w2_off, half_b))
+            w13_off += 2 * count * half_b
+            w2_off += count * half_b
+        if w13_off != int(w13_u8.numel()) or w2_off != int(w2_u8.numel()):
+            raise ValueError(
+                f"resident TrellisMX stream byte size mismatch at layer {layer_idx}: "
+                f"expected ({w13_off}, {w2_off}), got ({int(w13_u8.numel())}, {int(w2_u8.numel())})"
+            )
+
+        if self._canonical_trellis_mode:
+            assert self.lcm_shards is not None and self._trellis_atom_rate_bytes is not None
+            M = self.lcm_shards
+            C = M // self.config.world_size
+            first_atom = self.config.rank * C
+            my_atoms = tuple(range(first_atom, first_atom + C))
+            atom_rate_bytes = self._trellis_atom_rate_bytes
+            k_tiles = H // 16
+            rate_counts = [sum(1 for r in local_rates if r == r_idx) for r_idx in range(len(rate_set))]
+            atoms_to_write = [c for c in my_atoms if not self._trellis_atom_reuse[c]]
+
+            def _slice_atom_rate_group(
+                j: int,
+                count: int,
+                r_w13_off: int,
+                r_w2_off: int,
+                half_local_b: int,
+            ) -> torch.Tensor:
+                half_atom_b = half_local_b // C
+                row_bytes = half_atom_b // k_tiles
+                g_view = w13_u8[r_w13_off : r_w13_off + count * half_local_b].reshape(count, k_tiles, C, row_bytes)
+                u_view = w13_u8[
+                    r_w13_off + count * half_local_b : r_w13_off + 2 * count * half_local_b
+                ].reshape(count, k_tiles, C, row_bytes)
+                d_view = w2_u8[r_w2_off : r_w2_off + count * half_local_b].reshape(count, C, half_atom_b)
+                g_c = g_view[:, :, j, :].contiguous().reshape(count, half_atom_b)
+                u_c = u_view[:, :, j, :].contiguous().reshape(count, half_atom_b)
+                d_c = d_view[:, j, :].contiguous().reshape(count, half_atom_b)
+                return torch.cat((g_c, u_c, d_c), dim=1).contiguous()
+
+            layer_seg_k: int | None = None
+            layer_off: int | None = None
+            for c in atoms_to_write:
+                j = c - first_atom
+                parts = [
+                    _slice_atom_rate_group(j, len(exps), r_w13_off, r_w2_off, half_local_b).reshape(-1)
+                    for _r_idx, exps, r_w13_off, r_w2_off, half_local_b in rate_groups
+                ]
+                atom_layer_u8 = torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8)
+                seg_k, off = self._trellis_atom_writers[c].write_layer(
+                    atom_layer_u8,
+                    rate_counts=rate_counts,
+                    max_seg_bytes=self._canonical_segment_max_bytes,
+                    seg_path_fn=lambda k, c=c: self._canonical_trellis_atom_seg_path(c, k),
+                )
+                if layer_seg_k is None:
+                    layer_seg_k, layer_off = seg_k, off
+                elif (seg_k, off) != (layer_seg_k, layer_off):
+                    raise RuntimeError(
+                        f"canonical TrellisMX atom {c} placement {(seg_k, off)} diverged from {(layer_seg_k, layer_off)}"
+                    )
+
+            for c in my_atoms:
+                if not self._trellis_atom_reuse[c]:
+                    continue
+                j = c - first_atom
+                pl = self._trellis_atom_manifests[c]["layer_placements"][layer_idx]
+                if list(pl["rate_counts"]) != rate_counts:
+                    raise ValueError(
+                        f"existing canonical TrellisMX atom {c} layer {layer_idx} rate_counts "
+                        f"{pl['rate_counts']} != expected {rate_counts}"
+                    )
+                seg_k, off = int(pl["seg_idx"]), int(pl["offset"])
+                if layer_seg_k is None:
+                    layer_seg_k, layer_off = seg_k, off
+                elif (seg_k, off) != (layer_seg_k, layer_off):
+                    raise ValueError(
+                        f"existing canonical TrellisMX atom {c} layer {layer_idx} placement {(seg_k, off)} "
+                        f"diverged from {(layer_seg_k, layer_off)}"
+                    )
+                seg_path = self._canonical_trellis_atom_seg_path(c, seg_k)
+                cur_chk_off = off
+                with seg_path.open("rb") as sf:
+                    for r_idx, exps, r_w13_off, r_w2_off, half_local_b in rate_groups:
+                        count = len(exps)
+                        ab = atom_rate_bytes[r_idx]
+                        expected_group = _slice_atom_rate_group(j, count, r_w13_off, r_w2_off, half_local_b)
+                        check_slots = (0, count - 1) if count > 1 else (0,)
+                        for slot in check_slots:
+                            sf.seek(cur_chk_off + slot * ab)
+                            disk_atom = sf.read(ab)
+                            if disk_atom != bytes(expected_group[slot].numpy()):
+                                raise ValueError(
+                                    f"existing canonical TrellisMX atom segment {seg_path} does not match resident "
+                                    f"weights at layer {layer_idx} rate {rate_set[r_idx]} slot {slot}; "
+                                    "use a fresh --offload-extents-dir"
+                                )
+                        cur_chk_off += count * ab
+
+            assert layer_seg_k is not None and layer_off is not None
+            rate_spans: list[tuple[int, int, int, int, int, int]] = []
+            layer_dir_entries: list[tuple[int, int, int] | None] = [None] * E
+            cur_off = layer_off
+            for r_idx, experts_in_rate, r_w13_off, r_w2_off, half_local_b in rate_groups:
+                count = len(experts_in_rate)
+                ab = atom_rate_bytes[r_idx]
+                rate_seg_off = cur_off
+                for slot, e in enumerate(experts_in_rate):
+                    layer_dir_entries[e] = (layer_seg_k, rate_seg_off + slot * ab, ab)
+                rate_spans.append((r_idx, count, rate_seg_off, r_w13_off, r_w2_off, half_local_b))
+                cur_off += count * ab
+            self._trellis_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
+            self._resident_trellis_layers.append((p8_rt, layer_seg_k, tuple(rate_spans)))
+            return layer_seg_k, layer_off
+
+        rate_spans = []
+        if self._reuse_existing:
+            assert self._existing_dir_entries is not None
+            base_idx = layer_idx * E
+            first_e = rate_groups[0][1][0]
+            seg_idx, base_offset, _ = self._existing_dir_entries[base_idx + first_e]
+            if seg_idx >= len(self._seg_paths):
+                raise ValueError(f"existing directory entry for layer {layer_idx} references missing segment {seg_idx}")
+            seg_path = self._seg_paths[seg_idx]
+            cur_off = base_offset
+            with seg_path.open("rb") as sf:
+                for r_idx, experts_in_rate, r_w13_off, r_w2_off, half_b in rate_groups:
+                    count = len(experts_in_rate)
+                    rb = 3 * half_b
+                    rate_seg_off = cur_off
+                    for slot, e in enumerate(experts_in_rate):
+                        eseg, eoff, elen = self._existing_dir_entries[base_idx + e]
+                        if eseg != seg_idx or eoff != rate_seg_off + slot * rb or elen != rb:
+                            raise ValueError(
+                                f"existing TrellisMX directory at L{layer_idx} E{e} is not rate-grouped in segment {seg_idx}"
+                            )
+                    check_slots = (0, count - 1) if count > 1 else (0,)
+                    for slot in check_slots:
+                        sf.seek(rate_seg_off + slot * rb)
+                        disk_slab = sf.read(rb)
+                        g = w13_u8[r_w13_off + slot * half_b : r_w13_off + (slot + 1) * half_b]
+                        u = w13_u8[r_w13_off + (count + slot) * half_b : r_w13_off + (count + slot + 1) * half_b]
+                        d = w2_u8[r_w2_off + slot * half_b : r_w2_off + (slot + 1) * half_b]
+                        expected = bytes(g.numpy()) + bytes(u.numpy()) + bytes(d.numpy())
+                        if disk_slab != expected:
+                            raise ValueError(
+                                f"existing TrellisMX slab segment {seg_path} does not match resident weights at "
+                                f"layer {layer_idx} rate {rate_set[r_idx]} slot {slot}; use a fresh --offload-extents-dir"
+                            )
+                    rate_spans.append((r_idx, count, rate_seg_off, r_w13_off, r_w2_off, half_b))
+                    cur_off += count * rb
+        else:
+            layer_bytes = sum(len(exps) * 3 * hb for _, exps, _, _, hb in rate_groups)
+            if self._cur_seg_file is None or (
+                self._cur_seg_offset + layer_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0
+            ):
+                self._open_next_segment()
+            seg_idx = self._cur_seg_idx
+            base_offset = self._cur_seg_offset
+            layer_dir_entries = [None] * E
+            for r_idx, experts_in_rate, r_w13_off, r_w2_off, half_b in rate_groups:
+                count = len(experts_in_rate)
+                rb = 3 * half_b
+                rate_seg_off = self._cur_seg_offset
+                g_all = w13_u8[r_w13_off : r_w13_off + count * half_b].reshape(count, half_b)
+                u_all = w13_u8[r_w13_off + count * half_b : r_w13_off + 2 * count * half_b].reshape(count, half_b)
+                d_all = w2_u8[r_w2_off : r_w2_off + count * half_b].reshape(count, half_b)
+                for slot, e in enumerate(experts_in_rate):
+                    self._cur_seg_file.write(memoryview(g_all[slot].numpy()))
+                    self._cur_seg_file.write(memoryview(u_all[slot].numpy()))
+                    self._cur_seg_file.write(memoryview(d_all[slot].numpy()))
+                    layer_dir_entries[e] = (seg_idx, self._cur_seg_offset, rb)
+                    self._cur_seg_offset += rb
+                rate_spans.append((r_idx, count, rate_seg_off, r_w13_off, r_w2_off, half_b))
+            self._dir_entries.extend(entry for entry in layer_dir_entries if entry is not None)
+
+        self._resident_trellis_layers.append((p8_rt, seg_idx, tuple(rate_spans)))
+        return seg_idx, base_offset
 
     def attach_resident_layer(
         self,
@@ -1793,26 +2996,36 @@ class TieredExpertExtentPacker:
         """Bind one resident MoE layer to 4 KiB-aligned extent segments for strided initialization.
 
         Reuses and spot-verifies existing segments when manifests match; otherwise packs the
-        resident layer into the same format produced by :meth:`ingest_layer` so resident and
-        offloaded exports share one set of weight payloads.
+        resident layer into the same format produced by :meth:`ingest_layer` / :meth:`ingest_trellismx_layer`
+        so resident and offloaded exports share one set of weight payloads.
         """
+        p8_rt = _trellismx_p8_runtime(prepared)
+        if p8_rt is not None:
+            return self._attach_resident_trellismx_layer(layer_idx, p8_rt)
         if layer_idx != len(self._resident_layers):
             raise ValueError(
                 f"resident layers must be attached in order: expected {len(self._resident_layers)}, got {layer_idx}"
             )
         impl = prepared._impl
         if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
+            getattr(impl, "mxfp4_csf", None) is not None
             or getattr(impl, "mxfp4_csf_inline", None) is not None
         ):
-            raise ValueError("shared slab extents require unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+            raise ValueError("shared slab extents do not support MXFP4 CSF scales")
+        csf_resident = impl.nvfp4_csf is not None
+        if csf_resident and (impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False))):
+            raise ValueError(
+                "shared slab extents with resident NVFP4 CSF scales require W4A4 NVFP4 experts "
+                "(without a4_prefill_scales or custom representation)"
+            )
 
         w1 = impl.w1_fp4
         w2 = impl.w2_fp4
-        w1s = impl.w1_blockscale
-        w2s = impl.w2_blockscale
-        if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+        w1s = None if csf_resident else impl.w1_blockscale
+        w2s = None if csf_resident else impl.w2_blockscale
+        if not (w1.is_contiguous() and w2.is_contiguous()) or (
+            not csf_resident and not (w1s.is_contiguous() and w2s.is_contiguous())
+        ):
             raise ValueError(f"resident routed expert tensors at layer {layer_idx} must be contiguous for strided init")
         E = int(w1.shape[0])
         if E != self.config.num_experts:
@@ -1820,8 +3033,8 @@ class TieredExpertExtentPacker:
 
         b_w1 = w1[0].numel() * w1.element_size()
         b_w2 = w2[0].numel() * w2.element_size()
-        b_w1s = w1s[0].numel() * w1s.element_size()
-        b_w2s = w2s[0].numel() * w2s.element_size()
+        b_w1s = 0 if csf_resident else w1s[0].numel() * w1s.element_size()
+        b_w2s = 0 if csf_resident else w2s[0].numel() * w2s.element_size()
         if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
             raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
@@ -1829,7 +3042,8 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         want_canonical = (
-            self.lcm_shards is not None
+            not csf_resident
+            and self.lcm_shards is not None
             and self.lcm_shards > 1
             and _is_w4a8_mxfp4_layer(impl)
         )
@@ -1841,17 +3055,26 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                    w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
+                    w1_dtype=w1.dtype, w2_dtype=w2.dtype,
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    csf_resident_scales=csf_resident,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
             raise ValueError(f"layer {layer_idx} canonical MXFP4 mode ({want_canonical}) differs from layer 0 ({self._canonical_mode})")
+        elif csf_resident != self.layout.csf_resident_scales:
+            raise ValueError(
+                f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
         ):
@@ -1871,9 +3094,12 @@ class TieredExpertExtentPacker:
             "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
             "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
         }
+        if csf_resident:
+            live_scales_cpu["w1_csf"] = impl.nvfp4_csf.first.scales.storage.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+            live_scales_cpu["w2_csf"] = impl.nvfp4_csf.second.scales.storage.detach().to(device="cpu", dtype=torch.uint8).contiguous()
         if self._canonical_mode and self._cached_scales_cpu is not None:
             cached_l = self._cached_scales_cpu[layer_idx]
-            if any(
+            if cached_l is None or any(
                 not torch.equal(
                     live_scales_cpu[key],
                     _normalize_expert_scale_cpu(cached_l[key], num_experts=E, name=key),
@@ -1917,13 +3143,15 @@ class TieredExpertExtentPacker:
                 )
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             expected_layer = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             expected_layer[:, 0:b_w1].copy_(w1_cpu)
             expected_layer[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            expected_layer[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            expected_layer[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                expected_layer[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                expected_layer[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
             if bytes(expected_layer.numpy()) != disk_layer:
                 raise ValueError(
                     f"existing slab segment {seg_path} does not match resident weights at "
@@ -1939,13 +3167,15 @@ class TieredExpertExtentPacker:
             base_offset = self._cur_seg_offset
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             packed[:, 0:b_w1].copy_(w1_cpu)
             packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
             self._cur_seg_file.write(memoryview(packed.numpy()))
             for e in range(E):
                 self._dir_entries.append((seg_idx, base_offset + e * slab_bytes, slab_bytes))
@@ -1963,12 +3193,139 @@ class TieredExpertExtentPacker:
         """Build StridedInitializerSpec entries for all attached resident layers."""
         from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
 
+        if self._resident_trellis_layers:
+            _dir_path, seg_paths, _layout = self.finalize()
+            specs: list[StridedInitializerSpec] = []
+            if self._canonical_trellis_mode:
+                assert self.lcm_shards is not None and self._trellis_atom_rate_bytes is not None
+                H = self.config.hidden_size
+                W = self.config.world_size
+                rank = self.config.rank
+                M = self.lcm_shards
+                C = M // W
+                first_atom = rank * C
+                k_tiles = H // 16
+                atom_rate_bytes = self._trellis_atom_rate_bytes
+                for layer_idx, (p8_rt, seg_k, rate_spans) in enumerate(self._resident_trellis_layers):
+                    w13 = p8_rt.w13_stream
+                    w2 = p8_rt.w2_stream
+                    if not (w13.is_contiguous() and w2.is_contiguous()):
+                        raise ValueError(
+                            f"resident TrellisMX layer {layer_idx} streams became non-contiguous before export"
+                        )
+                    w13_ptr = int(w13.data_ptr())
+                    w2_ptr = int(w2.data_ptr())
+                    for r_idx, count, rate_seg_off, w13_off, w2_off, half_local_b in rate_spans:
+                        atom_bytes = atom_rate_bytes[r_idx]
+                        half_atom_b = atom_bytes // 3
+                        row_bytes = half_atom_b // k_tiles
+                        gate_base = w13_ptr + w13_off
+                        up_base = gate_base + count * half_local_b
+                        w2_base = w2_ptr + w2_off
+                        for j in range(C):
+                            sid = first_atom + j
+                            seg_path = self._canonical_trellis_atom_seg_path(sid, seg_k)
+                            if C == 1:
+                                gate_field = StridedFieldSpec(
+                                    address=gate_base,
+                                    destination_stride=half_local_b,
+                                    source_offset=0,
+                                    nbytes=half_atom_b,
+                                )
+                                up_field = StridedFieldSpec(
+                                    address=up_base,
+                                    destination_stride=half_local_b,
+                                    source_offset=half_atom_b,
+                                    nbytes=half_atom_b,
+                                )
+                            else:
+                                gate_field = StridedFieldSpec(
+                                    address=gate_base + j * row_bytes,
+                                    destination_stride=half_local_b,
+                                    source_offset=0,
+                                    nbytes=row_bytes,
+                                    inner_count=k_tiles,
+                                    inner_source_stride=row_bytes,
+                                    inner_destination_stride=C * row_bytes,
+                                )
+                                up_field = StridedFieldSpec(
+                                    address=up_base + j * row_bytes,
+                                    destination_stride=half_local_b,
+                                    source_offset=half_atom_b,
+                                    nbytes=row_bytes,
+                                    inner_count=k_tiles,
+                                    inner_source_stride=row_bytes,
+                                    inner_destination_stride=C * row_bytes,
+                                )
+                            down_field = StridedFieldSpec(
+                                address=w2_base + j * half_atom_b,
+                                destination_stride=half_local_b,
+                                source_offset=2 * half_atom_b,
+                                nbytes=half_atom_b,
+                            )
+                            specs.append(
+                                StridedInitializerSpec(
+                                    source_path=str(seg_path.resolve()),
+                                    source_offset=rate_seg_off,
+                                    record_stride=atom_bytes,
+                                    record_count=count,
+                                    fields=(gate_field, up_field, down_field),
+                                    payload_name=f"shard-{sid:02d}/extents-experts-seg-{seg_k:03d}",
+                                )
+                            )
+                return tuple(specs)
+
+            for layer_idx, (p8_rt, seg_idx, rate_spans) in enumerate(self._resident_trellis_layers):
+                w13 = p8_rt.w13_stream
+                w2 = p8_rt.w2_stream
+                if not (w13.is_contiguous() and w2.is_contiguous()):
+                    raise ValueError(
+                        f"resident TrellisMX layer {layer_idx} streams became non-contiguous before export"
+                    )
+                w13_ptr = int(w13.data_ptr())
+                w2_ptr = int(w2.data_ptr())
+                seg_str = str(seg_paths[seg_idx].resolve())
+                payload_name = f"extents-{channel_name}-seg-{seg_idx}"
+                for _r_idx, count, rate_seg_off, w13_off, w2_off, half_b in rate_spans:
+                    fields = (
+                        StridedFieldSpec(
+                            address=w13_ptr + w13_off,
+                            destination_stride=half_b,
+                            source_offset=0,
+                            nbytes=half_b,
+                        ),
+                        StridedFieldSpec(
+                            address=w13_ptr + w13_off + count * half_b,
+                            destination_stride=half_b,
+                            source_offset=half_b,
+                            nbytes=half_b,
+                        ),
+                        StridedFieldSpec(
+                            address=w2_ptr + w2_off,
+                            destination_stride=half_b,
+                            source_offset=2 * half_b,
+                            nbytes=half_b,
+                        ),
+                    )
+                    specs.append(
+                        StridedInitializerSpec(
+                            source_path=seg_str,
+                            source_offset=rate_seg_off,
+                            record_stride=3 * half_b,
+                            record_count=count,
+                            fields=fields,
+                            payload_name=payload_name,
+                        )
+                    )
+            return tuple(specs)
+
         if not self._resident_layers:
             return ()
         _dir_path, seg_paths, layout = self.finalize()
+        assert isinstance(layout, ExpertSlabLayout)
         E = self.config.num_experts
         b_w1, b_w2, b_w1s, b_w2s = layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s
-        specs: list[StridedInitializerSpec] = []
+        specs = []
 
         if self._canonical_mode:
             C = layout.atoms_per_expert
@@ -2125,35 +3482,47 @@ class TieredExpertExtentPacker:
                 )
             return tuple(specs)
 
+        csf_resident = bool(layout.csf_resident_scales)
         for layer_idx, (prepared, seg_idx, base_offset) in enumerate(self._resident_layers):
             impl = prepared._impl
             w1, w2, w1s, w2s = impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale
-            if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+            if not (w1.is_contiguous() and w2.is_contiguous()) or (
+                not csf_resident and not (w1s.is_contiguous() and w2s.is_contiguous())
+            ):
                 raise ValueError(f"resident layer {layer_idx} expert tensors became non-contiguous before export")
             if (
                 int(w1.shape[0]) != E
                 or w1[0].numel() * w1.element_size() != b_w1
                 or w2[0].numel() * w2.element_size() != b_w2
-                or w1s[0].numel() * w1s.element_size() != b_w1s
-                or w2s[0].numel() * w2s.element_size() != b_w2s
+                or (
+                    not csf_resident
+                    and (
+                        w1s[0].numel() * w1s.element_size() != b_w1s
+                        or w2s[0].numel() * w2s.element_size() != b_w2s
+                    )
+                )
             ):
                 raise ValueError(f"resident layer {layer_idx} expert tensor geometry changed before export")
-            fields = (
+            fields: tuple[Any, ...] = (
                 StridedFieldSpec(address=int(w1.data_ptr()), destination_stride=b_w1, source_offset=0, nbytes=b_w1),
                 StridedFieldSpec(address=int(w2.data_ptr()), destination_stride=b_w2, source_offset=b_w1, nbytes=b_w2),
-                StridedFieldSpec(
-                    address=int(w1s.data_ptr()),
-                    destination_stride=b_w1s,
-                    source_offset=b_w1 + b_w2,
-                    nbytes=b_w1s,
-                ),
-                StridedFieldSpec(
-                    address=int(w2s.data_ptr()),
-                    destination_stride=b_w2s,
-                    source_offset=b_w1 + b_w2 + b_w1s,
-                    nbytes=b_w2s,
-                ),
             )
+            if not csf_resident:
+                fields = (
+                    *fields,
+                    StridedFieldSpec(
+                        address=int(w1s.data_ptr()),
+                        destination_stride=b_w1s,
+                        source_offset=b_w1 + b_w2,
+                        nbytes=b_w1s,
+                    ),
+                    StridedFieldSpec(
+                        address=int(w2s.data_ptr()),
+                        destination_stride=b_w2s,
+                        source_offset=b_w1 + b_w2 + b_w1s,
+                        nbytes=b_w2s,
+                    ),
+                )
             specs.append(
                 StridedInitializerSpec(
                     source_path=str(seg_paths[seg_idx].resolve()),
@@ -2400,14 +3769,195 @@ class TieredExpertExtentPacker:
             if old_dir != pub_dir and old_dir.exists():
                 shutil.rmtree(old_dir, ignore_errors=True)
 
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), layout
 
-    def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout]:
+    def _finalize_canonical_trellis(self) -> tuple[Path, tuple[Path, ...], TrellisSlabLayout]:
+        assert (
+            self.lcm_shards is not None
+            and self._trellis_rate_set is not None
+            and self._trellis_rate_bytes is not None
+            and self._trellis_atom_rate_bytes is not None
+        )
+        L, E = self.config.num_layers, self.config.num_experts
+        M = self.lcm_shards
+        C = M // self.config.world_size
+        first_atom = self.config.rank * C
+        my_atoms = tuple(range(first_atom, first_atom + C))
+        global_inter = self.config.intermediate_size * self.config.world_size
+        atom_inter = global_inter // M
+
+        num_atom_segs: int | None = None
+        for c in my_atoms:
+            if not self._trellis_atom_reuse[c]:
+                writer = self._trellis_atom_writers[c]
+                writer.close()
+                if len(writer.layer_placements) != L:
+                    raise RuntimeError(
+                        f"canonical TrellisMX atom {c} wrote {len(writer.layer_placements)} layers, expected {L}"
+                    )
+                n_segs = len(writer.segment_bytes)
+                if num_atom_segs is None:
+                    num_atom_segs = n_segs
+                elif n_segs != num_atom_segs:
+                    raise RuntimeError(
+                        f"canonical TrellisMX atom {c} produced {n_segs} segments, expected {num_atom_segs}"
+                    )
+                _write_json_atomic(
+                    self._canonical_trellis_atom_manifest_path(c),
+                    {
+                        "format": "canonical_trellismx_atom_v1",
+                        "model_tag": self.config.model_tag,
+                        "checkpoint_key": self.config.checkpoint_key,
+                        "sidecar_manifest_sha256": self._trellis_manifest_sha256,
+                        "atom_index": c,
+                        "lcm_shards": M,
+                        "num_layers": L,
+                        "num_experts": E,
+                        "hidden_size": self.config.hidden_size,
+                        "global_intermediate_size": global_inter,
+                        "atom_intermediate_size": atom_inter,
+                        "rate_set": list(self._trellis_rate_set),
+                        "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
+                        "segment_max_bytes": self._canonical_segment_max_bytes,
+                        "segments": [f"atom_{c:02d}_seg_{k:03d}.bin" for k in range(n_segs)],
+                        "segment_bytes": list(writer.segment_bytes),
+                        "layer_placements": writer.layer_placements,
+                    },
+                )
+            else:
+                n_segs = len(self._trellis_atom_manifests[c]["segments"])
+                if num_atom_segs is None:
+                    num_atom_segs = n_segs
+                elif n_segs != num_atom_segs:
+                    raise RuntimeError(
+                        f"existing canonical TrellisMX atom {c} has {n_segs} segments, expected {num_atom_segs}"
+                    )
+        assert num_atom_segs is not None and num_atom_segs > 0
+
+        total_model_bytes = sum(
+            self._trellis_rate_bytes[r]
+            for lr in self.expert_rates_cpu
+            for r in lr.tolist()
+        )
+        self.trellis_layout = TrellisSlabLayout(
+            rate_bytes=self._trellis_rate_bytes,
+            max_slab_bytes=max(self._trellis_rate_bytes),
+            total_model_bytes=total_model_bytes,
+            atoms_per_expert=C,
+            first_atom=first_atom,
+            lcm_shards=M,
+            rate_set=self._trellis_rate_set,
+            atom_rate_bytes=self._trellis_atom_rate_bytes,
+        )
+
+        seg_paths: list[Path] = []
+        seg_names: list[str] = []
+        for c in my_atoms:
+            for k in range(num_atom_segs):
+                seg_paths.append(self._canonical_trellis_atom_seg_path(c, k))
+                seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
+        self._seg_paths = seg_paths
+        self._seg_names = seg_names
+
+        if not self._reuse_existing:
+            extents_per_expert = C if C > 1 else 1
+            dir_buf = bytearray(L * E * extents_per_expert * 24)
+            pos = 0
+            for layer_entries in self._trellis_layer_dir_entries:
+                if len(layer_entries) != E:
+                    raise RuntimeError(
+                        f"canonical TrellisMX layer directory has {len(layer_entries)} entries, expected {E}"
+                    )
+                for ak, a_off, a_len in layer_entries:
+                    if C == 1:
+                        struct.pack_into("<IIQQ", dir_buf, pos, ak, 0, a_off, a_len)
+                        pos += 24
+                    else:
+                        for j in range(C):
+                            struct.pack_into("<IIQQ", dir_buf, pos, j * num_atom_segs + ak, 0, a_off, a_len)
+                            pos += 24
+            _write_bytes_atomic(self._dir_path, bytes(dir_buf))
+            _write_json_atomic(
+                self._manifest_path,
+                {
+                    "format": "canonical_trellismx_v1",
+                    "num_layers": L,
+                    "num_experts": E,
+                    "hidden_size": self.config.hidden_size,
+                    "intermediate_size": self.config.intermediate_size,
+                    "rank": self.config.rank,
+                    "world_size": self.config.world_size,
+                    "lcm_shards": M,
+                    "atoms_per_expert": C,
+                    "rate_set": list(self._trellis_rate_set),
+                    "rate_bytes": list(self._trellis_rate_bytes),
+                    "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
+                    "max_slab_bytes": self.trellis_layout.max_slab_bytes,
+                    "total_model_bytes": total_model_bytes,
+                    "sidecar_manifest_sha256": self._trellis_manifest_sha256,
+                    "segment_names": seg_names,
+                },
+            )
+
+        self._trellis_dummy_pool = None
+        self._finalized = True
+        return self._dir_path, tuple(self._seg_paths), self.trellis_layout
+
+    def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
         """Flush segment files and write the packed 24-byte little-endian directory."""
         if self._finalized:
-            assert self.layout is not None
-            return self._dir_path, tuple(self._seg_paths), self.layout
+            layout = self.trellis_layout if self.trellis_layout is not None else self.layout
+            assert layout is not None
+            return self._dir_path, tuple(self._seg_paths), layout
+        trellis_attached = max(len(self.trellis_layers), len(self._resident_trellis_layers))
+        if trellis_attached > 0:
+            if trellis_attached != self.config.num_layers:
+                raise RuntimeError(
+                    f"expected {self.config.num_layers} TrellisMX layers, found {trellis_attached}"
+                )
+            if self._canonical_trellis_mode:
+                return self._finalize_canonical_trellis()
+            assert self._trellis_rate_set is not None and self._trellis_rate_bytes is not None
+            total_model_bytes = sum(
+                self._trellis_rate_bytes[r]
+                for lr in self.expert_rates_cpu
+                for r in lr.tolist()
+            )
+            self.trellis_layout = TrellisSlabLayout(
+                rate_bytes=self._trellis_rate_bytes,
+                max_slab_bytes=max(self._trellis_rate_bytes),
+                total_model_bytes=total_model_bytes,
+                rate_set=self._trellis_rate_set,
+            )
+            if not self._reuse_existing:
+                if self._cur_seg_file is not None:
+                    self._cur_seg_file.flush()
+                    self._cur_seg_file.close()
+                    self._cur_seg_file = None
+                with self._dir_path.open("wb") as df:
+                    for seg_idx, rel_off, nbytes in self._dir_entries:
+                        df.write(struct.pack("<IIQQ", seg_idx, 0, rel_off, nbytes))
+                self._manifest_path.write_text(json.dumps({
+                    "format": "trellismx_p8_rate_grouped",
+                    "num_layers": self.config.num_layers,
+                    "num_experts": self.config.num_experts,
+                    "hidden_size": self.config.hidden_size,
+                    "intermediate_size": self.config.intermediate_size,
+                    "rank": self.config.rank,
+                    "world_size": self.config.world_size,
+                    "rate_set": list(self._trellis_rate_set),
+                    "rate_bytes": list(self._trellis_rate_bytes),
+                    "max_slab_bytes": self.trellis_layout.max_slab_bytes,
+                    "total_model_bytes": total_model_bytes,
+                    "sidecar_manifest_sha256": self._trellis_manifest_sha256,
+                    "segments": [p.name for p in self._seg_paths],
+                }, indent=2))
+            self._trellis_dummy_pool = None
+            self._finalized = True
+            return self._dir_path, tuple(self._seg_paths), self.trellis_layout
         attached = max(len(self.layer_scales), len(self._resident_layers))
         if self.layout is None or attached != self.config.num_layers:
             raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {attached}")
@@ -2426,6 +3976,7 @@ class TieredExpertExtentPacker:
             "b_w2s": self.layout.b_w2s,
             "scales_version": SCALES_CACHE_VERSION,
             "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+            "csf_resident_scales": bool(self.layout.csf_resident_scales),
             "segments": [p.name for p in self._seg_paths],
         }
         if not self._reuse_existing:
@@ -2442,6 +3993,7 @@ class TieredExpertExtentPacker:
                 {
                     "version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+                    "csf_resident_scales": bool(self.layout.csf_resident_scales),
                     "num_experts": self.config.num_experts,
                     "layers": self._scales_to_save,
                 },
@@ -2449,6 +4001,8 @@ class TieredExpertExtentPacker:
             )
             if self._reuse_existing:
                 self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.layout
 
@@ -2461,7 +4015,12 @@ class TieredExpertExtentPacker:
                 self._cur_seg_file = None
         for writer in self._atom_writers.values():
             writer.cleanup()
+        for writer in self._trellis_atom_writers.values():
+            writer.close()
         self._sfb_writer.cleanup()
         if self._rank_staging_dir is not None and self._rank_staging_dir.exists():
             shutil.rmtree(self._rank_staging_dir, ignore_errors=True)
             self._rank_staging_dir = None
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
+        self._trellis_dummy_pool = None

@@ -49,7 +49,7 @@ def test_compiled_ring_commits_share_state_and_preserve_producer_consumer_lifeti
 
             def forward(operation=operation, source=source):
                 operation.staging.copy_(source)
-                operation(counts)
+                operation(counts, staging=operation.staging, rows=rows, starts=starts)
                 # Recycling follows the commit's last read in the same compiled forward.
                 operation.staging.fill_(0xDE)
 
@@ -136,7 +136,7 @@ def test_b12x_cache_writers_feed_batched_commits_before_staging_reuse():
             def forward():
                 for layer, writer in enumerate(writers):
                     writer(values[layer])
-                operation(counts)
+                operation(counts, staging=operation.staging, rows=rows, starts=starts)
                 operation.staging.fill_(0xDE)
 
             compiled = compile_forward(forward)

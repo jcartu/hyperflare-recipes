@@ -454,7 +454,7 @@ def test_bf16_experts_convert_to_nvfp4_w4a16(tmp_path, monkeypatch, local, token
     ids = (torch.arange(tokens * topk, dtype=torch.int32).reshape(tokens, topk) % count).cuda()
     routes = torch.randn(tokens, topk, generator=gen).softmax(-1).cuda()
     arena = ScratchArena(x.device)
-    with PreparationSession(device=x.device, autotune=True, compile_workers=0) as session:
+    with PreparationSession(device=x.device, autotune=False, compile_workers=0) as session:
         operation = PreparedRoutedExperts(x, experts, ids, routes, output, session=session,
                                           name="converted-experts", workspace=arena)
         session.freeze()
@@ -563,6 +563,7 @@ def test_native_mxfp8_dense_graph(rows):
         assert projection.activation_mode == "quantized"
         assert projection.plan.selection.config.mode == "quantized"
         assert session.tuning_report["native_dense_activations"] is True
+        projection(source)
         session.freeze()
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):
