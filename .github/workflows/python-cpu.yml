@@ -228,6 +228,7 @@ jobs:
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_moe_functional.py \
+            tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_lora.py \
             tests/recipes/test_qwen38_roce_sharded_qsa.py::test_single_host_prefill_transport \
             tests/recipes/test_qwen38_roce_sharded_qsa.py::test_tiered_lora_keeps_single_rank_and_roce_prefill \

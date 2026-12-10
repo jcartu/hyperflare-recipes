@@ -796,3 +796,74 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]
+
+
+@dataclass(frozen=True)
+class KvCacheDtypeParameters(ParameterGroup):
+    """Precision of paged global KV cache storage."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    dtype: str = param(
+        "fp8",
+        flag="--kv-cache-dtype",
+        metavar="DTYPE",
+        choices_attr="supported_dtypes",
+        enabled_fn=lambda g, _: len(g.supported_dtypes) > 1,
+        manifest_key="kv_cache_dtype",
+        dict_key="kv_cache_dtype",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="fp8",
+        help="precision of paged global KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
+             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity)",
+        status_label=lambda v: f"KV cache {v.upper()}" if v != "fp8" else None,
+    )
+    supported_dtypes: tuple[str, ...] = ("fp8", "nvfp4")
+    # Per-rank FP8 byte counts of the global target KV planes quantized to nvfp4_4o6k, keyed by world_size.
+    nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self):
+        if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
+            raise ValueError("supported_dtypes must be a nonempty tuple of precision names")
+        seen_worlds: set[int] = set()
+        for world_size, nbytes in self.nvfp4_global_page_bytes:
+            if type(world_size) is not int or world_size <= 0 or type(nbytes) is not int or nbytes <= 0 or nbytes % 16:
+                raise ValueError("nvfp4_global_page_bytes entries must be positive (world_size, 16-aligned bytes)")
+            if world_size in seen_worlds:
+                raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
+            seen_worlds.add(world_size)
+
+    def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
+        assert context.world_size is not None
+        global_fp8_bytes = dict(self.nvfp4_global_page_bytes).get(context.world_size)
+        if global_fp8_bytes is None:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 has no declared global KV page byte count for {context.alias}"
+                f" at TP={context.world_size}"
+            )
+        return global_fp8_bytes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.dtype != "nvfp4":
+            return
+        if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
+        if context.recipe is not None and context.recipe.page_tokens != 128:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 requires 128-token KV pages"
+                f" ({context.alias} uses {context.recipe.page_tokens})"
+            )
+        if context.world_size is not None:
+            self._global_fp8_page_bytes(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if self.dtype != "nvfp4" or context.world_size is None:
+            return costs
+        saved = self._global_fp8_page_bytes(context) * 7 // 16
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes - saved,
+            page_bytes=costs.page_bytes - saved,
+        )

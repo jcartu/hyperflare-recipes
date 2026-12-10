@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare Nemotron-H graphs with explicit Mamba continuations and FP8 KV pages."""
+"""Prepare Nemotron-H graphs with explicit Mamba continuations and FP8 or NVFP4 KV pages."""
 
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import partial
@@ -28,6 +28,7 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.capture import capture_forwards
@@ -94,6 +95,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.effective_draft_body_quantization()
 
     @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
+
+    @property
     def speculative_round_shapes(self):
         from ignition.components.capacity import parallel_speculative_shapes
 
@@ -114,6 +119,7 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, NemotronHParameters):
             raise TypeError("Nemotron-H PreparationConfig requires NemotronHParameters")
+        validate_kv_cache_dtype(self.kv_cache_dtype)
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
@@ -217,6 +223,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     device_ordinal = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_ordinal)
     torch.cuda.set_device(device)
+    if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_nemotron_checkpoint(snapshot)
     draft_checkpoint = config.draft_checkpoint
@@ -238,19 +246,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         release_page_cache(manifest.shard_paths)
         if draft_checkpoint is not None:
             release_page_cache(inspect_indexed_checkpoint(draft_checkpoint).shard_paths)
+    if config.kv_cache_dtype == "nvfp4" and weights.config.text["head_dim"] != 128:
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires head_dim=128")
     drafting = weights.draft is not None
     release_unused()
-    layout = continuation_layout(weights.config, shard)
+    layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Nemotron-H continuation")
     slots, blocks = request_capacity(config.max_active), config.context // PAGE_TOKENS
     state_rows = slots + snapshots
     pages = config.preparation_pages
-    bytes_per_page = page_bytes(weights.config, shard)
+    bytes_per_page = page_bytes(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, state_rows + 1, pages, device, shard=shard,
+            kv_cache_dtype=config.kv_cache_dtype,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + 2 * slots))
         vocabulary = weights.config.vocabulary
@@ -315,6 +326,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             identity_payload["nrv2_mock_mode"] = config.nrv2_mock_mode
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
+        if config.kv_cache_dtype != "fp8":
+            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -500,7 +513,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=bytes_per_page, page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * bytes_per_page, completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        kv_bytes=pages * bytes_per_page,
+        kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
+        completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
     if scoring is not None:

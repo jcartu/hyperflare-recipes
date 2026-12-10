@@ -17,7 +17,11 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   MXFP8 FFNs, BF16 attention projections, FP8 E4M3 draft KV caches, and BF16
   recurrent state. Vision uses padded 20-pixel
   patches with 2×2 merge (4 images/request, 4 concurrent image slots).
-- **Optional flags (`Inkling2Parameters`):** `--packed-prefill` (text-only
+- **Optional flags (`Inkling2Parameters`):** `--kv-cache-dtype fp8|nvfp4`
+  (default `fp8`; `nvfp4` stores the 8 global target layers in SM120/SM121
+  block-16 `nvfp4_4o6k` four-plane pages, shrinking global target KV page bytes
+  by 43.75% while keeping local sliding-window rings and DSpark draft KV layers
+  in FP8 E4M3), `--packed-prefill` (text-only
   packed `TERMINAL_PREFILL` shapes, disabling vision and row-sharding on packed
   shapes), `--expert-scale-compression csf`
   (saves ~3.58 GiB/rank estimated at TP4 with two shared scale scratch buffers),
@@ -61,7 +65,9 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   fused Triton kernels. DSpark (3 BF16 layers, FP8 E4M3 draft KV caches, and
   BF16 recurrent context) taps unfolded visits 5/23/41 and
   final norm (`--speculative-method dflash2` also supported).
-- **Optional flags:** `--packed-prefill` (text-only packed `TERMINAL_PREFILL`
+- **Optional flags:** `--kv-cache-dtype fp8|nvfp4` (global target visits only;
+  local rings and DSpark draft KV layers stay FP8 E4M3), `--packed-prefill`
+  (text-only packed `TERMINAL_PREFILL`
   shapes), `--draft-head-quantization`, `--draft-body-quantization`,
   `--markov-head-quantization`, `--online-mxfp8` (`all` or
   `with-vocabulary-head`, converting DFlash2 body under `dflash2` without

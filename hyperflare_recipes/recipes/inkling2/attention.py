@@ -143,6 +143,8 @@ class LayerCache:
     ring_row_pages: int = 0
     key_rings: torch.Tensor | None = None
     value_rings: torch.Tensor | None = None
+    key_scales: torch.Tensor | None = None
+    value_scales: torch.Tensor | None = None
 
     @classmethod
     def of(cls, pool, layer):
@@ -151,7 +153,8 @@ class LayerCache:
                        pool.history(layer, "key_convolution"), pool.history(layer, "value_convolution"),
                        pool.ring_row_pages, pool.ring_rows(layer, "key"), pool.ring_rows(layer, "value"))
         return cls(pool.cache(layer, "key"), pool.cache(layer, "value"), pool.history(layer, "key_convolution"),
-                   pool.history(layer, "value_convolution"))
+                   pool.history(layer, "value_convolution"),
+                   key_scales=pool.cache_scales(layer, "key"), value_scales=pool.cache_scales(layer, "value"))
 
 
 @dataclass(frozen=True)
@@ -386,6 +389,9 @@ class PreparedAttention(torch.nn.Module):
         self.tail_pages = 0
         tail_arguments = {}
         tail_functional = {}
+        scale_arguments = {}
+        if self.local and (cache.key_scales is not None or cache.value_scales is not None):
+            raise ValueError("Inkling 2 local sliding-window layers require FP8 KV caches")
         if self.local and mode in ("prefill", "verify"):
             counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
             if mode == "prefill":
@@ -435,8 +441,10 @@ class PreparedAttention(torch.nn.Module):
             cache_key, cache_value = cache.key, cache.value
             pages = (example("inkling.attention.ring_table", (requests, self.ring // PAGE_TOKENS), torch.int32)
                      if self.local else metadata.page_table)
+            if cache.key_scales is not None or cache.value_scales is not None:
+                scale_arguments = dict(k_scales=cache.key_scales, v_scales=cache.value_scales)
             self.writer = PreparedPagedKVWriter(key, value, cache_key, cache_value, slots,
-                session=session, name=f"{name}.cache_write").functional()
+                session=session, name=f"{name}.cache_write", **scale_arguments).functional()
         lengths = example("inkling.attention.lengths", (requests,), torch.int32)
         if mode == "prefill":
             bias_arguments = dict(relative_bias_factors=example("inkling.attention.relative_factor",
@@ -448,7 +456,8 @@ class PreparedAttention(torch.nn.Module):
             metadata.query_start_loc, output, sink=sink, mode="extend" if mode == "prefill" else mode,
             width=metadata.max_query_tokens, window=self.window - 1 if self.local else -1,
             tuning_page_count=min(tuning_page_count or cache_key.shape[0], cache_key.shape[0]),
-            session=session, workspace=workspace, name=f"{name}.attention", **bias_arguments, **tail_arguments)
+            session=session, workspace=workspace, name=f"{name}.attention", **bias_arguments, **tail_arguments,
+            **scale_arguments)
         self.attention = self.attention.functional(session=session,
             k_cache=None if self.local and mode == "prefill" else cache.key,
             v_cache=None if self.local and mode == "prefill" else cache.value,

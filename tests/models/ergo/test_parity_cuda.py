@@ -292,6 +292,59 @@ def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatc
         prepared.close()
 
 
+def test_ergo_single_rank_nvfp4_kv_prefill_decode_and_window_wraparound_parity(monkeypatch, tmp_path):
+    from hyperflare_recipes.parameters import KvCacheDtypeParameters
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from ignition.preparation import contract as c
+
+    if torch.cuda.get_device_capability(0) not in ((12, 0), (12, 1)):
+        pytest.skip("nvfp4_4o6k KV cache requires SM120/SM121")
+    _stub_frontend(monkeypatch)
+    snapshot = tmp_path / "ergo-mxfp4-nvfp4kv"
+    _build_parity_checkpoint(snapshot, "mxfp4")
+
+    params = ErgoParameters(
+        kv_cache_dtype=KvCacheDtypeParameters(dtype="nvfp4"),
+        max_concurrency=2,
+        max_concurrency_limit=2,
+        prefill_chunk=128,
+        compiled_forwards=True,
+        autotune_effort="off",
+    )
+    config = PreparationConfig(
+        parameters=params,
+        device=0,
+        context=512,
+        snapshot_budget_bytes=16 << 20,
+        kernel_cache=tmp_path / "kcache",
+    )
+    prepared = prepare(snapshot, config)
+    try:
+        assert prepared.memory_report["kv_dtype"] == "nvfp4_4o6k"
+        # 1 global layer, H_kv=2, D=128, P=128: FP8=65,536 B -> NVFP4=36,864 B (-43.75%).
+        assert prepared.memory_report["page_bytes"] == 36_864
+        codec_fields = prepared.server_config["model_contract"]["cache"]["codec_layout"]["fields"]
+        paged_fields = [f for f in codec_fields if f["buffer"].startswith("cache.layer")]
+        assert len(paged_fields) == 4
+        assert all(f["encoding"] == c.CodecEncoding.BYTES for f in paged_fields)
+
+        prompt = torch.randint(12, 1000, (140,), dtype=torch.int64)
+        ref_logits = reference_forward(snapshot, prompt, device="cuda").cpu()
+
+        got_prefill, got_decode = _run_prefill_and_decode(prepared, prompt)
+        cos_prefill = torch.nn.functional.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
+        assert cos_prefill > 0.99, f"nvfp4 prefill cosine {cos_prefill}"
+
+        for offset in range(got_decode.shape[0]):
+            cos_step = torch.nn.functional.cosine_similarity(
+                got_decode[offset], ref_logits[128 + offset].float(), dim=0
+            ).item()
+            assert cos_step > 0.985, f"nvfp4 decode step {128 + offset} cosine {cos_step}"
+    finally:
+        prepared.close()
+
+
 def _tp2_worker(rank: int, snapshot_str: str, rendezvous: str, prompt_list: list[int], out_path: str):
     from datetime import timedelta
     from pathlib import Path

@@ -182,9 +182,12 @@ class PreparedDecoder:
                     verification_width=self.width, **kwargs)
             elif kind == "attention":
                 key, value = pool.attention(index, config, shard=shard)
+                key_scales, value_scales = pool.attention_scales(index, config, shard=shard)
                 block = PreparedAttention(w, source, metadata, key, value, config, mode=mode,
                     tuning_page_count=int(pool.memory_capacity[1].item()),
-                    key_scale=self.kv_scale, value_scale=self.kv_scale, **kwargs)
+                    key_scale=None if key_scales is not None else self.kv_scale,
+                    value_scale=None if value_scales is not None else self.kv_scale,
+                    key_scales=key_scales, value_scales=value_scales, **kwargs)
             else:
                 block = PreparedLatentMoE(w, source, config, index,
                     num_valid_tokens=metadata.live_counts[:1],
@@ -266,8 +269,11 @@ class PreparedDecoder:
                 recurrent_records = None if layer_records is None else layer_records
                 output = block(normalized, recurrent_metadata, state, records=recurrent_records, replay_state=replay_state)
             elif kind == "attention":
-                key, value = self.pool.attention(layer_index, self.weights.config, shard=getattr(self.weights, "shard", None))
-                output = block(normalized, m, key, value, slots=attn_slots, lengths=attn_lengths)
+                shard = getattr(self.weights, "shard", None)
+                key, value = self.pool.attention(layer_index, self.weights.config, shard=shard)
+                key_scales, value_scales = self.pool.attention_scales(layer_index, self.weights.config, shard=shard)
+                output = block(normalized, m, key, value, key_scales=key_scales, value_scales=value_scales,
+                               slots=attn_slots, lengths=attn_lengths)
             else:
                 output = block(normalized, m, live_tokens=live_tokens)
         if isinstance(output, tuple):

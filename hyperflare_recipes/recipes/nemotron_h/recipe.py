@@ -21,6 +21,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
@@ -33,6 +34,9 @@ class NemotronHParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
+        nvfp4_global_page_bytes=((1, 524_288), (2, 262_144)),
+    )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         requires_speculation=True,
         inherit_draft_body_methods=("lilicorr",),
