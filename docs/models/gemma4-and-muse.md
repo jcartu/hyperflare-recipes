@@ -24,6 +24,9 @@
 - **Flags:** `--packed-prefill` (opt-in text-only packed `TERMINAL_PREFILL`),
   `--mixed-prefill` (ordinary width-1 and speculative Assistant MTP `width > 1`
   `MIXED` graphs), and `--native-dense-activations`.
+- **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
+  during replacement resolution and configuration validation. The causal recipe
+  does not support slot-decision or other custom modeling semantics.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

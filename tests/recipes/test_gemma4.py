@@ -341,6 +341,11 @@ def test_config_rejects_invalid_geometry():
     with pytest.raises(ValueError, match="no non-shared donor layer"):
         ModelConfig.from_dict(bad)
 
+    bad = _e2b_raw()
+    bad["baseten_modeling_overrides"] = {"readout": "slot_lm", "n_slots": 256}
+    with pytest.raises(ValueError, match="baseten_modeling_overrides"):
+        ModelConfig.from_dict(bad)
+
 
 def test_proportional_and_default_rope_and_norms():
     config = ModelConfig.from_dict(_moe_26b_raw())

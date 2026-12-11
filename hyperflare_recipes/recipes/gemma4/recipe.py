@@ -5,6 +5,7 @@
 """Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 
 from ignition.declaration import (
@@ -127,11 +128,20 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+def inspect_replacement(metadata, replacement):
+    """Reject a replacement checkpoint whose custom modeling semantics would be ignored."""
+    del replacement
+    from .config import validate_modeling_overrides
+
+    validate_modeling_overrides(json.loads((metadata / "config.json").read_text()))
+
+
 RECIPE = Recipe(
     name="gemma4",
     served_model_name="Gemma-4",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=inspect_replacement,
     # Gemma 4 model card sampling recommendations: https://huggingface.co/google/gemma-4-26B-A4B-it.
     sampling_defaults=SamplingDefaults(
         temperature=1.0,

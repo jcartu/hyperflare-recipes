@@ -30,6 +30,17 @@ DRAFT_DIRECTORY = "assistant"
 PAGE_TOKENS = 128
 
 
+def validate_modeling_overrides(raw: dict) -> None:
+    """Reject checkpoint modeling semantics that the causal Gemma 4 recipe cannot preserve."""
+    overrides = raw.get("baseten_modeling_overrides")
+    if overrides is None or overrides == {}:
+        return
+    raise ValueError(
+        "Gemma 4 preparation does not support baseten_modeling_overrides; "
+        "the checkpoint requires modeling behavior unavailable in the causal recipe"
+    )
+
+
 @dataclass(frozen=True)
 class DraftConfig:
     architecture: str
@@ -217,6 +228,7 @@ class ModelConfig:
 
     @classmethod
     def from_dict(cls, raw: dict):
+        validate_modeling_overrides(raw)
         architectures = raw.get("architectures")
         if not isinstance(architectures, list) or len(architectures) != 1 or architectures[0] not in ARCHITECTURES:
             raise ValueError(f"Gemma 4 preparation requires one of {ARCHITECTURES}")

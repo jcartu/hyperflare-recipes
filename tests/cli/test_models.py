@@ -13,6 +13,7 @@ import pytest
 
 from ignition.errors import FetchError, UsageError
 from hyperflare_recipes.recipes import aliases, recipes, resolve
+from hyperflare_recipes.recipes.gemma4.recipe import RECIPE as GEMMA4
 
 ROOT = Path(__file__).resolve().parents[2]
 HUB = Path.home() / ".cache/huggingface/hub"
@@ -68,6 +69,22 @@ def test_a_directory_is_served_by_the_recipe_for_its_architecture(tmp_path):
     assert local.checkpoint.device_bytes == round(qualified.device_bytes / 2)
     write_checkpoint(tmp_path / "other", "Glm5NextForConditionalGeneration", qualified.stored_bytes)
     assert resolve(str(tmp_path / "other")).checkpoint.revision != local.checkpoint.revision
+
+
+def test_gemma4_resolution_rejects_custom_modeling_overrides(tmp_path):
+    qualified = resolve("gemma-4-31b").checkpoint
+    ordinary = tmp_path / "ordinary"
+    write_checkpoint(ordinary, qualified.architecture, qualified.stored_bytes)
+    assert resolve(str(ordinary)).recipe is GEMMA4
+
+    bison = tmp_path / "bison"
+    write_checkpoint(bison, qualified.architecture, qualified.stored_bytes)
+    config_path = bison / "config.json"
+    raw = json.loads(config_path.read_text())
+    raw["baseten_modeling_overrides"] = {"readout": "slot_lm", "n_slots": 256}
+    config_path.write_text(json.dumps(raw))
+    with pytest.raises(UsageError, match="baseten_modeling_overrides"):
+        resolve(str(bison))
 
 
 @pytest.fixture
