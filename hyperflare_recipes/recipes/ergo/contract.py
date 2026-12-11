@@ -11,6 +11,8 @@ from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .frontend import FRONTEND
 from .pool import PAGE_TOKENS
 
@@ -36,6 +38,7 @@ def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
 
 def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    bind_sampling_grammar_contract(inputs)
     if "decode" in inputs:
         inputs["decode"].pop("token_ids", None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
