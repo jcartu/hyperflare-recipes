@@ -165,9 +165,10 @@ def test_roce_sharded_qsa_decode_and_prefill_parity(tmp_path):
         assert coordinator.spans_hosts
         shard = TensorParallelShard(rank, world)
 
-        context = 8192
+        context = 524416
         page_size = 64
-        num_pages = 512
+        multi_chunk_seqlens = [64, 65536, context, 0]
+        num_pages = sum((length + page_size - 1) // page_size for length in multi_chunk_seqlens)
         decode_tokens, decode_batch = 32, 4
         prefill_tokens, prefill_batch = 512, 1
 
@@ -248,6 +249,9 @@ def test_roce_sharded_qsa_decode_and_prefill_parity(tmp_path):
         ).functional(session=session)
 
         session.tune(show_progress=False)
+        select_state = shd_decode.sharded.select_plan._prepared.state
+        assert select_state.caps.max_groups > select_state.score_chunk_groups
+        assert select_state.num_score_chunks == 2
         arena.release_preparation()
 
         # RoCE forces single-stream serial execution even on an overlapping arena with MXFP8 weights.
@@ -304,11 +308,12 @@ def test_roce_sharded_qsa_decode_and_prefill_parity(tmp_path):
             captured[name] = graph
         torch.cuda.synchronize(device)
 
-        # Group-split RoCE decode scenarios: short, boundary, inactive rows, and exact score ties.
+        # Group-split RoCE decode covers short, boundary, inactive, tied, and multi-chunk rows.
         decode_scenarios = (
             ("mixed_short_and_boundary", [1, 63, 64, 2048], False),
             ("inactive_and_long", [0, 4096, 6144, 7936], False),
             ("exact_ties_across_ranks", [4096, 5120, 6144, 7168], True),
+            ("multi_chunk_tail_and_empty_followup", multi_chunk_seqlens, False),
         )
         width = decode_tokens // decode_batch
         for label, seqlens, exact_ties in decode_scenarios:

@@ -382,3 +382,152 @@ def test_prepared_attention_disables_overlap_and_parallel_projections_on_roce(mo
     assert pcie_row.sharded.stream_handle == 0
     assert pcie_row.parallel_projections is None
     assert pcie_row.sharded.send_shape == (row_tokens // world_size, PREFILL_GATHER_COLUMNS)
+
+
+def test_sharded_qsa_multi_chunk_empty_rows_preserve_canonical_carry(monkeypatch):
+    """Follow-up chunks use prepared skip variants and preserve rows with no new groups."""
+    rows, batch, group_budget, score_chunk_groups = 2, 1, 2, 4
+    score_width = score_chunk_groups + group_budget
+    block = qsa_sharded._STABLE_TOPK_BLOCK
+    stable_blocks = (score_width + block - 1) // block
+    count_nbytes = rows * stable_blocks * torch.int32.itemsize
+    stable_nbytes = (
+        2 * count_nbytes
+        + rows * group_budget * (torch.float32.itemsize + torch.int32.itemsize)
+        + rows * (torch.float32.itemsize + torch.int32.itemsize)
+    )
+    index_query = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    request_ids = torch.zeros((rows,), dtype=torch.int64)
+    query_positions = torch.tensor([5, 1], dtype=torch.int64)
+    rope_positions = query_positions[:, None].expand(-1, 3).contiguous()
+    sequence_lengths = torch.tensor([6], dtype=torch.int32)
+    canonical_values = torch.full((rows, group_budget), -torch.inf)
+    canonical_ids = torch.full((rows, group_budget), -1, dtype=torch.int32)
+    radix_values = torch.full_like(canonical_values, -torch.inf)
+    radix_ids = torch.full_like(canonical_ids, -1)
+    support = {
+        "stage_topk_carry/offset-4/skip-1",
+        "score_representatives/offset-0/reuse-0/skip-0",
+        "score_representatives/offset-4/reuse-1/skip-1",
+        "topk_groups/skip-0",
+        "topk_groups/skip-1",
+    }
+    binding = SimpleNamespace(
+        state=SimpleNamespace(
+            caps=SimpleNamespace(device=torch.device("cpu"), max_groups=8, group_budget=group_budget),
+            programs=SimpleNamespace(support=support),
+            abi={
+                "operands": {
+                    "index_query": {"dtype": "bfloat16", "strides": index_query.stride()},
+                    "request_ids": {"dtype": "int64", "strides": request_ids.stride()},
+                    "rope_positions": {"dtype": "int64", "strides": rope_positions.stride()},
+                }
+            },
+            workspace_q_rows=rows,
+            score_chunk_groups=score_chunk_groups,
+            num_score_chunks=2,
+            score_workspace_width=score_width,
+            _layout=SimpleNamespace(topk_offset_bytes=0, topk_nbytes=stable_nbytes),
+        ),
+        prepared_index_query=index_query,
+        scores=torch.full((rows, score_width), -torch.inf),
+        eligible_group_counts=torch.tensor([6, 2], dtype=torch.int32),
+        merge_lengths=torch.zeros((rows,), dtype=torch.int32),
+        topk_values=canonical_values,
+        topk_group_ids=canonical_ids,
+        topk_values_b=radix_values,
+        topk_group_ids_b=radix_ids,
+    )
+    sharded = object.__new__(qsa_sharded.PreparedShardedQSA)
+    sharded.select_plan = object()
+    sharded.local_rows = rows
+    sharded.batch = batch
+    sharded.inactive_raw_slots = torch.full((batch,), -1, dtype=torch.int64)
+    sharded.mode = "row"
+
+    monkeypatch.setattr(qsa_sharded.qsa, "bind", lambda *args, **kwargs: binding)
+    monkeypatch.setattr(qsa_sharded, "launch_prepare_index_query", lambda **kwargs: None)
+
+    current_group_offset = 0
+
+    def require_program(kwargs, key):
+        if key not in kwargs["_prepared"]:
+            raise RuntimeError(f"prepared QSA support programs are missing {key!r}")
+
+    def stage_topk_carry(**kwargs):
+        nonlocal current_group_offset
+        current_group_offset = kwargs["group_offset"]
+        skip = bool(kwargs.get("skip_empty_merge", False))
+        require_program(kwargs, f"stage_topk_carry/offset-{current_group_offset}/skip-{int(skip)}")
+        active = binding.eligible_group_counts > current_group_offset if skip else torch.ones(rows, dtype=torch.bool)
+        target = binding.scores[:, current_group_offset : current_group_offset + group_budget]
+        target[active] = kwargs["prior_values"][active]
+
+    def score_representatives(**kwargs):
+        nonlocal current_group_offset
+        current_group_offset = kwargs["group_offset"]
+        reuse = bool(kwargs.get("reuse_eligible", False))
+        skip = bool(kwargs.get("skip_empty_merge", False))
+        require_program(
+            kwargs,
+            f"score_representatives/offset-{current_group_offset}/reuse-{int(reuse)}/skip-{int(skip)}",
+        )
+        lengths = torch.minimum(
+            torch.clamp(binding.eligible_group_counts - current_group_offset, min=0),
+            torch.tensor(kwargs["group_count"], dtype=torch.int32),
+        )
+        if skip:
+            lengths[binding.eligible_group_counts <= current_group_offset] = -1
+        binding.merge_lengths.copy_(lengths)
+        for row in range(rows):
+            if binding.merge_lengths[row] >= 0:
+                binding.scores[row, :group_budget] = torch.tensor(
+                    [current_group_offset + 2.0, current_group_offset + 1.0]
+                )
+
+    def topk_groups(**kwargs):
+        skip = bool(kwargs.get("skip_negative_lengths", False))
+        require_program(kwargs, f"topk_groups/skip-{int(skip)}")
+        for row in range(rows):
+            if skip and binding.merge_lengths[row] < 0:
+                continue
+            kwargs["topk_values"][row] = binding.scores[row, :group_budget]
+            kwargs["topk_group_ids"][row] = torch.tensor(
+                [current_group_offset, current_group_offset + 1]
+            )
+
+    def stabilize_topk(**kwargs):
+        radix = kwargs.get("radix_topk_values", kwargs["topk_values"])
+        for row in range(rows):
+            if kwargs["merge_lengths"][row] < 0:
+                continue
+            candidates = sorted(
+                zip(
+                    kwargs["topk_values"][row].tolist() + radix[row].tolist(),
+                    kwargs["topk_group_ids"][row].tolist() + radix_ids[row].tolist(),
+                ),
+                key=lambda candidate: (-candidate[0], candidate[1]),
+            )[:group_budget]
+            kwargs["topk_values"][row] = torch.tensor([candidate[0] for candidate in candidates])
+            kwargs["topk_group_ids"][row] = torch.tensor([candidate[1] for candidate in candidates])
+
+    monkeypatch.setattr(qsa_sharded, "launch_stage_topk_carry", stage_topk_carry)
+    monkeypatch.setattr(qsa_sharded, "launch_score_representatives_tiled", score_representatives)
+    monkeypatch.setattr(qsa_sharded, "launch_topk_groups", topk_groups)
+    monkeypatch.setattr(qsa_sharded, "launch_stabilize_topk", stabilize_topk)
+
+    cache = torch.zeros((1,), dtype=torch.uint8)
+    table = torch.zeros((batch, 1), dtype=torch.int32)
+    send = torch.full((rows, group_budget), -99, dtype=torch.int32)
+    reads = (
+        cache, cache, cache, cache,
+        query_positions, rope_positions, query_positions,
+        cache, cache, cache, cache, cache, cache,
+        table, table, cache, cache,
+        index_query, request_ids, query_positions, rope_positions, sequence_lengths,
+    )
+    sharded.run_select(reads, send, torch.zeros((stable_nbytes,), dtype=torch.uint8))
+
+    assert binding.merge_lengths.tolist() == [2, -1]
+    assert canonical_ids.tolist() == [[4, 5], [0, 1]]
+    assert send.tolist() == [[4, 5], [0, 1]]
