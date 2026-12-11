@@ -1199,15 +1199,18 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
 
     world = min(default_world_sizes(recipe))
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 * GIB) for i in range(world))
-    params = replace(
-        recipe.parameters.without_speculation(),
+    prefill_chunk = min(8192, recipe.context)
+    replace_kwargs = dict(
         max_concurrency=4,
-        prefill_chunk=8192,
+        prefill_chunk=prefill_chunk,
         autotune_effort="audit",
         compile_workers=3,
         lock_gpu_clocks=True,
-        native_dense_activations=NativeDenseActivationsParameters(enabled=True),
     )
+    has_native_dense = hasattr(recipe.parameters, "native_dense_activations")
+    if has_native_dense:
+        replace_kwargs["native_dense_activations"] = NativeDenseActivationsParameters(enabled=True)
+    params = replace(recipe.parameters.without_speculation(), **replace_kwargs)
     plan = derive(model=recipe, gpus=devices, selected=tuple(range(world)), parameters=params)
     captured = {}
 
@@ -1227,7 +1230,8 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     forwarded = captured["parameters"]
     assert forwarded.autotune_effort == "audit"
     assert forwarded.compile_workers == 3
-    assert forwarded.native_dense_activations.enabled is True
+    if has_native_dense:
+        assert forwarded.native_dense_activations.enabled is True
     assert forwarded.lock_gpu_clocks is True
     assert forwarded.max_concurrency == plan.concurrency
-    assert forwarded.prefill_chunk == 8192
+    assert forwarded.prefill_chunk == prefill_chunk

@@ -181,7 +181,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 18 recipes registered in
+All 19 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -206,5 +206,6 @@ architecture, quirks, and qualification status):
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--packed-prefill`, `--mixed-prefill`, `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
+| [Qwen-Image-2.1](models/qwen_image21.md) | `qwen_image21` (`qwen-image-2.1-turbo`) | 1 | 512 (0) | 2 / n/a / none (8-step diffusion) | N / N / N | Zero-KV `DIFFUSION_*`, prefix KV cache, `IMAGE_RGBA_U8` |
 
 `*` `deepseek41` TP2 requires `--enable-offload` (and explicit SM103 TP1 exists for SM103 preparation). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

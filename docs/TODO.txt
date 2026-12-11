@@ -506,3 +506,8 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify `qwen_image21` (`Qwen-Image-2.1-Turbo`) on SM103 and SM121 targets
+    and add image-editing (`/v1/images/edits` with conditional image
+    inputs) support. Close once SM103/SM121 exported-core serving parity passes
+    and image-edit contract tests land.

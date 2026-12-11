@@ -28,7 +28,7 @@ from hyperflare_recipes.recipes import recipes
 from ignition.declaration import SamplingDefaults, SamplingRange
 
 
-@pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
+@pytest.mark.parametrize("recipe", [r for r in recipes() if r.page_tokens > 0], ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     top_p = (
@@ -366,7 +366,8 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
     index = ModelIndex()
     source = server()
     source["frontend"] = result
-    source["sampling_defaults"] = recipe.sampling_defaults.as_dict()
+    if recipe.sampling_defaults is not None:
+        source["sampling_defaults"] = recipe.sampling_defaults.as_dict()
     serving(index, source)
     assert index.frontend.tokenizer == ModelIndex.FromString(index.SerializeToString()).frontend.tokenizer
     if recipe.name in specs:

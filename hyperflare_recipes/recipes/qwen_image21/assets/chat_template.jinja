@@ -1,0 +1,10 @@
+{%- if not messages or messages[0].role != 'system' -%}
+{{- '<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- set text = message.content if message.content else ' ' -%}
+{{- '<|im_start|>' + message.role + '\n' + text + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- endif -%}
