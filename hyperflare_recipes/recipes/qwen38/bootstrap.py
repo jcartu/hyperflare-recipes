@@ -36,10 +36,12 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_prefill_dma_all_reduce_runtime,
     create_result_broadcast_runtime,
+    one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from ignition.components.sampling import AdmissionBuffers
@@ -102,7 +104,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 
 
 # Prefill chunks of at least this many tokens all-reduce through the copy-engine ring.
-_DMA_PREFILL_TOKENS = 1024
+_DMA_PREFILL_TOKENS = DMA_PREFILL_TOKENS
 _LOGPROB_GATHER_COLUMNS = 512
 
 
@@ -480,6 +482,56 @@ class _CollectiveRuntimes(NamedTuple):
     qsa_prefill_gather: object = None
 
 
+def _tail_all_reduce_rows(geometry: QwenGeometry, *, world_size: int, reduction_width: int) -> int:
+    """Minimum one-shot rows needed to fit the packed single-row tail reduction payload."""
+    align = 64 * world_size
+    tail_cols = (geometry.hidden_size + geometry.residual_width + geometry.hc_count + align - 1) // align * align
+    return (tail_cols + reduction_width - 1) // reduction_width
+
+
+def _sized_one_shot_tokens(
+    config: PreparationConfig,
+    *,
+    geometry: QwenGeometry,
+    world_size: int,
+    reduction_width: int,
+    draft_rows: int = 0,
+    uses_prefill_dma: bool = True,
+) -> int:
+    """Compute the single-host one-shot all-reduce token bound from actual Qwen3.8 callers."""
+    decode_tokens = (
+        max((packed for _, _, packed in config.speculative_round_shapes), default=config.request_capacity)
+        if config.mtp
+        else config.request_capacity
+    )
+    mixed_max_tokens = max((p + (b - 1) * w for _, b, w, p in config.mixed_shapes), default=0)
+    tail_rows = _tail_all_reduce_rows(geometry, world_size=world_size, reduction_width=reduction_width)
+    if uses_prefill_dma:
+        return one_shot_all_reduce_tokens(
+            decode_tokens=max(decode_tokens, config.request_capacity),
+            prefill_capacities=config.prefill_capacities,
+            dma_threshold=_DMA_PREFILL_TOKENS,
+            draft_tokens=draft_rows,
+            prompt_logprobs=config.prompt_logprobs,
+            extra_tokens=max(mixed_max_tokens, tail_rows),
+        )
+    return max(config.token_capacity, draft_rows, tail_rows)
+
+
+def _decoder_collectives(
+    collectives: dict[str, object],
+    *,
+    mode: str,
+    capacity: int,
+    collective,
+    prefill_collective,
+) -> dict[str, object]:
+    """Bind the all-reduce runtime and barrier runtime for one Qwen3.8 decoder graph."""
+    if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS:
+        return {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
+    return dict(collectives)
+
+
 def _collective_runtimes(
     config: PreparationConfig,
     group,
@@ -594,9 +646,6 @@ def _collective_runtimes(
             qsa_prefill_gather=collective if qsa_prefill_max_rows > 0 else None,
         )
     ipc = None if core_storage is None else core_storage.peer_storage
-    collective = create_all_reduce_runtime(
-        group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
-    )
     prefill = (
         create_prefill_dma_all_reduce_runtime(
             group,
@@ -608,6 +657,17 @@ def _collective_runtimes(
         )
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
         else None
+    )
+    one_shot_tokens = _sized_one_shot_tokens(
+        config,
+        geometry=g,
+        world_size=world_size,
+        reduction_width=reduction_width,
+        draft_rows=draft_rows,
+        uses_prefill_dma=prefill is not None,
+    )
+    collective = create_all_reduce_runtime(
+        group, device, max_tokens=one_shot_tokens, hidden_size=reduction_width, ipc=ipc
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
     result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
@@ -1023,10 +1083,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                     inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
                                     s.embedding, rows=rows)
                                 injection.prepare()
-                            decoder_collectives = (
-                                {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
-                                if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
-                                else dict(collectives)
+                            decoder_collectives = _decoder_collectives(
+                                collectives,
+                                mode=mode,
+                                capacity=capacity,
+                                collective=collective,
+                                prefill_collective=prefill_collective,
                             )
                             if (mode == "prefill" and qsa_prefill_gather_collective is not None
                                     and sharded_prefill_max_rows(prefill_chunk_size=capacity, world_size=shard.world_size) > 0):
