@@ -223,7 +223,7 @@ def test_serving_uses_bound_order_and_reduces_distinct_branches(session):
     operands = []
 
     def observe_reduce(actual, *, addend):
-        operands.append((actual, addend))
+        operands.append((actual.clone(), addend.clone()))
         return reduce(actual, addend=addend)
 
     layer.mlp_reduce = observe_reduce
@@ -392,6 +392,7 @@ def test_trial_serial_residual_fusion_matches_serving_and_separates_cohorts(sess
     )
     monkeypatch.setattr(decoder.PreparedMLP, "__call__", _call_mlp)
     monkeypatch.setattr(decoder, "PreparedAllReduce", _FakeAllReduce)
+    monkeypatch.setattr(decoder, "_ExpertReduction", _FakeAllReduce)
 
     fused_layer = _layer(session)
     fused_addend["value"] = True

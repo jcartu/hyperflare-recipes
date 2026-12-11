@@ -1978,7 +1978,7 @@ def _make_qwen38_decoder_stub(
             self.rows_out = rows_out
             self.slice_indices = slice_indices
 
-        def start(self, x, *, dependencies=(), anchors=()):
+        def start(self, x, *, dependencies=(), anchors=(), clone=True):
             return x
 
         def finish(self, pending, dep, *, dependencies=()):

@@ -256,11 +256,13 @@
     pin and matched TP4 SM120 PCIe export and serving pass parity and
     timing checks.
 
-[ ] Measure direct expert-sum output writes in Qwen3.8 MoE and full exported
-    DeepSeek V4 cores; DeepSeek V4 now fuses `shared(normalized, residual=routed)`
-    when `supports_residual` is available without `fused_addend` or
-    `concurrent_shared`. Check Step 5 separately because its expert sum uses
-    FP32 intermediates.
+[ ] Qualify direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE
+    (DeepSeek V4 now fuses `shared(normalized, residual=routed)` when
+    `supports_residual` is available without `fused_addend` or
+    `concurrent_shared`, in-place routed-sum writes in DeepSeek V4 and Qwen3.8
+    MoE are implemented, and Step 5 FP32 separation is audited via CPU test;
+    complete DeepSeek V4 CUDA-graph, Layer 2/3 qualification, and matched
+    before/after GPU memory and step-time measurements).
 
 [ ] Qualify overlap of sparse selection with query projection in complete
     DeepSeek V4.1 exports. Compare exact selected IDs and attention output

@@ -131,6 +131,37 @@ class PreparedRouting:
         return routes
 
 
+class _ExpertReduction(PreparedAllReduce):
+    """Reuse the final routed temporary after its last independent consumer."""
+
+    def __call__(self, source, output=None, *, dependencies=(), addend=None, live_rows=None):
+        disjoint = (
+            addend is not None
+            and not torch.compiler.is_compiling()
+            and source is not addend
+            and source.untyped_storage() is not addend.untyped_storage()
+        )
+        if (
+            disjoint
+            and not self.fused_addend
+            and not self.dynamic_live_rows
+            and self.output is None
+            and output is None
+            and source.is_contiguous()
+            and (self.output_layout is None or source.stride() == self.output_layout[1])
+            and source.shape == addend.shape
+            and source.dtype == addend.dtype
+        ):
+            if self.single:
+                return torch.add(source, addend, out=source)
+            # The collective still needs disjoint input and output buffers.
+            torch.add(source, addend, out=source)
+            addend = None
+        return super().__call__(
+            source, output, dependencies=dependencies, addend=addend, live_rows=live_rows
+        )
+
+
 class PreparedLayer:
     def __init__(
         self,
@@ -273,7 +304,7 @@ class PreparedLayer:
             self.shared.functional(session=session)
         else:
             self._overlap_owner.functional(session=session)
-        self.mlp_reduce = PreparedAllReduce(
+        self.mlp_reduce = _ExpertReduction(
             s.mlp_partial,
             s.mlp_output,
             runtime=runtime,
