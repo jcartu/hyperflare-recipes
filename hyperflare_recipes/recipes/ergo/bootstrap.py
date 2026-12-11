@@ -543,8 +543,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
-    transient_tune = nullcontext() if core_storage is None else core_storage.transient(allow_pinned=True)
+    transient_tune = nullcontext() if core_storage is None else core_storage.transient()
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)

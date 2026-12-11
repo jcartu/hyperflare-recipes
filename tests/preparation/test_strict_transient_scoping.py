@@ -18,22 +18,21 @@ RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "rec
 # - DeepSeek V4.1 retains at most three narrow scopes wrapping third-party
 #   deepinfer parameter loading (load_ordinary, ReferenceExpertPreparation.load)
 #   and DeepGEMM stream seeding.
-# - The nine PreparedPagedAttention recipes retain one narrow scope each around
-#   session.tune() until b12x/attention/paged routes plan_paged_attention_scratch,
-#   prepare_graph_replay_state, and materialize_paged_resources out of active
-#   transient pools and that change lands on FlashInfer main.
 _ALLOWED_RECIPE_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
-    "ergo/bootstrap.py": 1,
-    "gemma4/bootstrap.py": 1,
-    "inkling2/bootstrap.py": 1,
-    "kimi3/bootstrap.py": 1,
-    "mimo_v2/bootstrap.py": 1,
-    "minimax_m3/bootstrap.py": 1,
-    "muse_spark/bootstrap.py": 1,
-    "nemotron_h/bootstrap.py": 1,
-    "qwen38_dense/bootstrap.py": 1,
 }
+
+_PAGED_ATTENTION_BOOTSTRAP_MODULES = (
+    "ergo/bootstrap.py",
+    "gemma4/bootstrap.py",
+    "inkling2/bootstrap.py",
+    "kimi3/bootstrap.py",
+    "mimo_v2/bootstrap.py",
+    "minimax_m3/bootstrap.py",
+    "muse_spark/bootstrap.py",
+    "nemotron_h/bootstrap.py",
+    "qwen38_dense/bootstrap.py",
+)
 
 
 def _find_exit_stack_transient_lines(tree: ast.AST) -> list[int]:
@@ -155,6 +154,129 @@ def test_strict_transient_ast_guards_catch_indirect_bypasses():
         "core_storage.transient(allow_pinned=False)\n"
     )
     assert _find_non_strict_transient_lines(bad_non_strict) == [1, 2, 3, 4, 5, 6]
+
+
+def _is_strict_transient_expr(expr: ast.AST, strict_vars: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in strict_vars
+    if isinstance(expr, ast.IfExp):
+        return (
+            isinstance(expr.body, ast.Call)
+            and isinstance(expr.body.func, ast.Name)
+            and expr.body.func.id == "nullcontext"
+            and _is_strict_transient_expr(expr.orelse, strict_vars)
+        )
+    if not isinstance(expr, ast.Call):
+        return False
+    func = expr.func
+    if isinstance(func, ast.Name) and func.id == "transient_storage_context":
+        return not any(kw.arg is None or kw.arg == "allow_pinned" for kw in expr.keywords)
+    if isinstance(func, ast.Attribute) and func.attr == "transient":
+        if expr.args:
+            return False
+        for kw in expr.keywords:
+            if kw.arg is None:
+                return False
+            if kw.arg == "allow_pinned" and not (
+                isinstance(kw.value, ast.Constant) and kw.value.value is False
+            ):
+                return False
+        return True
+    return False
+
+
+def _session_tune_calls_all_strictly_scoped(tree: ast.AST) -> bool:
+    found_tune = False
+    all_scoped = True
+
+    def scan_expr(node: ast.AST | None, in_strict: bool) -> None:
+        nonlocal found_tune, all_scoped
+        if node is None:
+            return
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "tune"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "session"
+            ):
+                found_tune = True
+                if not in_strict:
+                    all_scoped = False
+
+    def visit_block(stmts: list[ast.stmt], strict_vars: set[str], in_strict: bool) -> None:
+        local_vars = set(strict_vars)
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                name = stmt.targets[0].id
+                if _is_strict_transient_expr(stmt.value, local_vars):
+                    local_vars.add(name)
+                else:
+                    local_vars.discard(name)
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    scan_expr(item.context_expr, in_strict)
+                enters_strict = in_strict or any(
+                    _is_strict_transient_expr(item.context_expr, local_vars) for item in stmt.items
+                )
+                visit_block(stmt.body, local_vars, enters_strict)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit_block(stmt.body, set(), False)
+                continue
+            if isinstance(stmt, (ast.If, ast.While)):
+                scan_expr(stmt.test, in_strict)
+                visit_block(stmt.body, local_vars, in_strict)
+                visit_block(stmt.orelse, local_vars, in_strict)
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                scan_expr(stmt.iter, in_strict)
+                visit_block(stmt.body, local_vars, in_strict)
+                visit_block(stmt.orelse, local_vars, in_strict)
+                continue
+            if isinstance(stmt, (ast.Try, ast.TryStar)):
+                visit_block(stmt.body, local_vars, in_strict)
+                for handler in stmt.handlers:
+                    visit_block(handler.body, local_vars, in_strict)
+                visit_block(stmt.orelse, local_vars, in_strict)
+                visit_block(stmt.finalbody, local_vars, in_strict)
+                continue
+            if isinstance(stmt, ast.Match):
+                scan_expr(stmt.subject, in_strict)
+                for case in stmt.cases:
+                    scan_expr(case.guard, in_strict)
+                    visit_block(case.body, local_vars, in_strict)
+                continue
+            scan_expr(stmt, in_strict)
+
+    visit_block(list(tree.body) if isinstance(tree, ast.Module) else [], set(), False)
+    return found_tune and all_scoped
+
+
+def test_paged_attention_recipes_scope_session_tune_under_strict_transient():
+    """All nine paged-attention bootstrap modules wrap session.tune() in strict CoreStorage.transient()."""
+    for rel in _PAGED_ATTENTION_BOOTSTRAP_MODULES:
+        path = RECIPES_ROOT / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        assert _session_tune_calls_all_strictly_scoped(tree), (
+            f"{rel} must wrap session.tune() inside strict CoreStorage.transient()"
+        )
+
+    unscoped = ast.parse("with phase(progress, 'tune'):\n    session.tune()\n")
+    assert not _session_tune_calls_all_strictly_scoped(unscoped)
+    pinned = ast.parse(
+        "with phase(progress, 'tune'), core_storage.transient(allow_pinned=True):\n"
+        "    session.tune()\n"
+    )
+    assert not _session_tune_calls_all_strictly_scoped(pinned)
+    rebound = ast.parse(
+        "transient_tune = core_storage.transient()\n"
+        "transient_tune = nullcontext()\n"
+        "with phase(progress, 'tune'), transient_tune:\n"
+        "    session.tune()\n"
+    )
+    assert not _session_tune_calls_all_strictly_scoped(rebound)
 
 
 def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkeypatch, tmp_path):
@@ -969,6 +1091,94 @@ try:
         assert val.workspace is not val.tiers[1].workspace
         assert torch.equal(val.workspace.cpu(), torch.tensor([1, 2, 3, 4], dtype=torch.int32))
         assert torch.equal(val.tiers[1].workspace.cpu(), torch.tensor([9, 8], dtype=torch.int32))
+finally:
+    storage.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="explicit CUDA assignment required",
+)
+def test_paged_attention_session_tune_exits_strict_transient_cleanly():
+    """PreparedPagedAttention session.tune() exits strict CoreStorage.transient() cleanly on CUDA."""
+    import subprocess
+    import sys
+
+    script = """
+import torch
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import RecordedPreparationSession
+
+device = torch.device("cuda", 0)
+torch.cuda.set_device(device)
+storage = CoreStorage(device=0)
+try:
+    with storage:
+        batch, total_q, heads, kv_heads, head_dim, page_size = 2, 16, 16, 1, 128, 128
+        num_pages = 4
+        q = torch.randn((total_q, heads, head_dim), dtype=torch.bfloat16, device=device) * 0.1
+        key = torch.randn((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.1
+        value = torch.randn_like(key)
+        output = torch.empty_like(q)
+        pages = torch.arange(num_pages, dtype=torch.int32, device=device).reshape(batch, 2)
+        lengths = torch.tensor([137, 137], dtype=torch.int32, device=device)
+        cu = torch.tensor([0, 8, 16], dtype=torch.int32, device=device)
+        decode_q = torch.randn((batch, heads, head_dim), dtype=torch.bfloat16, device=device) * 0.1
+        decode_out = torch.empty_like(decode_q)
+        decode_cu = torch.arange(batch + 1, dtype=torch.int32, device=device)
+
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="strict-transient-paged-test",
+            workload_schema="strict-transient-paged-test",
+            numerical_policy="default",
+            autotune_effort="off",
+            benchmark_storage=storage,
+        )
+        with session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            prefill = PreparedPagedAttention(
+                q,
+                key,
+                value,
+                pages,
+                lengths,
+                cu,
+                output,
+                mode="prefill",
+                session=session,
+                workspace=arena,
+                name="strict.paged.prefill",
+            )
+            prefill_fn = prefill.functional(session=session)
+            decode = PreparedPagedAttention(
+                decode_q,
+                key,
+                value,
+                pages,
+                lengths,
+                decode_cu,
+                decode_out,
+                mode="decode",
+                session=session,
+                workspace=arena,
+                name="strict.paged.decode",
+            )
+            decode_fn = decode.functional(session=session)
+            assert not prefill.tma and not prefill.decode and not prefill.nvfp4_prefill
+            with storage.transient():
+                session.tune(show_progress=False)
+            arena.release_preparation()
+            out_prefill = prefill_fn(q)
+            out_decode = decode_fn(decode_q)
+            torch.cuda.synchronize(device)
+            assert out_prefill.shape == q.shape and torch.isfinite(out_prefill).all()
+            assert out_decode.shape == decode_q.shape and torch.isfinite(out_decode).all()
 finally:
     storage.close()
 """
