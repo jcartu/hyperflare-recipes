@@ -506,3 +506,12 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Complete remaining `flux_schnell` (`black-forest-labs/FLUX.1-schnell`)
+    qualification and follow-up work: measure SM120 golden `diffusers`
+    `FluxPipeline` parity at `1280x768` and `768x1280` (currently live-served
+    only, while `1024x1024` is qualified), evaluate `compiled_forwards=True`
+    and multi-GPU sharding, and split contiguous runs exceeding 28 UTF-8 bytes
+    in `hyperflare_recipes/recipes/flux_schnell/clip_bpe.py`. Close once
+    `1280x768` and `768x1280` golden parity receipts pass and the remaining
+    follow-ups are resolved.

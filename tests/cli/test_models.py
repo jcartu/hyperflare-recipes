@@ -21,7 +21,7 @@ HUB = Path.home() / ".cache/huggingface/hub"
 def test_declarations_import_without_model_dependencies():
     result = subprocess.run(
         [sys.executable, "-c", "import sys; from hyperflare_recipes.recipes import aliases; from ignition import planning;"
-         " import ignition.cli.preparation; assert aliases() == ('qwen3.8-flash', 'qwen3.8-27b', 'qwen3.8-27b-qad', 'glm-5.3-flash', 'glm-5.3-flash-nvfp4', 'deepseek-v4.1-flash', 'deepseek-v4-flash', 'mimo-v2.6-pro-mopd', 'mimo-v2.6-flash-mopd', 'mimo-v2.6-flash-rl', 'kimi-k3-mxfp4-csf', 'kimi-k3', 'kimi-k3-dspark', 'kimi-k3.1-pro', 'step5-preview-nvfp4', 'nemotron-bolt-24gb', 'nemotron-3.5-super-vl-nvfp4', 'minimax-m3-1-flash', 'gemma-4-e2b', 'gemma-4-e4b', 'gemma-4-12b', 'gemma-4-26b-a4b', 'gemma-4-31b', 'gemma-4-e4b-nvfp4', 'gemma-4-12b-nvfp4', 'gemma-4-26b-a4b-nvfp4', 'gemma-4-31b-nvfp4', 'muse-spark-open-nvfp4', 'inkling-2-mini', 'tml-d24-varloop-research', 'inkling-2-small-nvfp4', 'inkling-2-small-parallax', 'ergo', 'ergo-mxfp8', 'qwen4-35b-a3b');"
+         " import ignition.cli.preparation; assert aliases() == ('qwen3.8-flash', 'qwen3.8-27b', 'qwen3.8-27b-qad', 'glm-5.3-flash', 'glm-5.3-flash-nvfp4', 'deepseek-v4.1-flash', 'deepseek-v4-flash', 'mimo-v2.6-pro-mopd', 'mimo-v2.6-flash-mopd', 'mimo-v2.6-flash-rl', 'kimi-k3-mxfp4-csf', 'kimi-k3', 'kimi-k3-dspark', 'kimi-k3.1-pro', 'step5-preview-nvfp4', 'nemotron-bolt-24gb', 'nemotron-3.5-super-vl-nvfp4', 'minimax-m3-1-flash', 'gemma-4-e2b', 'gemma-4-e4b', 'gemma-4-12b', 'gemma-4-26b-a4b', 'gemma-4-31b', 'gemma-4-e4b-nvfp4', 'gemma-4-12b-nvfp4', 'gemma-4-26b-a4b-nvfp4', 'gemma-4-31b-nvfp4', 'muse-spark-open-nvfp4', 'inkling-2-mini', 'tml-d24-varloop-research', 'inkling-2-small-nvfp4', 'inkling-2-small-parallax', 'ergo', 'ergo-mxfp8', 'qwen4-35b-a3b', 'flux-schnell');"
          " assert not {'torch', 'transformers', 'flare_heliopause'} & set(sys.modules)"],
         cwd=ROOT, check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -246,7 +246,13 @@ def test_declared_ranges_are_consistent():
     assert len(set(aliases())) == len(aliases())
     for recipe in recipes():
         assert 1 <= recipe.concurrency <= recipe.max_concurrency <= 64
-        assert recipe.context % recipe.page_tokens == 0
+        if recipe.page_tokens == 0:
+            assert all(costs.page_bytes == 0 for costs in recipe.ranks.values())
+            assert recipe.sampling_defaults is None
+        else:
+            assert recipe.page_tokens > 0
+            assert recipe.context % recipe.page_tokens == 0
+            assert recipe.sampling_defaults is not None
         assert recipe.tensor_parallel and all(type(world) is int and world > 0 for world in recipe.tensor_parallel)
         for checkpoint in recipe.checkpoints:
             assert checkpoint.revision == "local" if Path(checkpoint.repository).is_absolute() else len(checkpoint.revision) == 40
