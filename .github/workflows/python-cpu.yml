@@ -224,14 +224,15 @@ jobs:
             --deselect=tests/preparation/test_selection_reconciliation.py::test_duplicate_declarations_do_not_hide_local_disagreement \
             --deselect=tests/preparation/test_weight_declarations.py::test_declared_container_fields_exist_on_their_dataclasses \
             -q -ra
-      - name: Run CPU collective channel sizing contracts
+      - name: Run CPU collective channel sizing and diffusion recipe contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
-            tests/recipes/test_deepseek4_hosts.py
+            tests/recipes/test_deepseek4_hosts.py \
+            tests/recipes/test_z_image_turbo.py
 
   depends-on-gate:
     needs: [resolve-depends-on]

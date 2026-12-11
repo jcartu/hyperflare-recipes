@@ -514,3 +514,10 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Evaluate replacing the float additive SDPA attention mask and FP32
+    interleaved RoPE `torch.stack` upcast in
+    `hyperflare_recipes/recipes/z_image_turbo/transformer.py` with a boolean or
+    FlashAttention-eligible path and fused RoPE on SM120 (and extend
+    `z_image_turbo` beyond single-GPU TP1 if multi-GPU diffusion sharding is
+    needed). Close once SM120 exported-core parity and latency are re-verified.
