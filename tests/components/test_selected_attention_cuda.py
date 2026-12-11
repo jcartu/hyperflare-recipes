@@ -81,9 +81,10 @@ def test_prepared_selected_attention(tokens, gated, kv_dtype, functional):
         check_graph(operation, output, arena, expected, rtol=.02, atol=.004)
 
 
+@pytest.mark.parametrize("functional", [False, True])
 @pytest.mark.parametrize("tokens", [1, 12, 67])
 @pytest.mark.parametrize("first_region", [0, 511, 512, 600])
-def test_prepared_region_selection(tokens, first_region):
+def test_prepared_region_selection(tokens, first_region, functional):
     torch.manual_seed(621)
     device = torch.device("cuda:0")
     groups, heads = 2, 4
@@ -113,4 +114,11 @@ def test_prepared_region_selection(tokens, first_region):
         session.freeze()
         arena.finalize()
         arena.freeze()
+        if functional:
+            selector = operation.functional(session=session)
+            assert selector.arguments is None and selector.scratch is None
+            arena.release_preparation()
+
+            def operation():
+                return output.copy_(selector(query, weights, m))
         check_graph(operation, output, arena, expected, rtol=0, atol=0)

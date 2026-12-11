@@ -114,7 +114,7 @@ independently without a shared model framework:
   or collective requests afterward while non-owning ranks still join completion
   and failure relays.
 - **Temporary lifetimes:** Prefer invocation-local tensors allocated in compiled
-  forwards over caller-owned scratch pools. Step, Muse, and MiMo retain
+  forwards over caller-owned scratch pools. Muse and MiMo retain
   caller-owned graph-buffer pools whose cursors must reuse storage only after
   the last consumer while keeping concurrent branches and draft context
   disjoint. Preserve model-specific retention boundaries (Qwen image validation
