@@ -356,13 +356,15 @@
     checkpoint is gated and unavailable to the test environment. Close when the
     test passes against the checkpoint.
 
-[ ] Make the GLM-5.3 ring gather cost follow the context length. It runs every
-    window of the prepared slab at any context length, so with the ring selected a
-    prefill chunk whose whole context is below a few hundred positions is slower
-    than peer pull by up to about 1 ms at a 1,048,576-position slab. Close when
-    the ring's per-chunk cost at 5 and 64 positions is within 0.2 ms of peer pull,
-    or the race scores short contexts separately and binds a length-dependent
-    choice.
+[ ] Run `tests/recipes/test_glm53_context_transport_tp_cuda.py::test_glm_mla_prefill_ring_matches_peer_pull_tp4`
+    (fixed-selection and indexer-selection) and exported-core prefill replay
+    against a GLM-5.3 checkpoint to qualify the bounded/fused ring and hybrid
+    (256-position cutoff) transports through `PreparedGlmMLA`. The component
+    TP4 SM120 1,048,576-position transport benchmark is recorded in
+    `docs/models/glm53.md`, but the checkpoint-gated model-path tests were
+    skipped because the GLM-5.3 snapshot is unavailable to this test
+    environment. Close when both `PreparedGlmMLA` TP4 cases and full-model
+    prefill replay pass against the checkpoint.
 
 [ ] Qualify the GLM-5.3 prefill context transport race at TP2, on GPUs behind
     PCIe switches or in host-bridge arrangements other than the qualified host's,
