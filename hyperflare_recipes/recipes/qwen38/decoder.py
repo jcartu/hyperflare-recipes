@@ -24,6 +24,10 @@ from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
+from typing import TYPE_CHECKING
+from hyperflare_recipes.components.lora import LoRASiteSpec
+if TYPE_CHECKING:
+    from hyperflare_recipes.components.lora import LoRARuntime
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from .weights import QwenWeightLoader, allocate_expert_scale_scratch
 from .steering import SteeringSidecar, steer_attention
@@ -90,6 +94,7 @@ class ModelWeights:
     geometry: QwenGeometry = QWEN38_GEOMETRY
     steering: SteeringSidecar | None = None
     lm_head: object | None = None
+    lora: LoRARuntime | None = None
 
     @property
     def target_lm_head(self):
@@ -528,6 +533,68 @@ def _split_prefill_metadata(gdn, qsa, half: int):
     return gdn_a, gdn_b, qsa_a, qsa_b
 
 
+def qwen38_lora_sites(
+    geometry: QwenGeometry,
+    shard: TensorParallelShard = TensorParallelShard(0, 1),
+) -> tuple[LoRASiteSpec, ...]:
+    """Declare TP-sharded LoRA injection sites across Qwen3.8/4 full-attention and shared-expert layers."""
+    hidden = geometry.hidden_size
+    full_q_out = geometry.num_attention_heads * geometry.head_dim * 2
+    full_kv_out = geometry.num_key_value_heads * geometry.head_dim
+    full_o_in = geometry.num_attention_heads * geometry.head_dim
+    full_inter = geometry.shared_expert_intermediate_size
+
+    q_lo, q_hi = shard.partition(full_q_out)
+    kv_head_lo, kv_head_hi = shard.replicated_partition(geometry.num_key_value_heads)
+    kv_lo, kv_hi = kv_head_lo * geometry.head_dim, kv_head_hi * geometry.head_dim
+    o_lo, o_hi = shard.partition(full_o_in)
+    i_lo, i_hi = shard.partition(full_inter)
+
+    sites: list[LoRASiteSpec] = []
+    for layer in range(geometry.num_hidden_layers):
+        if layer % 4 == 3:
+            sites.extend(
+                (
+                    LoRASiteSpec(layer, "self_attn.q_proj", hidden, q_hi - q_lo, hidden, full_q_out, "column"),
+                    LoRASiteSpec(
+                        layer,
+                        "self_attn.k_proj",
+                        hidden,
+                        kv_hi - kv_lo,
+                        hidden,
+                        full_kv_out,
+                        "column",
+                        shard_range=(kv_lo, kv_hi),
+                    ),
+                    LoRASiteSpec(
+                        layer,
+                        "self_attn.v_proj",
+                        hidden,
+                        kv_hi - kv_lo,
+                        hidden,
+                        full_kv_out,
+                        "column",
+                        shard_range=(kv_lo, kv_hi),
+                    ),
+                    LoRASiteSpec(layer, "self_attn.o_proj", o_hi - o_lo, hidden, full_o_in, hidden, "row"),
+                )
+            )
+        sites.extend(
+            (
+                LoRASiteSpec(
+                    layer, "mlp.shared_expert.gate_proj", hidden, i_hi - i_lo, hidden, full_inter, "column"
+                ),
+                LoRASiteSpec(
+                    layer, "mlp.shared_expert.up_proj", hidden, i_hi - i_lo, hidden, full_inter, "column"
+                ),
+                LoRASiteSpec(
+                    layer, "mlp.shared_expert.down_proj", i_hi - i_lo, hidden, full_inter, hidden, "row"
+                ),
+            )
+        )
+    return tuple(sites)
+
+
 class PreparedDecoder:
     """Capture the canonical 48-layer residual composition with prepared operators.
 
@@ -570,6 +637,7 @@ class PreparedDecoder:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
         self._tiered_moe = TieredMoeRuntime.from_weights(weights)
+        self._lora = getattr(weights, "lora", None)
         self.record_layout = None if gdn_records is None else (
             gdn_records.layers, gdn_records.delta.shape[1], gdn_records.keys.shape[2],
             gdn_records.delta.shape[2], gdn_records.delta.shape[3])
@@ -686,13 +754,7 @@ class PreparedDecoder:
             _is_sm121(scratch.hidden.device)
             and state.tokens >= 128
         )
-        if (
-            self.pipelined_prefill
-            and shard is not None
-            and shard.world_size > 1
-            and layer_outputs is None
-            and len(language.layers) > 1
-        ):
+        if self._allow_row_shard_dma(shard, layer_outputs, len(language.layers)):
             from hyperflare_recipes.components.collectives import (
                 PreparedChunkedGatherShards,
                 PreparedGatherShards,
@@ -944,10 +1006,14 @@ class PreparedDecoder:
                             for key in main_keys
                         )
                 if attn_all_mx:
-                    # Only the cache-only terminal layer joins pending tiered predictor work on the
-                    # pre-attention mix; ordinary layers join on the post-attention (MLP) mix.
+                    # Q/K/V adapters and the terminal predictor join consume BF16 rows.
+                    needs_bf16 = (is_cache_only and self._tiered_moe is not None) or (
+                        is_qsa and self._lora is not None and self._lora.has_any_site(
+                            index, ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+                        )
+                    )
                     attn_mxfp8_mode = (
-                        "bf16_and_mxfp8" if (is_cache_only and self._tiered_moe is not None) else "mxfp8_only"
+                        "bf16_and_mxfp8" if needs_bf16 else "mxfp8_only"
                     )
                 elif attn_main_mx:
                     # Mixed-precision GDN (MXFP8 in_proj_qkvz / in_proj_qkv+in_proj_z with BF16
@@ -968,7 +1034,7 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces,
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     cache_only=True, shard=shard, coordinator=coordinator,
-                    input_encoded=layer_input_encoded)
+                    input_encoded=layer_input_encoded, lora_layer=index if self._lora is not None else None)
             elif is_qsa:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -976,7 +1042,7 @@ class PreparedDecoder:
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
-                    input_encoded=layer_input_encoded)
+                    input_encoded=layer_input_encoded, lora_layer=index if self._lora is not None else None)
             else:
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
                     layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
@@ -1087,7 +1153,8 @@ class PreparedDecoder:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
                     workspace=workspaces, projection_workspace=workspaces, prefill=False,
-                    num_valid_tokens=None)
+                    num_valid_tokens=None, lora_layer=index if self._lora is not None else None,
+                    lora_runtime=self._lora)
             else:
                 # Pipelined prefill overlaps cooperative routed experts on the main
                 # stream with auxiliary-stream collectives; reserving SMs keeps the
@@ -1104,7 +1171,9 @@ class PreparedDecoder:
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
                     local_shared_scratch=local_shared_scratch if layer_sharded else None,
-                    shared_encoding=shared_encoding)
+                    shared_encoding=shared_encoding,
+                    lora_layer=index if self._lora is not None else None,
+                    lora_runtime=self._lora)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if is_single_row_tail:
                 self.row_shard_ffn_pack.append("bf16_routes")
@@ -2267,9 +2336,11 @@ class PreparedDecoder:
         hid_b = self.final_hidden_gather_b(hid_b_sh, dependencies=(hid_a,))
         return residual, torch.cat((hid_a, hid_b), dim=0)
 
-    def _run_pipelined(self, runtime, residual, capture, *, token_scale=None):
+    def _run_pipelined(self, runtime, residual, capture, *, token_scale=None, lora_ctx=None):
         steering = getattr(self.weights, "steering", None)
         h = self.half_tokens
+        lora_a = None if lora_ctx is None else lora_ctx.slice(0, h)
+        lora_b = None if lora_ctx is None else lora_ctx.slice(h, 2 * h)
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
         res_a, res_b = residual[:h], residual[h:]
         norm_a = norm_b = None
@@ -2292,7 +2363,7 @@ class PreparedDecoder:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
                     res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
-                attention(mixed_a, qsa_a)
+                attention(mixed_a, qsa_a, lora_ctx=lora_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
@@ -2302,7 +2373,7 @@ class PreparedDecoder:
                 mixed_b, _ = attn_hc.mix_runtime(res_b, norm_b)
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
-                attention(mixed_b, qsa_b)
+                attention(mixed_b, qsa_b, lora_ctx=lora_b)
                 return residual, None
             if self.last_layer_single_row_tail and index == last_layer:
                 if pending_prev is not None:
@@ -2310,15 +2381,15 @@ class PreparedDecoder:
                     res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
                 mixed_a, attn_inj_a = attn_hc.mix_runtime(res_a, norm_a)
                 if has_row_gather:
-                    stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
+                    stage_a = attention.pre_gather_runtime(mixed_a, qsa_a, lora_ctx=lora_a)
                     if pending_prev is not None:
                         prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
                         gather_deps_a = (prev_mlp_b,)
                     else:
                         gather_deps_a = ()
-                    out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a)
+                    out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a, lora_ctx=lora_a)
                 else:
-                    out_a = attention(mixed_a, qsa_a)
+                    out_a = attention(mixed_a, qsa_a, lora_ctx=lora_a)
                     if pending_prev is not None:
                         prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
                 if pending_prev is not None:
@@ -2330,10 +2401,10 @@ class PreparedDecoder:
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 if has_row_gather:
-                    stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
-                    out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(out_a,))
+                    stage_b = attention.pre_gather_runtime(mixed_b, qsa_b, lora_ctx=lora_b)
+                    out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(out_a,), lora_ctx=lora_b)
                 else:
-                    out_b = attention(mixed_b, qsa_b)
+                    out_b = attention(mixed_b, qsa_b, lora_ctx=lora_b)
                 last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
                 in_a = (last_idx < h)[:, None]
                 idx_a = last_idx.clamp(max=h - 1)
@@ -2347,12 +2418,13 @@ class PreparedDecoder:
                     last_block = steer_attention(last_block, layer_steering, torch.index_select(token_scale, 0, last_idx))
                 last_res, last_norm = attn_hc.combine_norm_runtime(last_res, last_block, last_inj)
                 last_mixed, last_mlp_inj = mlp_hc.mix_runtime(last_res, last_norm)
+                last_lora = None if lora_ctx is None else lora_ctx.index_select(last_idx)
                 if (getattr(self._tail_reductions[1], "fused_addend", False)
                         and not getattr(moe.experts, "reduces_into_shared", False)):
-                    routed, shared = moe(last_mixed, num_valid_tokens=None, combine_output=False)
+                    routed, shared = moe(last_mixed, num_valid_tokens=None, combine_output=False, lora_ctx=last_lora)
                     last_block = self._tail_reductions[1](routed, addend=shared)
                 else:
-                    last_block = self._tail_reductions[1](moe(last_mixed, num_valid_tokens=None))
+                    last_block = self._tail_reductions[1](moe(last_mixed, num_valid_tokens=None, lora_ctx=last_lora))
                 last_res = mlp_hc.combine_runtime(last_res, last_block, last_mlp_inj)
                 return last_res, None
             if pending_prev is not None:
@@ -2369,16 +2441,16 @@ class PreparedDecoder:
                 else:
                     att0_deps = ()
             elif has_row_gather:
-                stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
+                stage_a = attention.pre_gather_runtime(mixed_a, qsa_a, lora_ctx=lora_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
                     gather_deps_a = (prev_mlp_b,)
                 else:
                     gather_deps_a = ()
-                out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a)
+                out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a, lora_ctx=lora_a)
                 att0_deps = (out_a,)
             else:
-                out_a = attention(mixed_a, qsa_a)
+                out_a = attention(mixed_a, qsa_a, lora_ctx=lora_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
                     att0_deps = (prev_mlp_b,)
@@ -2400,11 +2472,11 @@ class PreparedDecoder:
                 out_b = attention(mixed_b, metadata=gdn_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
             elif has_row_gather:
-                stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
+                stage_b = attention.pre_gather_runtime(mixed_b, qsa_b, lora_ctx=lora_b)
                 att_a = cr_att_0.finish(p_att_a, stage_b.send)
-                out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(att_a,))
+                out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(att_a,), lora_ctx=lora_b)
             else:
-                out_b = attention(mixed_b, qsa_b)
+                out_b = attention(mixed_b, qsa_b, lora_ctx=lora_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
 
             p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
@@ -2413,7 +2485,7 @@ class PreparedDecoder:
                 att_a = steer_attention(att_a, layer_steering, token_scale[:h])
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
             mixed_a, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-            moe_a = moe(mixed_a)
+            moe_a = moe(mixed_a, lora_ctx=lora_a)
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
@@ -2421,7 +2493,7 @@ class PreparedDecoder:
                 att_b = steer_attention(att_b, layer_steering, token_scale[h:])
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
-            moe_b = moe(mixed_b)
+            moe_b = moe(mixed_b, lora_ctx=lora_b)
             mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
 
             p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
@@ -2458,6 +2530,16 @@ class PreparedDecoder:
     def _mlp_uses_combine_only(self, index: int) -> bool:
         return index == 0 or (
             (not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers)
+        )
+
+    def _allow_row_shard_dma(self, shard: TensorParallelShard | None, layer_outputs: object, num_layers: int) -> bool:
+        return (
+            self.pipelined_prefill
+            and self._lora is None
+            and shard is not None
+            and shard.world_size > 1
+            and layer_outputs is None
+            and num_layers > 1
         )
 
     def __call__(self, runtime):
@@ -2501,13 +2583,29 @@ class PreparedDecoder:
                 runtime.qsa.request_ids,
                 runtime.qsa.query_positions >= 0,
             )
+        lora_ctx = None
+        if self._lora is not None:
+            if (getattr(runtime, "inputs", None) is None
+                    or getattr(runtime.inputs, "lora_adapters", None) is None
+                    or getattr(runtime.inputs, "lora_scales", None) is None):
+                raise ValueError("LoRA-enabled Qwen decoder requires submission-row lora_adapters and lora_scales")
+            lora_ctx = self._lora.prepare_step(
+                runtime.inputs.lora_adapters,
+                runtime.inputs.lora_scales,
+                runtime.qsa.request_ids,
+                runtime.qsa.query_positions >= 0,
+            )
         hidden = None
         if self.row_shard_dma:
+            if self._lora is not None:
+                raise ValueError("LoRA is not supported with row_shard_dma prefill")
             residual, hidden = self._run_row_shard_dma(runtime, residual, capture, token_scale=token_scale)
             normalized = None
             prefetched_mix = None
         elif self.pipelined_prefill:
-            residual, normalized = self._run_pipelined(runtime, residual, capture, token_scale=token_scale)
+            residual, normalized = self._run_pipelined(
+                runtime, residual, capture, token_scale=token_scale, lora_ctx=lora_ctx
+            )
             prefetched_mix = None
         else:
             normalized = None
@@ -2543,10 +2641,7 @@ class PreparedDecoder:
                     if pending_pred[0] is not None:
                         self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
                         pending_pred[0] = None
-                    if mixed_encoded is not None:
-                        attention(mixed, runtime.qsa, input_encoded_bases=mixed_encoded)
-                    else:
-                        attention(mixed, runtime.qsa)
+                    attention(mixed, runtime.qsa, input_encoded_bases=mixed_encoded, lora_ctx=lora_ctx)
                     normalized = None
                     break
                 if index % 4 != 3:
@@ -2560,10 +2655,7 @@ class PreparedDecoder:
                         gdn_kwargs["input_encoded_bases"] = mixed_encoded
                     block = attention(mixed, **gdn_kwargs)
                 else:
-                    if mixed_encoded is not None:
-                        block = attention(mixed, runtime.qsa, input_encoded_bases=mixed_encoded)
-                    else:
-                        block = attention(mixed, runtime.qsa)
+                    block = attention(mixed, runtime.qsa, input_encoded_bases=mixed_encoded, lora_ctx=lora_ctx)
                 is_single_row_tail = self.last_layer_single_row_tail and index + 1 == len(self.layers)
                 if is_single_row_tail:
                     last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
@@ -2594,13 +2686,15 @@ class PreparedDecoder:
                     pending_pred[0] = None
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
                 mlp_uses_combine_only = self._mlp_uses_combine_only(index)
-                moe_enc_kwargs = {"shared_encoded_bases": mixed_encoded} if mixed_encoded is not None else {}
+                moe_kwargs = {"shared_encoded_bases": mixed_encoded} if mixed_encoded is not None else {}
+                if lora_ctx is not None:
+                    moe_kwargs["lora_ctx"] = lora_ctx.index_select(last_idx) if is_single_row_tail else lora_ctx
                 if (not self.reductions
                         and not mlp_uses_combine_only
                         and mlp_hc.has_combine_mix_mlp):
                     routed, shared_projected, shared_gate = moe.parts_runtime(
                         mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
-                        **moe_enc_kwargs,
+                        **moe_kwargs,
                     )
                     if getattr(mlp_hc, "produces_mxfp8_mix_mlp", False):
                         residual, next_mixed, next_encoded, next_inj = mlp_hc.combine_mix_mlp_mxfp8_runtime(
@@ -2618,7 +2712,7 @@ class PreparedDecoder:
                         and getattr(mlp_hc, "has_combine_only_mlp", False)):
                     routed, shared_projected, shared_gate = moe.parts_runtime(
                         mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
-                        **moe_enc_kwargs,
+                        **moe_kwargs,
                     )
                     residual = mlp_hc.combine_only_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
@@ -2629,7 +2723,7 @@ class PreparedDecoder:
                         and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
                     routed, shared_projected, shared_gate = moe.parts_runtime(
                         mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
-                        **moe_enc_kwargs,
+                        **moe_kwargs,
                     )
                     residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
@@ -2639,12 +2733,12 @@ class PreparedDecoder:
                             and not getattr(moe.experts, "reduces_into_shared", False)):
                         routed, shared = moe(
                             mixed, num_valid_tokens=moe_valid, combine_output=False,
-                            pending_pred_out=defer_pred, **moe_enc_kwargs,
+                            pending_pred_out=defer_pred, **moe_kwargs,
                         )
                         block = self.reductions[index][1](routed, addend=shared)
                     else:
                         block = moe(mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
-                                    **moe_enc_kwargs)
+                                    **moe_kwargs)
                         if self.reductions:
                             block = self.reductions[index][1](block)
                     if mlp_uses_combine_only:

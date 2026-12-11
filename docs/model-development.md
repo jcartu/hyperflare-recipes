@@ -58,6 +58,11 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     routed-expert slabs (add `--offload-only` to omit the resident deployment,
     which clamps omitted concurrency/speculation defaults to leaner offload
     bounds).
+  - `LoRAParameters` (`--lora`, `--lora-device-slots`, defined in
+    [`hyperflare_recipes/lora_parameters.py`](../hyperflare_recipes/lora_parameters.py)):
+    optional multi-adapter PEFT bank selection with selector-ordered `COMBINE`
+    membership digests and resident or 3-tier `AsyncTransfer` VRAM slot
+    budgets; emits nothing when `--lora` is omitted.
 - Put single-recipe options on a recipe-local `RecipeParameters` subclass via
   `param(...)`, overriding hooks (`validate`, `filter_world_sizes`,
   `adjust_weights_bytes`, `adjust_rank_costs`, `manifest_parameters`,

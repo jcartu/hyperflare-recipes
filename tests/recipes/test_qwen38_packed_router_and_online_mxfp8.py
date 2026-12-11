@@ -59,7 +59,7 @@ def test_prepared_moe_packed_router_gate_default_and_slices():
     moe.router_projection = lambda x: combined
     moe.routing = route
     moe.shared = SimpleNamespace(
-        project_mlp_runtime=lambda x: torch.ones_like(x),
+        project_mlp_runtime=lambda x, *, lora_ctx=None: torch.ones_like(x) if lora_ctx is None else 1 + lora_ctx,
         finish_runtime=lambda proj, gate, routed=None: proj * torch.sigmoid(gate) + (0 if routed is None else routed),
     )
     moe.experts = lambda x, ids, weights, **kwargs: torch.full_like(x, 2.0)
@@ -71,6 +71,12 @@ def test_prepared_moe_packed_router_gate_default_and_slices():
     assert torch.equal(gate, combined[:, 4:5])
     assert torch.equal(routed, torch.full_like(source, 2.0))
     assert torch.equal(projected, torch.ones_like(source))
+
+    delta = torch.arange(3, dtype=source.dtype).unsqueeze(1).expand_as(source)
+    routed_with_adapter, adapted, packed_gate = moe.parts_runtime(source, lora_ctx=delta)
+    torch.testing.assert_close(adapted, projected + delta)
+    torch.testing.assert_close(routed_with_adapter, routed)
+    torch.testing.assert_close(packed_gate, gate)
 
 
 def test_qwen_moe_weights_load_packs_router_and_gate_without_duplication(monkeypatch):
@@ -548,7 +554,7 @@ def test_prepared_moe_functional_uses_shared_router_gate_helper():
         ids=torch.zeros((2, 2), dtype=torch.int32), weights=torch.ones((2, 2)),
     )
     moe.shared = SimpleNamespace(
-        project_mlp_runtime=lambda x: torch.ones_like(x),
+        project_mlp_runtime=lambda x, *, lora_ctx=None: torch.ones_like(x) if lora_ctx is None else 1 + lora_ctx,
         finish_runtime=lambda proj, gate, routed=None: proj * torch.sigmoid(gate) + (0 if routed is None else routed),
     )
     moe.experts = lambda x, _ids, _w, **_kw: torch.full_like(x, 2.0)
@@ -556,6 +562,13 @@ def test_prepared_moe_functional_uses_shared_router_gate_helper():
     out = moe._functional(source)
     expected = torch.ones_like(source) * torch.sigmoid(combined[:, 4:5]) + 2.0
     torch.testing.assert_close(out, expected)
+
+    delta = torch.tensor([[0], [3]], dtype=source.dtype).expand_as(source)
+    adapted = (1 + delta) * torch.sigmoid(combined[:, 4:5])
+    torch.testing.assert_close(moe._functional(source, lora_ctx=delta), adapted + 2.0)
+    routed, shared = moe._functional(source, lora_ctx=delta, combine_output=False)
+    torch.testing.assert_close(routed, torch.full_like(source, 2.0))
+    torch.testing.assert_close(shared, adapted)
 
     ids, weights, gate = moe.route_shard_runtime(source, include_shared_gate=True)
     torch.testing.assert_close(gate, combined[:, 4:5])

@@ -49,7 +49,7 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, allow_fused_swiglu_down=True):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -78,7 +78,7 @@ class PreparedMLP:
                                        activation_mode=activation_mode, bias=bias, encoded=preencoded)
 
         self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
-        if supports_fused_swiglu_down(
+        if allow_fused_swiglu_down and supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,
         ):
@@ -124,6 +124,30 @@ class PreparedMLP:
             self.gate_up = self.intermediate = self.output = None
         return self
 
+    def run_swiglu_functional(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Run prepared SwiGLU activation into a functional intermediate matching down_projection."""
+        if self.activation_plan is None:
+            raise RuntimeError("run_swiglu_functional requires an unfused activation_plan")
+        if self._functional_layout is not None:
+            _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
+            intermediate = torch.empty_strided(
+                intermediate_shape, intermediate_stride, dtype=intermediate_dtype, device=gate_up.device
+            )
+        elif self.intermediate is not None:
+            intermediate = self.intermediate[: gate_up.shape[0]]
+        else:
+            raise RuntimeError(
+                "PreparedMLP.run_swiglu_functional requires an allocated intermediate or functional layout"
+            )
+        hyperconnection.run_swiglu(
+            gate_up,
+            limit=self.swiglu_limit,
+            round_silu=self.round_silu,
+            out=intermediate,
+            plan=self.activation_plan,
+        )
+        return intermediate
+
     def __call__(self, source, *, encoded_bases=None, residual=None):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
         if self.fused_swiglu_down is not None:
@@ -133,13 +157,8 @@ class PreparedMLP:
             self.up_projection(source, **up_kwargs)
             return self.fused_swiglu_down(self.gate_up, residual=residual)
         if self._functional_layout is not None:
-            _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
-            intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
-                                               device=source.device)
-            hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
-                                      round_silu=self.round_silu, out=intermediate,
-                                      plan=self.activation_plan)
+            intermediate = self.run_swiglu_functional(gate_up)
             result = self.down_projection(intermediate)
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
