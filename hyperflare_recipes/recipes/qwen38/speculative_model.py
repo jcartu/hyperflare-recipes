@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import torch
 
+from hyperflare_recipes.components.grammar_stay import (
+    active_grammar_stay,
+    grammar_stay_distribution_kwargs,
+)
+
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from ignition.components.state import gather_rows
 
@@ -29,9 +34,11 @@ class SpeculativePreparation:
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages,
                  runtime=None, vocabulary_runtime=None, result_runtime=None, qsa_gather_runtime=None,
-                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None):
+                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None,
+                 grammar_stay=None):
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
+        self.grammar_stay = grammar_stay
         self.qsa_gather_runtime = qsa_gather_runtime
         self.weights, self.mtp_weights, self.pool, self.requests = weights, mtp_weights, pool, requests
         self.inputs, self.scratch, self.workspaces, self.rotary = inputs, scratch, workspaces, rotary
@@ -261,9 +268,10 @@ class PreparedSpeculativeRound:
             logits_example = self.decoder.scratch.logits.view(b, ew, -1)
             tokens_example = self.state.token_ids.view(b, ew)
             compact_kwargs = {}
+        stay_kwargs = grammar_stay_distribution_kwargs(o, b, ew)
         target = PreparedSpeculativeDistributions(logits_example,
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits,
-            **compact_kwargs)
+            **compact_kwargs, **stay_kwargs)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
             seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(ew - 1))
@@ -393,22 +401,36 @@ class PreparedSpeculativeRound:
         raw_idx = cu[:, None] + columns[None, :]
         idx = raw_idx.clamp(0, self.target_token_capacity - 1)
         tokens_bw = runtime.ple.token_ids[idx]
+        grammar_stay = active_grammar_stay(o, ew)
+        verify_limits = (
+            grammar_stay.effective_limits(
+                token_limits,
+                drafts,
+                slots,
+                o.requests.grammar_enabled,
+                max_width=ew,
+            )
+            if grammar_stay is not None
+            else token_limits
+        )
         target_scratch = bind_scratch(target.layout, device=slots.device)
         target_logits = logits if self.use_compact_logits else logits.view(b, ew, -1)
         sample_indices = raw_idx.reshape(-1) if self.use_compact_logits else None
         target_probs = target.run(target_scratch, target_logits, candidates=drafts, slots=slots,
             generations=inputs.row_generations[:b], live_rows=inputs.live_rows,
-            token_limits=token_limits, sample_indices=sample_indices)
+            token_limits=verify_limits, sample_indices=sample_indices)
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, ew, o.requests.vocab_size, consume_inputs=True),
             device=slots.device)
         acceptance = verify.run(verify_scratch, draft_probabilities, target_probs, target_scratch["valid"],
                                 consume_inputs=True, drafts=drafts, draft_valid=draft_valid, slots=slots,
-                                generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
+                                generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=verify_limits)
+        if grammar_stay is not None:
+            grammar_stay.truncate(acceptance, slots, o.requests.grammar_enabled)
         committed = commit(target_logits, acceptance=acceptance,
                            inputs=tokens_bw,
                            slots=slots, generations=inputs.row_generations[:b],
-                           live_rows=inputs.live_rows, token_limits=token_limits,
+                           live_rows=inputs.live_rows, token_limits=verify_limits,
                            sample_indices=sample_indices)
         self.state.commit_runtime(runtime, hidden, auxiliary.residual, committed.emitted_count)
         if self.gdn_commit is not None:

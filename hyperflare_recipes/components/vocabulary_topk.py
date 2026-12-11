@@ -357,7 +357,7 @@ def _topk_target_stage2_pack(
         tl.store(OutPacket + out_base + pad_idx, tl.zeros((BLOCK_S2,), dtype=tl.int32), mask=pad_idx < WORDS_PER_RANK)
 
 
-@triton.jit(do_not_specialize=["in_stride", "candidate_stride"])
+@triton.jit(do_not_specialize=["in_stride", "candidate_stride", "stay_row_stride"])
 def _topk_target_finish(
     InData,
     Candidates,
@@ -370,12 +370,15 @@ def _topk_target_finish(
     Params,
     GrammarEnabled,
     GrammarMaskCount,
+    GrammarStayMask,
+    GrammarStayActive,
     TokenLimits,
     OutIds,
     OutProbs,
     OutValid,
     in_stride,
     candidate_stride,
+    stay_row_stride,
     GATHERED: tl.constexpr,
     TOTAL_CANDS: tl.constexpr,
     WORDS_PER_RANK: tl.constexpr,
@@ -389,6 +392,7 @@ def _topk_target_finish(
     MAX_PREFIX: tl.constexpr,
     HAS_3D_GRAMMAR: tl.constexpr,
     GRAMMAR_ROWS: tl.constexpr,
+    HAS_GRAMMAR_STAY: tl.constexpr,
     HAS_TOKEN_LIMITS: tl.constexpr,
     K_MAX: tl.constexpr,
     K_PAD: tl.constexpr,
@@ -435,6 +439,17 @@ def _topk_target_finish(
     if HAS_3D_GRAMMAR:
         cnt = tl.load(GrammarMaskCount + safe)
         gram_ok = (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
+    elif HAS_GRAMMAR_STAY and WIDTH > 1:
+        stay_on = tl.load(GrammarStayActive + row) != 0
+        prefix_in_stay = True
+        for p_idx in tl.static_range(MAX_PREFIX):
+            if p_idx + 1 < prefix:
+                cand = tl.load(Candidates + row * candidate_stride + p_idx)
+                cand_ok = (cand >= 0) & (cand < VOCAB_SIZE)
+                safe_cand = tl.minimum(tl.maximum(cand, 0), VOCAB_SIZE - 1)
+                sword = tl.load(GrammarStayMask + safe * stay_row_stride + safe_cand // 32)
+                prefix_in_stay &= cand_ok & (((sword >> (safe_cand % 32)) & 1) != 0)
+        gram_ok = (~gram_en) | (prefix == 0) | (stay_on & prefix_in_stay)
     elif WIDTH > 1:
         gram_ok = (~gram_en) | (prefix == 0)
     else:
@@ -721,6 +736,8 @@ class PreparedVocabularyTopKDistributions:
         prefix_offset: int = 0,
         grammar_masks: torch.Tensor | None = None,
         grammar_mask_count: torch.Tensor | None = None,
+        grammar_stay_mask: torch.Tensor | None = None,
+        grammar_stay_active: torch.Tensor | None = None,
         token_limits: torch.Tensor | None = None,
         workspace=None,
     ):
@@ -773,7 +790,16 @@ class PreparedVocabularyTopKDistributions:
         self.logits, self.state = logits, requests
         self.slots, self.generations, self.live_rows = slots, generations, live_rows
         self.candidates, self.prefix_offset = candidate_prefix_ids, prefix_offset
+        if (grammar_stay_mask is None) != (grammar_stay_active is None):
+            raise ValueError("grammar_stay_mask and grammar_stay_active must be provided together")
+        if grammar_stay_mask is not None and grammar_masks is not None:
+            raise ValueError("cannot combine 3D conditional grammar_masks with grammar_stay_mask")
+        if grammar_stay_mask is not None:
+            _tensor(grammar_stay_mask, (requests.capacity, (vocab + 31) // 32), torch.int32, device, "grammar_stay_mask")
+            _tensor(grammar_stay_active, (batch,), torch.int32, device, "grammar_stay_active")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
+        self.grammar_stay_mask, self.grammar_stay_active = grammar_stay_mask, grammar_stay_active
+        self._has_grammar_stay = grammar_stay_mask is not None
         self.token_limits = token_limits
         self._has_token_limits = token_limits is not None
         self._has_3d_grammar = grammar_masks is not None
@@ -837,6 +863,7 @@ class PreparedVocabularyTopKDistributions:
             BATCH_PAD=max(2, triton.next_power_of_2(b)), WIDTH=w, VOCAB_SIZE=self.vocab_size,
             PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
             HAS_3D_GRAMMAR=self._has_3d_grammar, GRAMMAR_ROWS=g_rows,
+            HAS_GRAMMAR_STAY=self._has_grammar_stay,
             HAS_TOKEN_LIMITS=self._has_token_limits, K_MAX=self.max_top_k, K_PAD=self._k_pad,
             RUNNING_STATE=RUNNING, num_warps=warps_f, enable_fp_fusion=False,
         )
@@ -863,11 +890,14 @@ class PreparedVocabularyTopKDistributions:
     def _finish_args(self, in_data, candidates, slots, generations, live_rows, limits, ids, probabilities, valid):
         state = self.state
         gcount = self.grammar_mask_count if self._has_3d_grammar else slots
+        stay_mask_arg = self.grammar_stay_mask if self._has_grammar_stay else state.grammar_mask
+        stay_active_arg = self.grammar_stay_active if self._has_grammar_stay else slots
         return (
             in_data, candidates, slots, generations, live_rows,
             state.generation, state.status, state.top_k, state.parameters,
-            state.grammar_enabled, gcount, slots if limits is None else limits,
-            ids, probabilities, valid, in_data.stride(0), candidates.stride(0),
+            state.grammar_enabled, gcount, stay_mask_arg, stay_active_arg,
+            slots if limits is None else limits,
+            ids, probabilities, valid, in_data.stride(0), candidates.stride(0), stay_mask_arg.stride(0),
         )
 
     def prepare(self):

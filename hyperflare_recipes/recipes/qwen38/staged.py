@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import torch
 
+from hyperflare_recipes.components.grammar_stay import active_grammar_stay
+
 from hyperflare_recipes.components.gated_delta import GDNState
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, GDNRecords
 from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -977,6 +979,7 @@ class _SpeculativeTailStage:
         self.use_compact_logits = spec_round.use_compact_logits
         self.inputs = o.inputs
         self.requests = o.requests
+        self.grammar_stay = active_grammar_stay(o, self.effective_width)
         self.residual_width = getattr(o, "residual_width", 10240)
         self.mtp_cache = o.cache[mtp_layer_idx]
         self.draft_tables = o.draft_tables
@@ -1089,6 +1092,17 @@ class _SpeculativeTailStage:
         raw_idx = cu[:, None] + cols[None, :]
         idx = raw_idx.clamp(0, self.tokens - 1)
         tokens_bw = runtime.ple.token_ids[idx]
+        verify_limits = (
+            self.grammar_stay.effective_limits(
+                token_limits,
+                drafts,
+                slots,
+                self.requests.grammar_enabled,
+                max_width=ew,
+            )
+            if self.grammar_stay is not None
+            else token_limits
+        )
         target_scratch = bind_scratch(self.target.layout, device=slots.device)
         target_logits = logits if self.use_compact_logits else logits.view(b, ew, -1)
         sample_indices = raw_idx.reshape(-1) if self.use_compact_logits else None
@@ -1099,7 +1113,7 @@ class _SpeculativeTailStage:
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
-            token_limits=token_limits,
+            token_limits=verify_limits,
             sample_indices=sample_indices,
         )
         verify_scratch = bind_scratch(
@@ -1117,8 +1131,10 @@ class _SpeculativeTailStage:
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
-            token_limits=token_limits,
+            token_limits=verify_limits,
         )
+        if self.grammar_stay is not None:
+            self.grammar_stay.truncate(acceptance, slots, self.requests.grammar_enabled)
         committed = self.commit(
             target_logits,
             acceptance=acceptance,
@@ -1126,7 +1142,7 @@ class _SpeculativeTailStage:
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
-            token_limits=token_limits,
+            token_limits=verify_limits,
             sample_indices=sample_indices,
         )
         self.spec_state.commit_runtime(runtime, sample, residual, committed.emitted_count)
@@ -1575,6 +1591,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         prev_kind,
         prev_pred,
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
+        active_grammar_stay(o, ew) is not None,
     )
     tail_stage = CompiledStage(
         key=f"qwen38.spec_tail.{spec_round.name}",
