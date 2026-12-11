@@ -1270,9 +1270,9 @@ class PreparedParallelDraftRound:
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
         if getattr(self, "overlap_context", False):
-            pending_context = self.context.start_prepare(auxiliary, metadata)
+            pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
         elif getattr(self, "overlap_context_main", False):
-            pending_context = self.context.start_prepare_main(auxiliary)
+            pending_context = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
