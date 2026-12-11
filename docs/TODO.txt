@@ -163,11 +163,12 @@
     vision capacities need native checks. The other listed full-model
     vision paths are untested. See model-preparation.md#environment-setup.
 
-[ ] Run test_actual_vision_encoder_native_replay on
-    Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD with flare_heliopause built with the
-    optional qualification Cargo feature (GraphReplayWorker); per-op contracts,
-    SDPA/cosine/token-relative-L2/fault-injection gates, and captured CUDA-graph
-    replay pass on SM120.
+[ ] Complete Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD vision qualification. The
+    SM120 captured-graph run covers 256 patches with per-operator,
+    SDPA/cosine/token-relative-L2, and fault-injection gates. Qualify capacities
+    1024, 4096, and 16384; measure SM121 calibration margins; and run
+    test_actual_vision_encoder_native_replay with flare_heliopause's optional
+    qualification Cargo feature (GraphReplayWorker).
 
 [ ] Resolve checkpoint reference failures before claiming full numerical
     validation: GLM KDA prefix relative L2 0.02715 exceeds 0.01, Nemotron B8

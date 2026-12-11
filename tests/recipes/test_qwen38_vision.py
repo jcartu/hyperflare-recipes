@@ -197,23 +197,29 @@ def _dense_reference(manifest, weights, device):
 # SDPA forward of the same decoded weights.
 #
 # Measured on SM120 across all 27 blocks on identical inputs (137 contracted ops + RoPE table):
-#   patch_embed + pos_embed: 0.000126 | rotary_pos_emb tables: exact match
-#   all 108 MXFP8/NVFP4 block projections: <= 0.00013 | merger: 0.000085
-#   all 27 b12x.attention.varlen layers vs FP32-score / BF16-probability attention: 0.00149..0.00202
+#   patch_embed + pos_embed: <= 0.000175 | rotary_pos_emb tables: exact match
+#   all 108 MXFP8/NVFP4 block projections: <= 0.000225 | merger: <= 0.000157
+#   all 27 b12x.attention.varlen layers vs FP32-score / BF16-probability attention: 0.00149..0.00205
 #
 # End-to-end across 27 blocks (54 MXFP8-quantized attention projections), small attention
 # rounding differences amplify across depth to ~0.06..0.12 whole-output relative L2 even between
-# pure-CPU PyTorch attention references (unrounded FP32 scores vs eager BF16-rounded QK:
-# 0.1201 / 0.0930; tiled online_64 vs unrounded FP32 scores: 0.0713 / 0.0811; PyTorch GPU SDPA
+# pure-CPU PyTorch attention references (variant-0 unrounded FP32 scores vs eager BF16-rounded
+# QK: 0.095164; tiled online_64 vs unrounded FP32 scores: 0.0713 / 0.0811; PyTorch GPU SDPA
 # vs eager: 0.0877 / 0.0783), while per-token cosine similarity remains >= 0.976 (mean >= 0.997).
 #
-# Measured on SM120 for synthetic variants 0 and 1 at 256 patches against the SDPA reference
-# (also permitted on CC 12.1, extrapolated from these SM120 measurements):
-#   prepared vs SDPA: (rel_l2=0.1018, cos_mean=0.9979, cos_min=0.9838) and
-#                     (rel_l2=0.0590, cos_mean=0.9987, cos_min=0.9763)
+# Measured on SM120 for synthetic variants 0 and 1 at 256 patches against the SDPA reference.
+# These measurements do not qualify the other shipped capacities or SM121. Tuples contain
+# (relative_l2, token_relative_l2_max, cosine_mean, cosine_min).
+#   prepared vs SDPA:
+#     variant 0: (0.101760, 0.349126, 0.997940, 0.983795)
+#     variant 1: (0.058999, 0.226775, 0.998666, 0.976289)
 #   faults (rotated / shifted / exchanged):
-#     variant 0: (0.8060, 0.7654, 0.3719) / (0.2371, 0.9789, 0.7368) / (0.1870, 0.9898, 0.8295)
-#     variant 1: (0.8154, 0.7541, 0.4322) / (0.2526, 0.9785, 0.6778) / (0.1843, 0.9903, 0.7541)
+#     variant 0: (0.805966, 4.449375, 0.765429, 0.371900) /
+#                (0.237140, 0.824840, 0.978918, 0.736770) /
+#                (0.186995, 0.756955, 0.989826, 0.829525)
+#     variant 1: (0.815388, 4.218157, 0.754117, 0.432161) /
+#                (0.252588, 0.856247, 0.978462, 0.677783) /
+#                (0.184329, 1.088547, 0.990255, 0.754058)
 # Per-operator contracts catch kernel/weight/bias regressions at 1e-3..3e-3, while the end-to-end
 # SDPA + cosine + per-token relative L2 + fault-injection gates catch spatial, magnitude, and
 # graph-wiring regressions.
@@ -353,14 +359,17 @@ def test_flash_vision_agreement_limits():
     assert m_rel["cosine_mean"] >= _FLASH_COSINE_MEAN and m_rel["cosine_min"] >= _FLASH_COSINE_MIN
     assert _flash_agreement_violates(m_rel)
 
-    # 2. token_relative_l2_max-only violation (doubling 1 of 64 equal-norm tokens: rel_l2=0.125 <= 0.13, cosines=1.0).
-    doubled_one = base.clone()
-    doubled_one[0] = 2.0 * doubled_one[0]
-    m_tok = _measure_vision_agreement(doubled_one, base)
-    assert m_tok["relative_l2"] <= _FLASH_RELATIVE_L2
-    assert m_tok["token_relative_l2_max"] > _FLASH_TOKEN_RELATIVE_L2_MAX
-    assert m_tok["cosine_mean"] >= _FLASH_COSINE_MEAN and m_tok["cosine_min"] >= _FLASH_COSINE_MIN
-    assert _flash_agreement_violates(m_tok)
+    # 2. token_relative_l2_max-only controls immediately below and above the limit. Changing
+    # one of 64 equal-norm tokens keeps whole-output relative L2 at 0.0675 / 0.0700 and all
+    # cosines at 1.0, so these controls isolate the localized-token gate in both directions.
+    for delta, violated in ((0.54, False), (0.56, True)):
+        scaled_one = base.clone()
+        scaled_one[0] *= 1.0 + delta
+        m_tok = _measure_vision_agreement(scaled_one, base)
+        assert m_tok["relative_l2"] <= _FLASH_RELATIVE_L2
+        assert m_tok["token_relative_l2_max"] == pytest.approx(delta)
+        assert m_tok["cosine_mean"] >= _FLASH_COSINE_MEAN and m_tok["cosine_min"] >= _FLASH_COSINE_MIN
+        assert _flash_agreement_violates(m_tok) is violated
 
     # 3. cosine_min-only violation (rotating 1 of 64 tokens by 18.5 deg: cos_min=0.9483 < 0.95, all other gates pass).
     theta_min = math.radians(18.5)
