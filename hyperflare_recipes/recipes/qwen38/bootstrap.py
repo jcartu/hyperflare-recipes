@@ -925,7 +925,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
                 **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
-                "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
+                "sampling_grammar_mask": requests.grammar_mask, "sampling_grammar_enabled": requests.grammar_enabled, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             tiered.register_buffers(buffers)
             functions, signatures, decoders, owners = {}, {}, [], []
             speculation = None
@@ -1000,7 +1000,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
 
             for enabled in graph_modes:
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                forward_fields = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
                 modes = prefill_modes(config.prefill_capacities,
                     () if enabled else reversed(config.batch_capacities), scoring)
@@ -1066,7 +1066,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             decoders.append(decoder)
 
             if speculation is not None:
-                fields = (*inputs.buffers(), "sampling_grammar_mask",
+                fields = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled",
                           *(("draft_page_tables",) if has_mtp else ()))
                 for batch, width, packed in sorted(config.speculative_round_shapes,
                                                    key=lambda shape: (shape[2], shape[0]), reverse=True):
@@ -1101,7 +1101,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     operation = PreparedMixedRound(mixed_owner, batch, width, prefill, name,
                         scratch=mixed_scratch, features=features, enabled=enabled)
                     operation.functional(session=session)
-                    fields = (*inputs.buffers(), "sampling_grammar_mask",
+                    fields = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled",
                               *(speculation.buffers() if enabled else ()))
                     add(name, operation, "mixed", batch, width, fields, enabled=enabled, prefill_capacity=prefill)
                     decoders.append(operation.decoder)
@@ -1111,7 +1111,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             admission_fields = tuple(admission.__dataclass_fields__)
             for enabled in graph_modes:
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                forward_fields = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
                 for capacity in reversed(config.batch_capacities):
                     name = f"resume{capacity}" + suffix
@@ -1131,7 +1131,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
-                        snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+                        snapshot_fields = tuple(f for f in forward_fields if f not in ("steering_scales", "sampling_grammar_enabled"))
                         fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))

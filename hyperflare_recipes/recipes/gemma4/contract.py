@@ -7,6 +7,8 @@ from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 
 
@@ -43,6 +45,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 def prepare(signatures, buffers, pool, *, vocabulary, world_size: int = 1, mtp: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    bind_sampling_grammar_contract(inputs)
     mixed_contract_inputs(inputs, world_size=world_size)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

@@ -7,6 +7,8 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 from .vision import PATCH_CAPACITIES, FEATURES
 
@@ -53,6 +55,7 @@ def checkpoint_encoding(name, dtype, shape):
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None,
             vision=True):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

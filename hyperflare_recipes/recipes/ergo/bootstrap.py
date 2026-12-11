@@ -344,7 +344,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -415,7 +415,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 packed_token_capacity=packed,
             )
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         terminal_capacities = set(
             terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
         )
@@ -510,7 +510,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     logits_dtype=torch.float32,
                     workspace=arena,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(

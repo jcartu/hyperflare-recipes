@@ -506,7 +506,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         forwards, signatures, decoders, scratch, metadata = {}, {}, {}, {}, {}
         buffers = dict(inputs.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
-            state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
         vision_state = vision_inputs = vision_prefill = vision_storage = None
@@ -518,7 +518,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 features=FEATURES, hidden=4096, image_slots=config.image_concurrency)
             vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         context = None
         tune_context = False
         if config.context_parallel and group is not None:
@@ -673,7 +673,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 resume = PreparedResume(weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, workspace=arena)
-                add(name, resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     operation = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

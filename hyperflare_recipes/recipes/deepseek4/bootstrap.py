@@ -348,7 +348,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -405,7 +405,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 packed_token_capacity=packed_tokens)
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -524,7 +524,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     "resume",
                     capacity,
                     1,
-                    (*row_inputs, "sampling_grammar_mask"),
+                    (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"),
                     enabled=enabled,
                 )
                 for mode in ("init", "restore", "snapshot"):
