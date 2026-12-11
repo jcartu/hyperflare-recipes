@@ -7,15 +7,15 @@
     `tests/preparation/test_strict_transient_scoping.py` once
     `b12x/attention/paged` routes `plan_paged_attention_scratch`,
     `prepare_graph_replay_state`, and `materialize_paged_resources`
-    allocations out of active transient pools and `uv.lock` advances past that
-    FlashInfer revision. Also complete locked-pin GPU core export and native
+    allocations out of active transient pools and that change lands on
+    FlashInfer `main`. Also complete GPU core export and native
     `flare run` replay for remaining unqualified recipes: Step-5 (uncompressed
     and CSF `scale_scratch`), Ergo, Inkling 2, Muse Spark, MiniMax M3
     (uncompressed and CSF), MiMo V2 (text, vision, and DFlash), Nemotron H,
     Qwen3.8 Dense, Kimi K3, and DeepSeek V4.1 (resident TP4 and TrellisMX
     tiered MoE offload). Qwen3.8 Flash TP2 (DFlash2, CSF, and online MXFP8
     all-scope) and Gemma 4 E2B pass full SM120 export and live `flare run`
-    serving on locked `ignition@86018cf1` and `flashinfer-python@0ac499ae`.
+    serving on `ignition@86018cf1` and `flashinfer-python@0ac499ae`.
 
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
@@ -125,9 +125,17 @@
     advanced FlashInfer pin and matched TP4 SM120 PCIe export and
     serving runs pass parity and performance validation.
 
-[ ] Size DeepSeek V4 and MiMo one-shot all-reduce channels from their actual
-    callers; prefills of at least 1024 rows use separate DMA channels. Preserve
-    MiMo's full-prefill context-gather capacity when separating those bounds.
+[ ] Size the single-host Gemma 4 and non-mixed Qwen3.8 one-shot reductions
+    from the graph capacities that use them instead of the full prefill chunk.
+    Check Gemma 4 mixed and packed graphs and Qwen3.8 draft rows before
+    narrowing either allocation; keep full-chunk DMA capacity for large prefills.
+
+[ ] Qualify DeepSeek V4, MiMo V2 and Nemotron-H collective sizing on live
+    hardware. Run the TP4 PCIe channel-sizing test; export signed cores at
+    supported TP widths and replay with `flare run` on PCIe and multi-host RoCE.
+    Compare per-rank channel bytes and outputs against full-size channels for
+    small and large prefills, prompt scoring and drafting, including MiMo vision
+    reductions and full-chunk DFlash context gathers.
 
 [ ] Scope TP4 Simple peer-push all-reduce in FlashInfer/b12x: four-rank payload
     ownership, publication ordering, scratch/epoch reuse, and preparation-time
@@ -415,8 +423,8 @@
 
 [ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
     `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
-    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, `mimo_v2`,
-    and `step5`, which pass `correction_bias` without `num_valid_tokens`; and
+    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, and `step5`,
+    which pass `correction_bias` without `num_valid_tokens`; and
     `qwen38`, which calls unbiased `PreparedRouter` without
     `num_valid_tokens`). Plain-scale DeepSeek V4.1 checkpoints require SM103
     MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
@@ -451,16 +459,16 @@
     offload core at draft depth 5 is compared against depth 3 under matched
     prompts and cache budgets.
 
-[ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) locked-environment serving
-    and architecture qualification: pin companion `local-inference-lab/flashinfer#228`
-    (`prepare_trellismx_p8_external_experts`) in `uv.lock`, re-run locked
-    `ignition export` + `flare run` qualification for unified TP1/TP2/TP3 and
-    TP4/TP6 TrellisMX cores on SM120 (including post-fix Cold Wave
-    `wave_cap=64` double-buffered prefill), add a dedicated `qualify/` replay
-    driver if needed, and evaluate or explicitly reject SM121 and SM103
-    TrellisMX offload targets. Close once locked exported-core serving passes
-    on each supported SM120 topology and unsupported architectures remain
-    explicitly rejected.
+[ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) serving and architecture
+    qualification once companion `local-inference-lab/flashinfer#228`
+    (`prepare_trellismx_p8_external_experts`) lands on FlashInfer `main` (or
+    via `Depends-On:` before merge): re-run `ignition export` + `flare run`
+    qualification for unified TP1/TP2/TP3 and TP4/TP6 TrellisMX cores on SM120
+    (including post-fix Cold Wave `wave_cap=64` double-buffered prefill), add a
+    dedicated `qualify/` replay driver if needed, and evaluate or explicitly
+    reject SM121 and SM103 TrellisMX offload targets. Close once exported-core
+    serving passes on each supported SM120 topology and unsupported
+    architectures remain explicitly rejected.
 
 [ ] Qualify SM120 TP2 row-sharded A4 prefill
     (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
@@ -477,13 +485,13 @@
     acceptance-rate comparisons are recorded.
 
 [ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
-    after advancing the FlashInfer pin in uv.lock past
-    local-inference-lab/flashinfer#324. Run matched TP4 SM120 ignition export
+    once `local-inference-lab/flashinfer#324` lands on FlashInfer `main` (or
+    via `Depends-On:` before merge). Run matched TP4 SM120 ignition export
     and native flare run parity, latency, and fixed-VRAM comparisons against
     unfused prefill, run SM121 hardware qualification, and document the
-    qualified path in docs/models/deepseek.md. Close once the advanced
-    FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
-    qualification pass.
+    qualified path in docs/models/deepseek.md. Close once
+    `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
+    TP4 SM120 export and serving runs, and SM121 qualification pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example

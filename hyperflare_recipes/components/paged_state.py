@@ -9,6 +9,34 @@ import torch
 
 from ignition.components.state import StateStorage
 
+KV_CACHE_DTYPES = ("fp8", "nvfp4")
+NVFP4_PAGE_TOKENS = 128
+NVFP4_HEAD_DIM = 128
+NVFP4_BLOCK_SIZE = 16
+
+
+def validate_kv_cache_dtype(kv_cache_dtype: str) -> str:
+    """Validate a recipe paged KV cache precision selector."""
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        raise ValueError(f"unsupported kv_cache_dtype: {kv_cache_dtype!r}; expected one of {KV_CACHE_DTYPES}")
+    return kv_cache_dtype
+
+
+def nvfp4_kv_page_specs(prefix: str, *, page_tokens: int, kv_heads: int, head_dim: int):
+    """Yield the four byte-plane page specs of one block-16 ``nvfp4_4o6k`` KV layer."""
+    if page_tokens != NVFP4_PAGE_TOKENS:
+        raise ValueError(f"nvfp4_4o6k paged KV requires page_tokens={NVFP4_PAGE_TOKENS}, got {page_tokens}")
+    if head_dim != NVFP4_HEAD_DIM:
+        raise ValueError(f"nvfp4_4o6k paged KV requires head_dim={NVFP4_HEAD_DIM}, got {head_dim}")
+    if type(kv_heads) is not int or kv_heads <= 0:
+        raise ValueError(f"nvfp4_4o6k paged KV requires positive integer kv_heads, got {kv_heads!r}")
+    data_bytes = page_tokens * kv_heads * (head_dim // 2)
+    scale_bytes = page_tokens * kv_heads * (head_dim // NVFP4_BLOCK_SIZE)
+    yield f"{prefix}.key", (data_bytes,)
+    yield f"{prefix}.key_scales", (scale_bytes,)
+    yield f"{prefix}.value", (data_bytes,)
+    yield f"{prefix}.value_scales", (scale_bytes,)
+
 
 @dataclass(frozen=True)
 class PagedStateStorage(StateStorage):
@@ -64,6 +92,23 @@ class PagedStateStorage(StateStorage):
 
     def partial_pages(self):
         return self.pages.items()
+
+    def nvfp4_kv_views(
+        self, prefix: str, *, page_tokens: int, kv_heads: int, head_dim: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(k_cache, k_scales, v_cache, v_scales)`` token-major uint8 views of one layer."""
+        if page_tokens != NVFP4_PAGE_TOKENS or head_dim != NVFP4_HEAD_DIM:
+            raise ValueError(
+                f"nvfp4_4o6k paged KV requires page_tokens={NVFP4_PAGE_TOKENS} and head_dim={NVFP4_HEAD_DIM}"
+            )
+        data_shape = (-1, page_tokens, kv_heads, head_dim // 2)
+        scale_shape = (-1, page_tokens, kv_heads, head_dim // NVFP4_BLOCK_SIZE)
+        return (
+            self.pages[f"{prefix}.key"].view(*data_shape),
+            self.pages[f"{prefix}.key_scales"].view(*scale_shape),
+            self.pages[f"{prefix}.value"].view(*data_shape),
+            self.pages[f"{prefix}.value_scales"].view(*scale_shape),
+        )
 
     def clear_for_preparation(self):
         self.backing[:int(self.memory_capacity[0].item())].zero_()

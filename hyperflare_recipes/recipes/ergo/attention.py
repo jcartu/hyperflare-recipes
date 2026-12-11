@@ -192,7 +192,7 @@ class PreparedQKNormRoPE:
 
 
 class PreparedAttention(torch.nn.Module):
-    """Functional hybrid GQA attention with FP8 circular sliding windows and FP8 paged global caches."""
+    """Functional hybrid GQA attention with FP8 sliding windows and FP8 or NVFP4 paged global caches."""
 
     def __init__(
         self,
@@ -271,6 +271,8 @@ class PreparedAttention(torch.nn.Module):
 
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")
+        key_scales = pool.cache_scales(layer, "key")
+        value_scales = pool.cache_scales(layer, "value")
         slots_ex = example("slots", (tokens,), torch.int64)
         lengths_ex = example("lengths", metadata.lengths.shape, metadata.lengths.dtype)
 
@@ -282,6 +284,8 @@ class PreparedAttention(torch.nn.Module):
         self.writer = None
 
         window_arg = -1
+        scale_arguments = {}
+        descale_arguments = dict(k_descale=unit_scale, v_descale=unit_scale)
         if geometry.window > 0:
             rows = metadata.lengths.numel()
             if mode in ("prefill", "verify"):
@@ -340,17 +344,22 @@ class PreparedAttention(torch.nn.Module):
         else:
             key_ex, value_ex, pages_ex = self.key_cache, self.value_cache, metadata.page_table
             tuning_page_count = int(pool.memory_capacity[1].item())
+            if key_scales is not None:
+                scale_arguments = dict(k_scales=key_scales, v_scales=value_scales)
+                descale_arguments = {}
+                writer_scales = scale_arguments
+            else:
+                writer_scales = dict(k_scale=unit_scale, v_scale=unit_scale)
             self.writer = PreparedPagedKVWriter(
                 k_ex,
                 v_ex,
                 key_ex,
                 value_ex,
                 slots_ex,
-                k_scale=unit_scale,
-                v_scale=unit_scale,
                 session=session,
                 name=name + ".cache_write",
                 caller_owned_placeholders=True,
+                **writer_scales,
             ).functional()
 
         self.attention = PreparedPagedAttention(
@@ -364,13 +373,13 @@ class PreparedAttention(torch.nn.Module):
             mode=mode,
             window=window_arg,
             width=1 if mode == "prefill" else metadata.max_query_tokens,
-            k_descale=unit_scale,
-            v_descale=unit_scale,
             tuning_page_count=tuning_page_count,
             session=session,
             workspace=workspace,
             name=name + ".attention",
             caller_owned_placeholders=True,
+            **descale_arguments,
+            **scale_arguments,
         ).functional(
             session=session,
             k_cache=None if (geometry.window > 0 and mode in ("prefill", "verify")) else key_ex,

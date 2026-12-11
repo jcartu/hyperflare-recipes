@@ -30,13 +30,17 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
   public catalog alias.
 - **Execution and state:** Mamba-2 prefill uses b12x packed selective scan;
   decode and verification use FlashInfer state updates. Continuation rows retain
-  BF16 recurrent state, convolution history, partial FP8 KV pages, and LiLiCorr
+  BF16 recurrent state, convolution history, partial KV pages (FP8 E4M3 or
+  block-16 `nvfp4_4o6k` under `--kv-cache-dtype nvfp4`), and LiLiCorr
   context/rollback records. Routing excludes padded target rows via valid-token
   counts. Shared experts overlap routing and routed experts through 64 rows
   (serial above 64 rows, with deferred launch through 8 tokens), and LiLiCorr's
   separately scaled NVFP4 gate/up projections overlap (`--no-stream-overlap`
   serializes both).
-- **Flags (`NemotronHParameters`):** `--no-stream-overlap`,
+- **Flags (`NemotronHParameters`):** `--kv-cache-dtype fp8|nvfp4` (default
+  `fp8`; `nvfp4` stores paged attention K/V in SM120/SM121 block-16
+  `nvfp4_4o6k` four-plane layout, shrinking KV page bytes by 43.75% for
+  +77.8% KV page capacity), `--no-stream-overlap`,
   `--native-dense-activations`, `--online-mxfp8` (requires LiLiCorr
   speculation; quantizes unquantized BF16 LiLiCorr draft-body projections to
   MXFP8), and `--draft-body-quantization mxfp8|nvfp4` (requires LiLiCorr

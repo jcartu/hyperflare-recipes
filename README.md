@@ -53,7 +53,7 @@ Install dependencies (including `ignition[prepare]` and `flare-heliopause` from
 `NVIDIA/hyperflare-inference`) and export a model core:
 
 ```sh
-uv sync --locked --extra test
+uv sync --extra test
 .venv/bin/ignition export MODEL --gpus 0
 ```
 

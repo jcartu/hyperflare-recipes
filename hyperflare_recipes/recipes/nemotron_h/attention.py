@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unrotated grouped-query attention with paged BF16 or FP8 history."""
+"""Unrotated grouped-query attention with paged BF16, FP8, or NVFP4 history."""
 
 import torch
 
@@ -17,10 +17,14 @@ from .config import PAGE_TOKENS
 class PreparedAttention:
     def __init__(self, weights, source, metadata, key_cache, value_cache, config, *, mode,
                  session, name, workspace, shard=None, runtime=None, coordinator=None,
-                 key_scale=None, value_scale=None, tuning_page_count=None, examples=None):
+                 key_scale=None, value_scale=None, key_scales=None, value_scales=None,
+                 tuning_page_count=None, examples=None):
         c, tokens = config.text, source.shape[0]
         heads = config.local_attention_heads(shard)
         groups, dim = config.local_kv_heads(shard), c["head_dim"]
+        if (key_scales is None) != (value_scales is None):
+            raise ValueError("NVFP4 Nemotron-H attention requires both key_scales and value_scales")
+        self.nvfp4 = key_scales is not None
 
         def empty(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "nemotron.target.attention." + role, shape, dtype, source.device)
@@ -39,14 +43,24 @@ class PreparedAttention:
         page_ids = metadata.token_page_table[token_rows, columns]
         slots = torch.where((metadata.positions >= 0) & (page_ids >= 0),
             page_ids.long() * PAGE_TOKENS + metadata.positions.remainder(PAGE_TOKENS), -1)
+        writer_scales = (
+            dict(k_scales=key_scales, v_scales=value_scales)
+            if self.nvfp4
+            else dict(k_scale=key_scale, v_scale=value_scale)
+        )
+        attn_scales = (
+            dict(k_scales=key_scales, v_scales=value_scales)
+            if self.nvfp4
+            else dict(k_descale=key_scale, v_descale=value_scale)
+        )
         self.writer = PreparedPagedKVWriter(key, value, key_cache, value_cache, slots,
-            session=session, name=name + ".cache_write", k_scale=key_scale, v_scale=value_scale,
+            session=session, name=name + ".cache_write", **writer_scales,
             caller_owned_placeholders=True)
         self.attention = PreparedPagedAttention(query, key_cache, value_cache, metadata.page_table,
             metadata.lengths, metadata.query_start_loc, attended, mode=mode, tuning_page_count=tuning_page_count,
             width=1 if mode == "prefill" else metadata.max_query_tokens,
             session=session, name=name + ".attention", workspace=workspace,
-            k_descale=key_scale, v_descale=value_scale, caller_owned_placeholders=True)
+            **attn_scales, caller_owned_placeholders=True)
         self.output = prepare_projection(attended.flatten(1), weights["output"], partial, session=session,
             name=name + ".output", activation_mode="auto", workspace=workspace)
         self.reduce = None if runtime is None else PreparedAllReduce(
@@ -58,12 +72,14 @@ class PreparedAttention:
         self.output.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
-        self.writer = self.writer.functional(k_cache=None, v_cache=None)
+        scale_unbind = dict(k_scales=None, v_scales=None) if self.nvfp4 else {}
+        self.writer = self.writer.functional(k_cache=None, v_cache=None, **scale_unbind)
         self.attention = self.attention.functional(session=session, k_cache=None, v_cache=None,
-            cache_seqlens=None, page_table=None, cu_seqlens_q=None)
+            **scale_unbind, cache_seqlens=None, page_table=None, cu_seqlens_q=None)
         return self
 
-    def __call__(self, source, metadata, key_cache, value_cache, *, slots=None, lengths=None):
+    def __call__(self, source, metadata, key_cache, value_cache, *, key_scales=None, value_scales=None,
+                 slots=None, lengths=None):
         projected = self.projection(source)
         tokens = projected.shape[0]
         query_width = self.heads * self.dim
@@ -78,8 +94,9 @@ class PreparedAttention:
             slots = torch.where((positions >= 0) & (pages >= 0),
                 pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
             lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
-        self.writer(key, value, slots, k_cache=key_cache, v_cache=value_cache)
-        attended = self.attention(query, k_cache=key_cache, v_cache=value_cache,
+        scale_kwargs = dict(k_scales=key_scales, v_scales=value_scales) if self.nvfp4 else {}
+        self.writer(key, value, slots, k_cache=key_cache, v_cache=value_cache, **scale_kwargs)
+        attended = self.attention(query, k_cache=key_cache, v_cache=value_cache, **scale_kwargs,
             cache_seqlens=lengths, page_table=metadata.page_table, cu_seqlens_q=metadata.query_start_loc)
         output = self.output(attended.flatten(1))
         return output if self.reduce is None else self.reduce(output)

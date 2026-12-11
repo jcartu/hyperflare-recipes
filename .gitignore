@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+/uv.lock
 /.local-dev/
 /flare-cli/target/
 /flare-winui/bridge/target/

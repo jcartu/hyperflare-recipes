@@ -138,6 +138,7 @@ if _HAS_RECIPE_PARAMETERS:
             max_concurrency=32,
             max_concurrency_limit=32,
             prefill_chunk=8192,
+            kv_cache_dtype=None,
             autotune_effort="off",
             compiled_forwards=False,
             speculation=SpeculationParameters(

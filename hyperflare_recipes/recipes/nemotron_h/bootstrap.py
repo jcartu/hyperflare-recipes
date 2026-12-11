@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare Nemotron-H graphs with explicit Mamba continuations and FP8 KV pages."""
+"""Prepare Nemotron-H graphs with explicit Mamba continuations and FP8 or NVFP4 KV pages."""
 
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import partial
@@ -28,11 +28,19 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+    one_shot_all_reduce_tokens,
+)
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
@@ -61,8 +69,6 @@ from .vision_state import PreparedVisionGeneration
 from .recipe import NemotronHParameters, RECIPE
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
-
-_DMA_PREFILL_TOKENS = 1024
 
 
 def _default_parameters() -> NemotronHParameters:
@@ -94,6 +100,16 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.effective_draft_body_quantization()
 
     @property
+    def prefill_capacities(self):
+        if self.benchmark_selection is not None:
+            return self.benchmark_selection.prefill_capacities(self.prefill_chunk_size)
+        return prefill_capacities(self.prefill_chunk_size)
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
+
+    @property
     def speculative_round_shapes(self):
         from ignition.components.capacity import parallel_speculative_shapes
 
@@ -114,6 +130,7 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, NemotronHParameters):
             raise TypeError("Nemotron-H PreparationConfig requires NemotronHParameters")
+        validate_kv_cache_dtype(self.kv_cache_dtype)
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
@@ -205,6 +222,75 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
 
 
+def _collective_runtimes(
+    config,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    hidden,
+    vocabulary,
+    draft_block_size,
+    drafting,
+    prefill_sizes,
+):
+    """Allocate Nemotron H reduction, gather, and result channels from actual callers."""
+    if group is None:
+        return None, None, None, None
+    slots = request_capacity(config.max_active)
+    draft_rows = slots * draft_block_size if drafting else 0
+    all_reduce_tokens = one_shot_all_reduce_tokens(
+        decode_tokens=config.decode_tokens,
+        prefill_capacities=prefill_sizes,
+        draft_tokens=draft_rows,
+        prompt_logprobs=config.prompt_logprobs,
+        extra_tokens=slots,
+    )
+    pipe_tokens = max(config.prefill_chunk_size, config.decode_tokens, draft_rows)
+    gather_rows = max(config.decode_samples, draft_rows)
+    result_layouts = (dict(sampled=((slots,), torch.int64), valid=((slots,), torch.bool),
+                           maximum=((slots,), torch.float32), mass=((slots, 1), torch.float32)),)
+    if drafting:
+        from hyperflare_recipes.components.draft_sampling import (
+            PreparedDraftBlockBroadcast,
+            PreparedDraftDistribution,
+        )
+        from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+        max_width = max(config.speculative_widths)
+        result_layouts += (SpeculativeAcceptance.broadcast_layout(slots, max_width),)
+        if max_width > 1:
+            result_layouts += (
+                PreparedDraftDistribution.broadcast_layout(slots),
+                PreparedDraftBlockBroadcast.broadcast_layout(slots, max_width - 1),
+            )
+    if coordinator.spans_hosts:
+        from hyperflare_recipes.components.collectives import packed_broadcast_layout
+
+        result_bytes = max((packed_broadcast_layout(item.values())[1] for item in result_layouts), default=0)
+        world = len(config.devices)
+        gather_bytes = max(gather_rows * (vocabulary // world) * 2,
+                           (result_bytes + 15) // 16 * 16)
+        runtime = create_roce_runtime(
+            group, device, max_tokens=all_reduce_tokens,
+            pipe_tokens=pipe_tokens, hidden_size=hidden, gather_bytes=gather_bytes,
+            ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage,
+        )
+        return runtime, runtime, runtime, runtime
+    ipc = core_storage.peer_storage
+    collective = create_all_reduce_runtime(group, device, max_tokens=all_reduce_tokens, hidden_size=hidden, ipc=ipc)
+    prefill_collective = (
+        create_dma_all_reduce_runtime(group, device, max_tokens=config.prefill_chunk_size,
+                                      hidden_size=hidden, ipc=ipc)
+        if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
+    )
+    vocabulary_collective = create_all_gather_runtime(group, device, max_rows=gather_rows,
+                                                      columns=vocabulary, ipc=ipc)
+    result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
+    return collective, prefill_collective, vocabulary_collective, result_collective
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -217,6 +303,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     device_ordinal = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_ordinal)
     torch.cuda.set_device(device)
+    if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_nemotron_checkpoint(snapshot)
     draft_checkpoint = config.draft_checkpoint
@@ -238,19 +326,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         release_page_cache(manifest.shard_paths)
         if draft_checkpoint is not None:
             release_page_cache(inspect_indexed_checkpoint(draft_checkpoint).shard_paths)
+    if config.kv_cache_dtype == "nvfp4" and weights.config.text["head_dim"] != 128:
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires head_dim=128")
     drafting = weights.draft is not None
     release_unused()
-    layout = continuation_layout(weights.config, shard)
+    layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Nemotron-H continuation")
     slots, blocks = request_capacity(config.max_active), config.context // PAGE_TOKENS
     state_rows = slots + snapshots
     pages = config.preparation_pages
-    bytes_per_page = page_bytes(weights.config, shard)
+    bytes_per_page = page_bytes(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, state_rows + 1, pages, device, shard=shard,
+            kv_cache_dtype=config.kv_cache_dtype,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + 2 * slots))
         vocabulary = weights.config.vocabulary
@@ -263,49 +354,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = core_storage.peer_storage
-        collective = prefill_collective = vocabulary_collective = result_collective = None
-        if group is not None:
-            hidden = weights.config.hidden
-            draft_rows = slots * weights.config.draft.block_size if drafting else 0
-            tokens = max(config.prefill_chunk_size, config.decode_tokens, draft_rows)
-            gather_rows = max(config.decode_samples, draft_rows)
-            result_layouts = (dict(sampled=((slots,), torch.int64), valid=((slots,), torch.bool),
-                                   maximum=((slots,), torch.float32), mass=((slots, 1), torch.float32)),)
-            if drafting:
-                from hyperflare_recipes.components.draft_sampling import (
-                    PreparedDraftBlockBroadcast,
-                    PreparedDraftDistribution,
-                )
-                from hyperflare_recipes.components.speculation import SpeculativeAcceptance
-
-                max_width = max(config.speculative_widths)
-                result_layouts += (SpeculativeAcceptance.broadcast_layout(slots, max_width),)
-                if max_width > 1:
-                    result_layouts += (
-                        PreparedDraftDistribution.broadcast_layout(slots),
-                        PreparedDraftBlockBroadcast.broadcast_layout(slots, max_width - 1),
-                    )
-            if coordinator.spans_hosts:
-                from hyperflare_recipes.components.collectives import packed_broadcast_layout
-
-                result_bytes = max((packed_broadcast_layout(item.values())[1] for item in result_layouts), default=0)
-                gather_bytes = max(gather_rows * (vocabulary // shard.world_size) * 2,
-                                   (result_bytes + 15) // 16 * 16)
-                collective = prefill_collective = vocabulary_collective = result_collective = create_roce_runtime(
-                    group, device, max_tokens=max(slots, config.decode_tokens, draft_rows),
-                    pipe_tokens=tokens, hidden_size=hidden, gather_bytes=gather_bytes,
-                    ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage,
-                )
-            else:
-                collective = create_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=hidden, ipc=ipc)
-                prefill_collective = (
-                    create_dma_all_reduce_runtime(group, device, max_tokens=config.prefill_chunk_size,
-                                                  hidden_size=hidden, ipc=ipc)
-                    if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS else collective
-                )
-                vocabulary_collective = create_all_gather_runtime(group, device, max_rows=gather_rows,
-                                                                  columns=vocabulary, ipc=ipc)
-                result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
+        draft_block_size = weights.config.draft.block_size if drafting else 0
+        prefill_sizes = config.prefill_capacities
+        collective, prefill_collective, vocabulary_collective, result_collective = _collective_runtimes(
+            config,
+            group,
+            device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            hidden=weights.config.hidden,
+            vocabulary=vocabulary,
+            draft_block_size=draft_block_size,
+            drafting=drafting,
+            prefill_sizes=prefill_sizes,
+        )
         identity_payload = {
             "config": weights.config.text, "draft": weights.config.draft.text if drafting else None,
             "headers": [s.header_sha256 for s in manifest.shards],
@@ -315,6 +377,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             identity_payload["nrv2_mock_mode"] = config.nrv2_mock_mode
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
+        if config.kv_cache_dtype != "fp8":
+            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -341,10 +405,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
                                      runtime=collective, coordinator=coordinator)
     forwards, signatures, metadata = {}, {}, {}
-    prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
-    if config.benchmark_selection is not None:
-        prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
-        batch_sizes = config.benchmark_selection.batches
+    batch_sizes = (batch_capacities(config.max_active) if config.benchmark_selection is None
+                   else config.benchmark_selection.batches)
     patches = PATCH_CAPACITIES if config.benchmark_selection is None else ()
     speculation = None
     if drafting:
@@ -389,7 +451,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
                         scratch = Scratch.allocate(capacity, rows, weights.config, device, shard=shard, examples=examples)
-                        decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
+                        decoder_runtime = (prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS
                                            else collective)
                         decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
@@ -500,7 +562,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=bytes_per_page, page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * bytes_per_page, completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        kv_bytes=pages * bytes_per_page,
+        kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
+        completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
     if scoring is not None:
