@@ -88,6 +88,7 @@ def _sdpa_reference(
         else:
             s = s.unsqueeze(-1)
         probs = torch.cat((scores, s), dim=-1).softmax(dim=-1)[..., :-1]
+        probs = torch.where(torch.isposinf(s), torch.zeros_like(probs), probs)
     else:
         probs = scores.softmax(dim=-1)
     return torch.einsum("qhk,khd->qhd", probs, vf)
@@ -421,3 +422,132 @@ def test_nvfp4_state_transfer_snapshots_and_restores_all_four_planes():
         assert torch.equal(cache[2], tails[name]), f"plane {name} mismatch on slot 1 restore"
         assert not cache[3:].count_nonzero()
     graph.reset()
+
+
+@torch.no_grad()
+def test_nvfp4_prefill_split_kv_cached_prefix_graph_replay():
+    _require_sm120_sm121()
+    device = torch.device("cuda", 0)
+    torch.manual_seed(9180)
+    hq, hkv, dim = 16, 2, NVFP4_HEAD_DIM
+    batch = 2
+    max_q_per_req = 256
+    total_q = batch * max_q_per_req
+    prefix_len = 4096
+    max_seq = prefix_len + max_q_per_req
+    pages_per_req = (max_seq + NVFP4_PAGE_TOKENS - 1) // NVFP4_PAGE_TOKENS
+    total_pages = batch * pages_per_req
+
+    k_cache = torch.zeros((total_pages, NVFP4_PAGE_TOKENS, hkv, dim // 2), dtype=torch.uint8, device=device)
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = torch.zeros((total_pages, NVFP4_PAGE_TOKENS, hkv, dim // NVFP4_BLOCK_SIZE), dtype=torch.uint8, device=device)
+    v_scales = torch.zeros_like(k_scales)
+
+    full_k = torch.randn((batch * max_seq, hkv, dim), dtype=torch.bfloat16, device=device) * 0.35
+    full_v = torch.randn((batch * max_seq, hkv, dim), dtype=torch.bfloat16, device=device) * 0.35
+    write_slots = torch.cat([
+        torch.arange(
+            b * pages_per_req * NVFP4_PAGE_TOKENS,
+            b * pages_per_req * NVFP4_PAGE_TOKENS + max_seq,
+            dtype=torch.int64,
+            device=device,
+        )
+        for b in range(batch)
+    ])
+
+    q = torch.randn((total_q, hq, dim), dtype=torch.bfloat16, device=device) * 0.25
+    out_ex = torch.empty_like(q)
+    page_table = torch.arange(total_pages, dtype=torch.int32, device=device).view(batch, pages_per_req)
+    lengths = torch.full((batch,), max_seq, dtype=torch.int32, device=device)
+    cu = torch.tensor([0, max_q_per_req, total_q], dtype=torch.int32, device=device)
+    sink = torch.randn((total_q, hq), dtype=torch.float32, device=device) * 0.4
+    sink[:, 0] = float("inf")
+    rel_factors = torch.randn((total_q, hq, 16), dtype=torch.bfloat16, device=device) * 0.2
+    rel_proj = torch.randn((1024, 16), dtype=torch.bfloat16, device=device) * 0.2
+    rel_dense = (rel_factors.float() @ rel_proj.float().T).bfloat16().contiguous()
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="nvfp4-prefill-split-kv-cached",
+        workload_schema="nvfp4-prefill-split-kv",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        arena = ScratchArena(device, overlap=False)
+        session.register_scratch(arena)
+        writer = PreparedPagedKVWriter(
+            full_k, full_v, k_cache, v_cache, write_slots,
+            k_scales=k_scales, v_scales=v_scales,
+            session=session, name="write", caller_owned_placeholders=True,
+        )
+        attention = PreparedPagedAttention(
+            q, k_cache, v_cache, page_table, lengths, cu, out_ex,
+            sink=sink, mode="prefill", width=max_q_per_req,
+            k_scales=k_scales, v_scales=v_scales,
+            relative_bias_factors=rel_factors,
+            relative_bias_projection=rel_proj,
+            session=session, workspace=arena, name="attend",
+            caller_owned_placeholders=True,
+        )
+        from b12x.preparation.types import require_prepared
+
+        session.tune()
+        assert require_prepared(attention.plan, "attention.paged_nvfp4").config.split_kv is True
+        writer()
+        torch.cuda.synchronize()
+        k_deq = _dequantize_nvfp4_4o6k(k_cache, k_scales).view(batch, pages_per_req * NVFP4_PAGE_TOKENS, hkv, dim)
+        v_deq = _dequantize_nvfp4_4o6k(v_cache, v_scales).view(batch, pages_per_req * NVFP4_PAGE_TOKENS, hkv, dim)
+
+        def step():
+            arena.tensor.fill_(0x7F)
+            return attention()
+
+        compiled = compile_forward(step)
+        compiled()
+        session.freeze()
+
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            actual = compiled()
+
+        turns = [
+            ([29, 0], [prefix_len + 29, 0]),
+            ([128, 64], [prefix_len + 128, prefix_len - 193 + 64]),
+            ([0, 0], [0, 0]),
+            ([200, 33], [prefix_len + 200, 640 + 33]),
+        ]
+        for counts, seq_lens in turns:
+            cu_vals = [0, counts[0], counts[0] + counts[1]]
+            cu.copy_(torch.tensor(cu_vals, dtype=torch.int32, device=device))
+            lengths.copy_(torch.tensor(seq_lens, dtype=torch.int32, device=device))
+            actual.fill_(float("nan"))
+            torch.cuda.synchronize()
+            allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocs
+            if cu_vals[-1] == 0:
+                assert torch.isnan(actual).all()
+                continue
+            assert torch.isnan(actual[cu_vals[-1] :]).all()
+            offset = 0
+            for b, (c, sl) in enumerate(zip(counts, seq_lens, strict=True)):
+                if c == 0:
+                    continue
+                ref = _sdpa_reference(
+                    q[offset : offset + c],
+                    k_deq[b, :sl],
+                    v_deq[b, :sl],
+                    start=sl - c,
+                    sink=sink[offset : offset + c],
+                    rel_bias=rel_dense[offset : offset + c],
+                )
+                obs = actual[offset : offset + c].float()
+                assert torch.isfinite(obs).all()
+                assert torch.equal(obs[:, 0], torch.zeros_like(obs[:, 0]))
+                rel_err = (obs - ref).norm() / ref.norm().clamp_min(1e-6)
+                cos = torch.nn.functional.cosine_similarity(obs.flatten(), ref.flatten(), dim=0)
+                assert cos.item() > 0.999, f"counts={counts} req={b} cos={cos.item():.6f}"
+                assert rel_err.item() < 0.04, f"counts={counts} req={b} rel_err={rel_err.item():.4f}"
+                offset += c
+        graph.reset()

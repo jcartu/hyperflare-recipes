@@ -22,19 +22,21 @@ mechanics live in `NVIDIA/hyperflare-inference`:
 
 Synchronize the Python preparation and test environment from the repository root
 (`pyproject.toml` installs `ignition[prepare]`, `flare-heliopause`,
-`flashinfer-python`, `cuda-tile[tileiras]`, and PyTorch from `uv.lock`;
+`flashinfer-python`, `cuda-tile[tileiras]`, and exact-pinned PyTorch/CUDA wheels;
 `pyproject.toml` defines `test` and `api-test` extras, not a separate `prepare`
 extra):
 
 ```sh
-uv sync --locked --extra test
+uv sync --extra test
 ```
 
 `pyproject.toml` tracks `main` of `local-inference-lab/flashinfer` and
-`NVIDIA/hyperflare-inference`; `.github/workflows/update-lockfile.yml` runs
-every 6 hours (and on manual dispatch) to open or update the rolling
-`chore/sync-uv-lock` pull request, validating `tools/check_lockfile.py` and the
-`python-cpu.yml` suite before merging. To advance `uv.lock` locally:
+`NVIDIA/hyperflare-inference` while exact-pinning the primary PyPI and CUDA
+dependencies (`ignition[prepare]` pins PyTorch, Transformers, `cuda-python`,
+`cuda-tile`, and `nvidia-cutlass-dsl`; `[tool.uv].override-dependencies` pins
+Linux `nvidia-cublas`). `uv.lock` is gitignored rather than committed, so CI
+resolves upstream `main` directly on every run. To refresh an existing local
+`.venv` to the latest upstream `main`:
 
 ```sh
 python3 scripts/dev_env.py upgrade
@@ -44,11 +46,9 @@ python3 scripts/dev_env.py upgrade --flare
 ```
 
 `scripts/dev_env.py upgrade --flare` always upgrades `ignition` and
-`flare-heliopause` together so `uv` advances their shared Git revision, then
-runs `tools/check_lockfile.py` (intentional `nvidia-cutlass-dsl` version bumps
-also require updating `EXPECTED_CUTLASS_DSL` in `tools/check_lockfile.py`). For
+`flare-heliopause` together so `uv` advances their shared Git revision. For
 local co-development against sibling checkouts or worktrees (without modifying
-`pyproject.toml` or `uv.lock`):
+`pyproject.toml`):
 
 ```sh
 python3 scripts/dev_env.py link --flashinfer ../flashinfer --flare ../flare
@@ -57,7 +57,9 @@ python3 scripts/dev_env.py status
 
 Pass `--qualification` to `scripts/dev_env.py link` to build `flare-heliopause`
 with `--features=qualification`. `python3 scripts/dev_env.py sync` (equivalent
-to `uv sync --locked --extra test`) restores the pinned Git dependencies.
+to `uv sync --extra test`) restores the Git dependencies from `pyproject.toml`
+(and any local gitignored `uv.lock`); use `scripts/dev_env.py upgrade` to
+advance them to the latest upstream `main`.
 
 For pull requests that require an unmerged `NVIDIA/hyperflare-inference` or
 `local-inference-lab/flashinfer` pull request, list each dependency on its own
@@ -69,9 +71,9 @@ Depends-On: local-inference-lab/flashinfer#456
 ```
 
 `python-cpu.yml` resolves each `Depends-On:` reference via
-`tools/depends_on.py`, overlays the upstream PR head on top of the locked
+`tools/depends_on.py`, overlays the upstream PR head on top of the synced
 environment for test execution, and fails the `depends-on-gate` check until
-every referenced PR is merged and locked into `uv.lock`.
+every referenced PR is merged into upstream `main`.
 
 Standalone Python scripts invoking Torch or Triton outside `ignition` must call
 `ignition.runtime_patches.apply()` before compilation or CUDA initialization

@@ -213,10 +213,22 @@ def test_ordered_verification_and_prefill_graphs_rebuild_aliased_schedules(
             schedules.storage = schedule_backing[:schedules.storage.numel()].view_as(schedules.storage)
             operation.schedule_storage = schedules.storage
         session.tune()
+        from b12x.preparation.types import require_prepared
+
         assert (
             len({item[1].storage.untyped_storage().data_ptr() for item in variants})
             == 1
         )
+        for operation, *_ in variants[:2]:
+            scratch_plan = require_prepared(operation.plan, "attention.gqa").scratch_plan
+            assert scratch_plan.caps.mode == "extend"
+            assert scratch_plan.caps.max_partial_rows == 0
+            assert scratch_plan.plan.split_kv is False
+            assert operation.schedule_slot == -1
+        verify_scratch = require_prepared(variants[-1][0].plan, "attention.gqa").scratch_plan
+        assert verify_scratch.caps.mode == "verify"
+        assert verify_scratch.caps.max_partial_rows >= 6 * 32
+        assert verify_scratch.plan.split_kv is True
         assert variants[-1][0].schedule_slot == 0
         compiled, graphs, controls = [], [], []
         for operation, schedules, *_ in variants:
@@ -286,3 +298,138 @@ def test_ordered_verification_and_prefill_graphs_rebuild_aliased_schedules(
             )
         for graph in graphs:
             graph.reset()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("shared_schedules", [True, False], ids=["shared", "independent"])
+def test_prefill_split_kv_graph_replay_with_and_without_shared_schedules(
+    kv_dtype, shared_schedules
+):
+    device = torch.device("cuda:0")
+    torch.manual_seed(918)
+    page, hq, hkv, dim = 128, 16, 2, 128
+    q_cap = 256
+    context = 4099
+    physical = (context + page - 1) // page
+    raw_k = (torch.randn(1 + physical, page, hkv, dim, device=device) * 0.25).bfloat16()
+    raw_v = (torch.randn(1 + physical, page, hkv, dim, device=device) * 0.25).bfloat16()
+    if kv_dtype == torch.float8_e4m3fn:
+        k_descale = torch.tensor([0.75], dtype=torch.float32, device=device)
+        v_descale = torch.tensor([1.25], dtype=torch.float32, device=device)
+        key = (raw_k.float() / k_descale).to(kv_dtype)
+        value = (raw_v.float() / v_descale).to(kv_dtype)
+        ref_k = key.float() * k_descale
+        ref_v = value.float() * v_descale
+    else:
+        k_descale = v_descale = None
+        key, value = raw_k, raw_v
+        ref_k, ref_v = key.float(), value.float()
+    table = torch.arange(1, 1 + physical, dtype=torch.int32, device=device)[None].contiguous()
+    lengths = torch.tensor([context], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, q_cap], dtype=torch.int32, device=device)
+    queries = [
+        (torch.randn(q_cap, hq, dim, device=device) * 0.25).bfloat16() for _ in range(2)
+    ]
+    outputs = [torch.empty_like(q) for q in queries]
+    arena = ScratchArena(device, overlap=False)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"prefill-split-kv-{kv_dtype}-{shared_schedules}",
+        workload_schema="prefill-split-kv-schedules",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        schedules = PreparedPagedSchedules(lengths, cu, len(queries)) if shared_schedules else None
+        operations = [
+            PreparedPagedAttention(
+                q,
+                key,
+                value,
+                table,
+                lengths,
+                cu,
+                output,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                mode="prefill",
+                width=1,
+                session=session,
+                workspace=arena,
+                name=f"prefill_attn{idx}",
+                schedules=schedules,
+            )
+            for idx, (q, output) in enumerate(zip(queries, outputs, strict=True))
+        ]
+        if schedules is not None:
+            schedules.finalize(session)
+        session.tune()
+
+        from b12x.preparation.types import require_prepared
+
+        if schedules is not None:
+            assert [op.schedule_slot for op in operations] == [0, 0]
+            assert len({schedule.key for schedule in schedules.groups}) == 1
+        for op in operations:
+            scratch_plan = require_prepared(op.plan, "attention.gqa").scratch_plan
+            assert scratch_plan.caps.mode == "extend"
+            assert scratch_plan.caps.max_partial_rows > 0
+            assert scratch_plan.plan.split_kv is True
+
+        def forward():
+            if schedules is not None:
+                schedules()
+            for op in operations:
+                arena.tensor.fill_(0xA5)
+                op()
+
+        compiled = compile_forward(forward)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        session.freeze()
+
+        repeat = hq // hkv
+        for live_q, live_ctx in ((29, context), (128, context - 257), (0, 0), (256, context)):
+            lengths.fill_(live_ctx)
+            cu.copy_(torch.tensor([0, live_q], dtype=torch.int32, device=device))
+            if schedules is not None:
+                schedules.storage.fill_(0xC3)
+            for out in outputs:
+                out.fill_(float("nan"))
+            torch.cuda.synchronize()
+            allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocs
+            if live_q == 0:
+                for out in outputs:
+                    assert torch.isnan(out).all()
+                continue
+            pos = torch.arange(live_ctx, device=device)
+            pids = table[0, pos // page].long()
+            k_seq = ref_k[pids, pos % page].repeat_interleave(repeat, dim=1)
+            v_seq = ref_v[pids, pos % page].repeat_interleave(repeat, dim=1)
+            q_pos = torch.arange(live_ctx - live_q, live_ctx, device=device)[:, None]
+            causal_mask = pos[None, :] > q_pos
+            for q, out in zip(queries, outputs, strict=True):
+                assert torch.isnan(out[live_q:]).all()
+                scores = torch.einsum("qhd,khd->qhk", q[:live_q].float(), k_seq) / (dim**0.5)
+                scores = scores.masked_fill(causal_mask[:, None, :], float("-inf"))
+                ref = torch.einsum("qhk,khd->qhd", scores.softmax(-1), v_seq)
+                obs = out[:live_q].float()
+                assert torch.isfinite(obs).all()
+                rel_err = (obs - ref).norm() / ref.norm().clamp_min(1e-6)
+                cos = torch.nn.functional.cosine_similarity(
+                    obs.flatten(), ref.flatten(), dim=0
+                )
+                if kv_dtype == torch.float8_e4m3fn:
+                    assert cos.item() > 0.999, f"fp8 q={live_q} cos={cos.item()}"
+                    assert rel_err.item() < 0.04, f"fp8 q={live_q} rel={rel_err.item()}"
+                else:
+                    assert cos.item() > 0.9998, f"bf16 q={live_q} cos={cos.item()}"
+                    assert rel_err.item() < 0.01, f"bf16 q={live_q} rel={rel_err.item()}"
+        graph.reset()

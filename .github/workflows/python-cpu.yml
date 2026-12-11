@@ -7,20 +7,13 @@ on:
     types: [opened, synchronize, reopened, edited]
   merge_group:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      ref:
-        description: Optional Git ref to check out (defaults to caller SHA)
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,7 +30,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -46,8 +38,6 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - name: Verify pyproject.toml and uv.lock invariants
-        run: python3 tools/check_lockfile.py
       - name: Check Python syntax across tracked files
         run: git ls-files -z "*.py" | xargs -0 -r python3 -m py_compile
       - name: Check fatal lint rules on hyperflare_recipes, dev_env, and tools
@@ -59,7 +49,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - name: Resolve Depends-On PR references
         env:
@@ -69,7 +58,6 @@ jobs:
           printf '%s' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.txt"
           python3 tools/depends_on.py resolve \
             --body-file "${RUNNER_TEMP}/pr-body.txt" \
-            --lock-file uv.lock \
             --output "${RUNNER_TEMP}/depends-on-plan.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
@@ -94,7 +82,6 @@ jobs:
           exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -103,16 +90,16 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
-      - name: Sync locked test environment
+      - name: Sync test environment
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
-        run: uv sync --locked --extra test
+        run: uv sync --extra test
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
@@ -197,13 +184,13 @@ jobs:
             exit 0
           fi
           echo "root=$GITHUB_WORKSPACE/.ci/engine-fixtures" >> "$GITHUB_OUTPUT"
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import re, tomllib
-          with open("uv.lock", "rb") as f:
-              entry, = (p for p in tomllib.load(f)["package"] if p["name"] == "ignition")
-          revision = entry["source"]["git"].rsplit("#", 1)[-1]
+          .venv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+          from importlib.metadata import distribution
+          import json, re
+          origin = json.loads(distribution("ignition").read_text("direct_url.json"))
+          revision = origin["vcs_info"]["commit_id"]
           if not re.fullmatch(r"[0-9a-f]{40}", revision):
-              raise ValueError("the locked ignition source must name an exact Git revision")
+              raise ValueError("the installed ignition source must name an exact Git revision")
           print(f"revision={revision}")
           PY
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -228,6 +215,7 @@ jobs:
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_moe_functional.py \
+            tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_lora.py \
             tests/recipes/test_qwen38_roce_sharded_qsa.py::test_single_host_prefill_transport \
@@ -286,7 +274,6 @@ jobs:
           exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

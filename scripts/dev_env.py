@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Local environment helper for locked sync, multi-worktree linking, inspection, and safe upgrades."""
+"""Local environment helper for syncing, multi-worktree linking, inspection, and upstream upgrades."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ENV = {"BUILD_NVEP": "0", "FLASHINFER_BUILD_NO_PIP": "1"}
@@ -30,7 +29,7 @@ def _venv_python() -> Path:
 
 
 def _cmd_sync() -> None:
-    _run(["uv", "sync", "--locked", "--extra", "test"])
+    _run(["uv", "sync", "--extra", "test"])
 
 
 def _cmd_link(
@@ -62,20 +61,18 @@ def _cmd_link(
     _cmd_status()
 
 
-def _cmd_upgrade(*, flashinfer: bool, flare: bool, sync_after: bool) -> None:
+def _cmd_upgrade(*, flashinfer: bool, flare: bool) -> None:
     if not flashinfer and not flare:
         flashinfer = True
         flare = True
-    cmd = ["uv", "lock"]
+    cmd = ["uv", "sync", "--extra", "test"]
     if flashinfer:
         cmd.extend(["--upgrade-package", "flashinfer-python"])
     if flare:
         # Always upgrade ignition and flare-heliopause together so uv advances their shared SHA.
         cmd.extend(["--upgrade-package", "ignition", "--upgrade-package", "flare-heliopause"])
     _run(cmd)
-    _run([sys.executable, str(ROOT / "tools" / "check_lockfile.py")])
-    if sync_after:
-        _cmd_sync()
+    _cmd_status()
 
 
 def _git_summary(path: Path) -> str:
@@ -112,14 +109,6 @@ def _cmd_status() -> None:
     if not py.is_file():
         print("No .venv found; run `python3 scripts/dev_env.py sync`.")
         return
-    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    locked: dict[str, str] = {}
-    for pkg in lock.get("package", []):
-        name = pkg.get("name")
-        if name in ("ignition", "flare-heliopause", "flashinfer-python"):
-            git_url = pkg.get("source", {}).get("git", "")
-            if "#" in git_url:
-                locked[name] = git_url.rsplit("#", 1)[1][:12]
     probe = (
         "import importlib.metadata as m, json\n"
         "for name in ('hyperflare-recipes', 'ignition', 'flare-heliopause', 'flashinfer-python'):\n"
@@ -141,9 +130,7 @@ def _cmd_status() -> None:
         url = du.get("url", "")
         if "vcs_info" in du:
             commit = du["vcs_info"].get("commit_id", "")[:12]
-            lock_sha = locked.get(name, "")
-            match = "matches uv.lock" if lock_sha and commit == lock_sha else f"lock={lock_sha}"
-            print(f"{name:22s} git      {commit} ({match})")
+            print(f"{name:22s} git      {commit} ({url})")
         elif "dir_info" in du:
             mode = "editable" if du["dir_info"].get("editable") else "local"
             local_path = Path(url.removeprefix("file://")) if url.startswith("file://") else None
@@ -157,22 +144,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("sync", help="Restore exact locked .venv from uv.lock")
+    sub.add_parser("sync", help="Sync .venv from pyproject.toml")
 
     p_link = sub.add_parser(
-        "link", help="Overlay editable sibling checkouts/worktrees on top of locked .venv"
+        "link", help="Overlay editable sibling checkouts/worktrees on top of .venv"
     )
     p_link.add_argument("--flashinfer", type=Path, default=None)
     p_link.add_argument("--flare", type=Path, default=None)
     p_link.add_argument("--qualification", action="store_true")
     p_link.add_argument("--no-sync", action="store_true")
 
-    sub.add_parser("status", help="Inspect installed package origins vs uv.lock")
+    sub.add_parser("status", help="Inspect installed package origins in .venv")
 
-    p_up = sub.add_parser("upgrade", help="Advance tracked Git pins in uv.lock and validate")
+    p_up = sub.add_parser("upgrade", help="Refresh tracked upstream main Git packages in .venv")
     p_up.add_argument("--flashinfer", action="store_true")
     p_up.add_argument("--flare", action="store_true")
-    p_up.add_argument("--no-sync", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -191,7 +177,6 @@ def main(argv: list[str] | None = None) -> int:
             _cmd_upgrade(
                 flashinfer=args.flashinfer,
                 flare=args.flare,
-                sync_after=not args.no_sync,
             )
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"dev_env failed: {exc}", file=sys.stderr)

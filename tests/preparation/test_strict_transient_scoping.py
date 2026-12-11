@@ -21,7 +21,7 @@ RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "rec
 # - The nine PreparedPagedAttention recipes retain one narrow scope each around
 #   session.tune() until b12x/attention/paged routes plan_paged_attention_scratch,
 #   prepare_graph_replay_state, and materialize_paged_resources out of active
-#   transient pools and uv.lock advances past that FlashInfer revision.
+#   transient pools and that change lands on FlashInfer main.
 _ALLOWED_RECIPE_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
     "ergo/bootstrap.py": 1,

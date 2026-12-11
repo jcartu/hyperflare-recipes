@@ -280,27 +280,40 @@ class PreparedPagedAttention:
             # Verify replay reserves a schedule for W queries per request;
             # live cumulative lengths still index the P-row query/output tensors,
             # while padded MSA verify tensors can carry inactive suffix rows beyond batch * W.
-            schedule_rows = pages.shape[0] * width if mode == "verify" else q.shape[0]
+            caps_mode = mode if mode in ("decode", "verify") else "extend"
+            schedule_rows = pages.shape[0] * width if caps_mode == "verify" else q.shape[0]
             max_total_q = max(schedule_rows, q.shape[0])
-            caps = paged.Caps(device=q.device, mode=mode if mode in ("decode", "verify") else "extend",
+            max_work_items = (
+                max(capacity.max_work_items, schedule_rows * 32)
+                if selected_blocks is not None and caps_mode in ("decode", "verify")
+                else capacity.max_work_items
+            )
+            base_partial_rows = getattr(capacity, "max_partial_rows", 0)
+            if selected_blocks is None:
+                max_partial_rows = base_partial_rows
+            elif caps_mode == "extend":
+                max_partial_rows = 0
+            else:
+                max_partial_rows = max(base_partial_rows, schedule_rows * 32)
+            caps = paged.Caps(device=q.device, mode=caps_mode,
                 dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
                 head_dim_vo=head_dim_vo, page_size=key.shape[1], max_total_q=max_total_q,
                 max_batch=pages.shape[0], max_page_table_width=pages.shape[1], num_cache_pages=key.shape[0],
-                max_work_items=max(capacity.max_work_items, schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else capacity.max_work_items,
-                max_partial_rows=max(getattr(capacity, "max_partial_rows", 0), schedule_rows * 32) if selected_blocks is not None and mode in ("decode", "verify") else getattr(capacity, "max_partial_rows", 0),
+                max_work_items=max_work_items,
+                max_partial_rows=max_partial_rows,
                 use_cuda_graph=True,
                 copy_runtime_metadata=not all(t.dtype == torch.int32 and t.is_contiguous()
                                               for t in (pages, lengths, cu)),
                 msa_block_sparse=selected_blocks is not None,
-                msa_union_tile=selected_blocks is not None and mode == "extend")
+                msa_union_tile=selected_blocks is not None and caps_mode == "extend")
             invocation = dict(paged.invocation_from_tensors(caps, **self.arguments), window_left=window)
-            if mode == "verify":
+            if caps_mode == "verify":
                 invocation["query_len"] = width
-            if selected_blocks is not None and mode in ("decode", "verify"):
+            if selected_blocks is not None and caps_mode in ("decode", "verify"):
                 invocation["force_split_kv"] = True
             self.plan = paged.plan(caps, invocation=invocation)
-            if schedules is not None and mode in ("verify", "extend"):
+            if schedules is not None and caps.mode in ("verify", "extend"):
                 schedules.register(self, caps)
 
         def prepared_call(state, arguments):

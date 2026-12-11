@@ -148,13 +148,14 @@ and [`flare` prompt renderers and checkpoint boundaries](https://github.com/NVID
 ## Build, export, and test
 
 Synchronize the environment from the repository root (`pyproject.toml` installs
-`ignition[prepare]`, `flare-heliopause`, FlashInfer, and PyTorch from `uv.lock`;
-see [docs/model-preparation.md](docs/model-preparation.md#environment-setup) for
+`ignition[prepare]`, `flare-heliopause`, FlashInfer `main`, and exact-pinned
+PyTorch/CUDA wheels; see
+[docs/model-preparation.md](docs/model-preparation.md#environment-setup) for
 local co-development against sibling checkouts of `hyperflare-inference` or
 `flashinfer`):
 
 ```sh
-uv sync --locked --extra test
+uv sync --extra test
 .venv/bin/ignition export MODEL --gpus 0
 .venv/bin/python -m pytest tests/cli -q
 ```
