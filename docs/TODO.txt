@@ -506,3 +506,13 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify two-mask grammar stay (`GRAMMAR_STAY_MASK` / `GRAMMAR_STAY_ACTIVE`)
+    with `NVIDIA/hyperflare-inference#878` on live GPU exports: re-qualify
+    SM120 TP1 `qwen38` `dflash` (which passed pre-rebase export and `flare run`
+    verification) on the final rebased commit and add TP>1 coverage, plus
+    qualify the remaining CPU-tested paths (`qwen38` `mixed` / `staged`,
+    `parallel_draft` dense / `vocabulary_top_k` / `vocabulary_parallel`,
+    `causal_draft` / `step5`, and unwired `qwen38_dense`) across SM120, SM121,
+    and SM103. Close when full GPU export and serving parity complete for each
+    supported speculative recipe.

@@ -18,6 +18,8 @@ def test_verification_receives_complete_probabilities_and_validity(monkeypatch, 
     slots = torch.arange(batch - 1, -1, -1, dtype=torch.int32)
     operation = causal_draft.PreparedCausalDraftRound.__new__(causal_draft.PreparedCausalDraftRound)
     operation.batch, operation.width, operation.blocks, operation.hidden = batch, width, 1, hidden
+    operation.grammar_stay = None
+    operation.metadata = causal_draft.Metadata.allocate(batch * width, batch, 1, "cpu", samples=batch * width)
     state_rows = torch.zeros((capacity, 8), dtype=torch.int64)
     state_rows[:, 0] = torch.arange(1, capacity + 1)
     operation.inputs = SimpleNamespace(row_slot_ids=slots, query_lengths=torch.full((batch,), width, dtype=torch.int32),
@@ -40,22 +42,23 @@ def test_verification_receives_complete_probabilities_and_validity(monkeypatch, 
         "verify": {},
     }
     observed = {}
-    auxiliary, records, acceptance = object(), object(), object()
+    auxiliary, acceptance = object(), object()
     target_hidden = torch.arange(batch * width * hidden).reshape(batch * width, hidden).float()
     target_logits = torch.arange(batch * width * vocabulary).reshape(batch * width, vocabulary).float()
 
     class Decoder:
-        def __call__(self, metadata):
-            observed["metadata"] = metadata
-            return target_hidden, target_logits, auxiliary, records
+        scratch = SimpleNamespace(hidden=target_hidden, logits=target_logits, embedding=target_hidden + 1)
 
-        def commit(self, counts, passed_records, metadata):
-            assert passed_records is records and metadata is observed["metadata"]
+        def __call__(self):
+            observed["metadata"] = operation.metadata
+
+        def commit(self, counts):
             observed["decoder_commit"] = counts
 
     operation.decoder = Decoder()
+    operation.decoder.auxiliary = auxiliary
     operation.draft = SimpleNamespace(begin=lambda states: states,
-        step=lambda state, index, *args: (torch.zeros((batch, vocabulary)), state),
+        step=lambda index, *args: torch.zeros((batch, vocabulary)),
         finish=lambda *args: None)
 
     def propose(scratch, logits, *, sampled, **kwargs):
@@ -88,8 +91,8 @@ def test_verification_receives_complete_probabilities_and_validity(monkeypatch, 
     operation.operations = (SimpleNamespace(run=target),
         tuple(SimpleNamespace(run=propose) for _ in range(width - 1)), SimpleNamespace(run=verify), commit)
 
-    def context(passed_auxiliary, counts, metadata):
-        assert passed_auxiliary is auxiliary and metadata is observed["metadata"]
+    def context(passed_auxiliary, embedding, counts):
+        assert passed_auxiliary is auxiliary and embedding is operation.decoder.scratch.embedding
         observed["context_counts"] = counts
 
     operation.context = context

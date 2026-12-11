@@ -407,7 +407,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
                 online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
-                mtp_expert_quantization=config.mtp_expert_quantization)
+                mtp_expert_quantization=config.mtp_expert_quantization,
+                grammar_stay_contract=True)
             if config.online_mxfp8_scope != "all":
                 value["draft"]["online_mxfp8_scope"] = config.online_mxfp8_scope
             if draft_config is not None:
@@ -655,6 +656,20 @@ def _collective_runtimes(
         qsa_decode_gather=qsa_decode_gather,
         qsa_prefill_gather=qsa_prefill_gather,
     )
+
+
+def _speculative_graph_fields(
+    base_fields: tuple[str, ...],
+    *,
+    grammar_stay,
+    include_grammar_stay: bool = True,
+    extra_fields: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Build graph input field tuple for Qwen38 speculative and mixed graphs."""
+    from hyperflare_recipes.components.grammar_stay import GRAMMAR_STAY_FIELDS
+
+    stay_fields = GRAMMAR_STAY_FIELDS if (grammar_stay is not None and include_grammar_stay) else ()
+    return (*base_fields, "sampling_grammar_mask", *stay_fields, *extra_fields)
 
 
 @with_autotune_effort
@@ -928,8 +943,25 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
                 if table.prefetch_mailbox is not None else None
             )
+            from hyperflare_recipes.components.grammar_stay import GrammarStayBuffers
+
+            grammar_stay = None
+            if config.mtp:
+                grammar_stay = GrammarStayBuffers.allocate(
+                    request_capacity=slots,
+                    batch_capacity=inputs.row_slot_ids.shape[0],
+                    vocab_size=requests.vocab_size,
+                    device=device,
+                )
+                grammar_stay.validate(
+                    request_capacity=slots,
+                    batch_capacity=inputs.row_slot_ids.shape[0],
+                    vocab_size=requests.vocab_size,
+                    device=device,
+                )
             buffers = {**inputs.buffers(), **table.buffers(),
                 **(lookahead_inputs.buffers() if lookahead_inputs is not None else {}),
+                **(grammar_stay.buffers() if grammar_stay is not None else {}),
                 **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
                 **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
@@ -957,6 +989,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                                                default=config.request_capacity))
 
                 speculation = SpeculativePreparation(weights=weights, **draft_options,
+                    grammar_stay=grammar_stay,
                     pool=state, requests=requests, inputs=inputs, scratch=scratch, workspaces=workspaces,
                     rotary=rotary, cache=cache, table=table, session=session, completion=completion,
                     frame=frame, sequence=sequence, context=config.context,
@@ -1075,10 +1108,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             decoders.append(decoder)
 
             if speculation is not None:
-                fields = (*inputs.buffers(), "sampling_grammar_mask",
-                          *(("draft_page_tables",) if has_mtp else ()))
+                spec_extra = ("draft_page_tables",) if has_mtp else ()
                 for batch, width, packed in sorted(config.speculative_round_shapes,
                                                    key=lambda shape: (shape[2], shape[0]), reverse=True):
+                    fields = _speculative_graph_fields(
+                        tuple(inputs.buffers()),
+                        grammar_stay=grammar_stay,
+                        include_grammar_stay=width > 1,
+                        extra_fields=spec_extra,
+                    )
                     name = (f"speculative{batch}x{width}"
                             if not config.packed_verification or width == 1
                             else f"speculative{batch}x{width}p{packed}")
@@ -1110,8 +1148,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     operation = PreparedMixedRound(mixed_owner, batch, width, prefill, name,
                         scratch=mixed_scratch, features=features, enabled=enabled)
                     operation.functional(session=session)
-                    fields = (*inputs.buffers(), "sampling_grammar_mask",
-                              *(speculation.buffers() if enabled else ()))
+                    fields = _speculative_graph_fields(
+                        tuple(inputs.buffers()),
+                        grammar_stay=grammar_stay,
+                        include_grammar_stay=enabled and width > 1,
+                        extra_fields=tuple(speculation.buffers()) if enabled else (),
+                    )
                     add(name, operation, "mixed", batch, width, fields, enabled=enabled, prefill_capacity=prefill)
                     decoders.append(operation.decoder)
                     owners.append(operation)

@@ -108,10 +108,12 @@ def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.c
 @triton.jit
 def _target_scores_finish(
     BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
-    Params, GrammarEnabled, GrammarMaskCount, TokenLimits, Maximum, Valid, PackedTopK, PackedTopP,
-    candidate_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
+    Params, GrammarEnabled, GrammarMaskCount, GrammarStayMask, GrammarStayActive,
+    TokenLimits, Maximum, Valid, PackedTopK, PackedTopP,
+    candidate_stride, stay_row_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
     V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_GRAMMAR_STAY: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
     COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
 ):
@@ -145,6 +147,17 @@ def _target_scores_finish(
     if HAS_3D_GRAMMAR:
         cnt = tl.load(GrammarMaskCount + safe)
         valid &= (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
+    elif HAS_GRAMMAR_STAY and eff_width > 1:
+        stay_on = tl.load(GrammarStayActive + row) != 0
+        prefix_in_stay = True
+        for idx in tl.static_range(MAX_PREFIX):
+            if idx + 1 < prefix:
+                cand = tl.load(Candidates + row * candidate_stride + idx)
+                cand_ok = (cand >= 0) & (cand < V)
+                safe_cand = tl.minimum(tl.maximum(cand, 0), V - 1)
+                sword = tl.load(GrammarStayMask + safe * stay_row_stride + safe_cand // 32)
+                prefix_in_stay &= cand_ok & (((sword >> (safe_cand % 32)) & 1) != 0)
+        valid &= (~gram_en) | (prefix == 0) | (stay_on & prefix_in_stay)
     elif eff_width > 1:
         valid &= (~gram_en) | (prefix == 0)
     tl.store(Maximum + pid0, maximum)
@@ -608,7 +621,8 @@ class PreparedSpeculativeDistributions:
             top_p_workspace=((probability_filter_workspace_size(batch * cw, vocab),), torch.uint8))
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
-                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
+                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None,
+                 grammar_stay_mask=None, grammar_stay_active=None, token_limits=None,
                  workspace=None, chunk_width=None):
         batch, width, vocab = logits.shape
         _geometry(batch, width)
@@ -637,6 +651,14 @@ class PreparedSpeculativeDistributions:
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
+        if (grammar_stay_mask is None) != (grammar_stay_active is None):
+            raise ValueError("grammar_stay_mask and grammar_stay_active must be provided together")
+        if grammar_stay_mask is not None and grammar_masks is not None:
+            raise ValueError("cannot combine 3D conditional grammar_masks with grammar_stay_mask")
+        if grammar_stay_mask is not None:
+            _tensor(grammar_stay_mask, (requests.capacity, (vocab + 31) // 32), torch.int32, device, "grammar_stay_mask")
+            _tensor(grammar_stay_active, (batch,), torch.int32, device, "grammar_stay_active")
+        self.grammar_stay_mask, self.grammar_stay_active = grammar_stay_mask, grammar_stay_active
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
         self.vocab_ids = requests.vocab_ids if (self._needs_vocab_ids and device.type != "cuda") else None
@@ -693,16 +715,20 @@ class PreparedSpeculativeDistributions:
                 HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                 enable_fp_fusion=False,
             )
+            has_stay = self.grammar_stay_mask is not None
+            stay_mask_arg = self.grammar_stay_mask if has_stay else state.grammar_mask
+            stay_active_arg = self.grammar_stay_active if has_stay else slots
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
                 block_max, candidates, slots, generations, live_rows,
                 state.generation, state.status, state.top_k, state.parameters,
-                state.grammar_enabled, gcount,
+                state.grammar_enabled, gcount, stay_mask_arg, stay_active_arg,
                 slots if token_limits is None else token_limits,
                 scratch["maximum"], scratch["valid"],
                 scratch["packed_top_k"], scratch["packed_top_p"],
-                candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
+                candidates.stride(0), stay_mask_arg.stride(0), CAPACITY=state.capacity, BATCH=batch,
                 WIDTH=width, V=vocab, PREFIX_OFFSET=eff_prefix_offset,
                 MAX_PREFIX=max_prefix, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
+                HAS_GRAMMAR_STAY=has_stay,
                 HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
@@ -746,6 +772,22 @@ class PreparedSpeculativeDistributions:
             count = self.grammar_mask_count[safe, None]
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool()
                                     | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
+        elif self.grammar_stay_mask is not None and eff_total_width > 1:
+            stay_on = (self.grammar_stay_active != 0)[:, None]
+            prefix_in_stay = torch.ones_like(scratch["valid"])
+            for index in range(logits.shape[1] - 1 + eff_prefix_offset):
+                ids = candidates[:, index]
+                used = (index + 1) < prefix
+                in_vocab = (ids >= 0) & (ids < state.vocab_size)
+                safe_id = ids.long().clamp(0, state.vocab_size - 1)
+                sword = self.grammar_stay_mask[safe, safe_id >> 5]
+                in_stay = in_vocab & (((sword >> (safe_id & 31)) & 1) != 0)
+                prefix_in_stay &= in_stay[:, None] | ~used[None, :]
+            scratch["valid"].logical_and_(
+                ~state.grammar_enabled[safe, None].bool()
+                | (prefix[None, :] == 0)
+                | (stay_on & prefix_in_stay)
+            )
         elif eff_total_width > 1:
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
         scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))

@@ -230,10 +230,12 @@ class SpeculativePreparation(DFlash2Preparation):
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
                  block_proposal_broadcast=False, shortlist_only=False,
-                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None):
+                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
+                 grammar_stay=None):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
+        self.grammar_stay = grammar_stay
         device = pool.backing.device
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)

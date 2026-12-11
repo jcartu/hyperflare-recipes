@@ -10,6 +10,8 @@ import inspect
 
 import torch
 
+from .grammar_stay import active_grammar_stay, grammar_stay_distribution_kwargs
+
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from .draft_sampling import (
@@ -392,6 +394,7 @@ class PreparedParallelDraftRound:
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
+        stay_kwargs = grammar_stay_distribution_kwargs(o, b, w)
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -415,12 +418,14 @@ class PreparedParallelDraftRound:
                 max_top_k=self.vocabulary_top_k,
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
+                **stay_kwargs,
             )
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
-                workspace=None
+                workspace=None,
+                **stay_kwargs,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
@@ -1235,7 +1240,16 @@ class PreparedParallelDraftRound:
         slots = o.inputs.row_slot_ids[:b].long()
         safe = slots.clamp(0, o.requests.capacity - 1)
         active = proposal.active if proposal_valid is None else proposal.active & proposal_valid
+        grammar_stay = active_grammar_stay(o, w)
         query_limits = o.inputs.query_lengths[:b] if token_limits is None else token_limits
+        if grammar_stay is not None:
+            query_limits = grammar_stay.effective_limits(
+                query_limits,
+                proposal.drafts,
+                o.inputs.row_slot_ids[:b],
+                o.requests.grammar_enabled,
+                max_width=w,
+            )
         limits = torch.where(active, query_limits, 0)
         states = o.inputs.request_state_rows[safe, 0]
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
@@ -1273,7 +1287,7 @@ class PreparedParallelDraftRound:
             pending_context = self.context.start_prepare(auxiliary, metadata)
         elif getattr(self, "overlap_context_main", False):
             pending_context = self.context.start_prepare_main(auxiliary)
-        limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
+        limit_kwargs = {} if (token_limits is None and grammar_stay is None) else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
             if use_compact:
@@ -1328,6 +1342,8 @@ class PreparedParallelDraftRound:
                 **verify_kwargs, **limit_kwargs)
         if proposal_valid is not None:
             acceptance.valid.logical_and_(proposal_valid)
+        if grammar_stay is not None:
+            grammar_stay.truncate(acceptance, o.inputs.row_slot_ids[:b], o.requests.grammar_enabled)
         if use_compact:
             committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
                                sample_indices=metadata.sample_indices, **limit_kwargs)

@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import torch
 
+from hyperflare_recipes.components.grammar_stay import (
+    active_grammar_stay,
+    grammar_stay_distribution_kwargs,
+)
+
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from ignition.components.state import gather_rows
 
@@ -29,9 +34,11 @@ class SpeculativePreparation:
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages,
                  runtime=None, vocabulary_runtime=None, result_runtime=None, qsa_gather_runtime=None,
-                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None):
+                 coordinator=None, verification_width=8, sampling_workspace=None, max_packed_tokens=None,
+                 grammar_stay=None):
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
+        self.grammar_stay = grammar_stay
         self.qsa_gather_runtime = qsa_gather_runtime
         self.weights, self.mtp_weights, self.pool, self.requests = weights, mtp_weights, pool, requests
         self.inputs, self.scratch, self.workspaces, self.rotary = inputs, scratch, workspaces, rotary
@@ -259,8 +266,10 @@ class PreparedSpeculativeRound:
             logits_example = torch.zeros((b, w, o.requests.vocab_size),
                 dtype=self.decoder.scratch.logits.dtype, device=device)
             tokens_example = torch.zeros((b, w), dtype=torch.int64, device=device)
+        stay_kwargs = grammar_stay_distribution_kwargs(o, b, w)
         target = PreparedSpeculativeDistributions(logits_example,
-            o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits)
+            o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits,
+            **stay_kwargs)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
             seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(self.draft_steps))
@@ -393,19 +402,33 @@ class PreparedSpeculativeRound:
         idx = (cu[:, None] + columns[None, :]).clamp(0, self.target_token_capacity - 1)
         logits_bw = logits[idx]
         tokens_bw = runtime.ple.token_ids[idx]
+        grammar_stay = active_grammar_stay(o, w)
+        verify_limits = (
+            grammar_stay.effective_limits(
+                token_limits,
+                drafts,
+                slots,
+                o.requests.grammar_enabled,
+                max_width=w,
+            )
+            if grammar_stay is not None
+            else token_limits
+        )
         target_scratch = bind_scratch(target.layout, device=slots.device)
         target_probs = target.run(target_scratch, logits_bw, candidates=drafts, slots=slots,
-            generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
+            generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=verify_limits)
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size, consume_inputs=True),
             device=slots.device)
         acceptance = verify.run(verify_scratch, draft_probabilities, target_probs, target_scratch["valid"],
                                 consume_inputs=True, drafts=drafts, draft_valid=draft_valid, slots=slots,
-                                generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
+                                generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=verify_limits)
+        if grammar_stay is not None:
+            grammar_stay.truncate(acceptance, slots, o.requests.grammar_enabled)
         committed = commit(logits_bw, acceptance=acceptance,
                            inputs=tokens_bw,
                            slots=slots, generations=inputs.row_generations[:b],
-                           live_rows=inputs.live_rows, token_limits=token_limits)
+                           live_rows=inputs.live_rows, token_limits=verify_limits)
         self.state.commit_runtime(runtime, hidden, auxiliary.residual, committed.emitted_count)
         if self.gdn_commit is not None:
             self.gdn_commit(committed.emitted_count, records=records, metadata=runtime.gdn)
