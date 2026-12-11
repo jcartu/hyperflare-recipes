@@ -3310,6 +3310,7 @@ def _prepare_rank_body(
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_enabled=requests.grammar_enabled,
             request_pending_token=requests.pending_token,
             frame_index=frame,
             submission_sequence=sequence,
@@ -3407,6 +3408,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        "sampling_grammar_enabled",
         *steer_field,
     )
     base_decode_fields = (
@@ -3417,6 +3419,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        "sampling_grammar_enabled",
         *steer_field,
     )
     spec_fields = (
@@ -3428,6 +3431,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        "sampling_grammar_enabled",
         *(("draft_page_tables",) if has_paged_mtp else ()),
         *steer_field,
     )
@@ -3442,6 +3446,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        "sampling_grammar_enabled",
         *steer_field,
     )
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
@@ -3975,7 +3980,7 @@ def _prepare_rank_body(
                     workspace=workspaces.main,
                     grammar_delivery=grammar_delivery,
                 )
-                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask", *steer_field), enabled=enabled)
+                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled", *steer_field), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     m_name = f"{mode}{b_cap}" + suffix
                     maint_op = _Mistral5Maintenance(
