@@ -31,6 +31,7 @@ from hyperflare_recipes.components.mhc_overlap import (
     link_fused_mhc_layers as _link_fused_mhc_layers,
     pack_mxfp8_scale_mma,
 )
+from hyperflare_recipes.components.lora import LoRASiteSpec
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -696,6 +697,59 @@ def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
     return residual.float().mean(1).bfloat16()
 
 
+def deepseek41_lora_sites(
+    config,
+    shard: TensorParallelShard = TensorParallelShard(0, 1),
+) -> tuple[LoRASiteSpec, ...]:
+    """Declare the target's attention and shared-expert adapter partitions."""
+    text = config.text if hasattr(config, "text") else config
+    num_layers = int(text["num_hidden_layers"])
+    hidden = int(text["hidden_size"])
+    q_lora_rank = int(text["q_lora_rank"])
+    kv_latent = int(text["head_dim"])
+    full_q_out = int(text["num_attention_heads"]) * int(text["head_dim"])
+    full_inter = int(text["moe_intermediate_size"])
+
+    groups = int(text["o_groups"])
+    heads_per_group, remainder = divmod(int(text["num_attention_heads"]), groups)
+    if remainder or heads_per_group == 0:
+        raise ValueError("attention heads must divide into whole output groups")
+    group_width = heads_per_group * kv_latent
+    q_lo, q_hi = shard.padded_partition(full_q_out, alignment=group_width)
+    i_lo, i_hi = shard.partition(full_inter, alignment=32)
+    local_q_out = q_hi - q_lo
+    local_inter = i_hi - i_lo
+
+    sites: list[LoRASiteSpec] = []
+    for layer in range(num_layers):
+        sites.extend((
+            LoRASiteSpec(layer, "self_attn.q_a_proj", hidden, q_lora_rank, hidden, q_lora_rank, "replicated"),
+            LoRASiteSpec(layer, "self_attn.kv_a_proj_with_mqa", hidden, kv_latent, hidden, kv_latent, "replicated"),
+            LoRASiteSpec(layer, "self_attn.q_b_proj", q_lora_rank, local_q_out, q_lora_rank, full_q_out,
+                         "column", padded_shard_alignment=group_width),
+            LoRASiteSpec(layer, "self_attn.o_proj", local_q_out, hidden, full_q_out, hidden,
+                         "row", padded_shard_alignment=group_width),
+            LoRASiteSpec(layer, "mlp.shared_experts.gate_proj", hidden, local_inter, hidden, full_inter, "column"),
+            LoRASiteSpec(layer, "mlp.shared_experts.up_proj", hidden, local_inter, hidden, full_inter, "column"),
+            LoRASiteSpec(layer, "mlp.shared_experts.down_proj", local_inter, hidden, full_inter, hidden, "row"),
+        ))
+    return tuple(sites)
+
+
+_SHARED_EXPERT_LORA_SITES = (
+    "mlp.shared_experts.gate_proj",
+    "mlp.shared_experts.up_proj",
+    "mlp.shared_experts.down_proj",
+)
+_ALL_LORA_SITES = (
+    "self_attn.q_a_proj",
+    "self_attn.kv_a_proj_with_mqa",
+    "self_attn.q_b_proj",
+    "self_attn.o_proj",
+    *_SHARED_EXPERT_LORA_SITES,
+)
+
+
 class PreparedLayer:
     def __init__(self, index, weights, tables, scratch, metadata, pool, rotary, *, shard, mode,
                  runtime, coordinator, session, name, workspace, carry, defer_post,
@@ -706,11 +760,18 @@ class PreparedLayer:
                  shard_rows=None, replicated_attention=None,
                  kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
                  shard_attention_scratch=None, window_target=None,
-                 steering: LayerSteering | None = None):
+                 steering: LayerSteering | None = None, lora_runtime=None):
         s, text = scratch, pool.config.text
+        self.index = index
         self.scratch, self.carry = s, carry
         self.metadata = metadata
         self.steering = steering
+        self.lora_runtime = lora_runtime
+        self.has_shared_lora = (
+            lora_runtime.has_any_site(index, _SHARED_EXPERT_LORA_SITES)
+            if lora_runtime is not None
+            else False
+        )
         self.image_mask = (torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
                            if mode == "prefill" and weights.experts.vision_correction is not None else None)
         self.boundary = boundary
@@ -950,7 +1011,8 @@ class PreparedLayer:
                 qkv_encoded=attn_qkv_encoded,
                 shard_tokens=self.shard_tokens if self.row_shard_attention else None,
                 replicated_weights=replicated_attention if self.row_shard_attention else None,
-                dfly_target_layer=dfly_target_layer)
+                dfly_target_layer=dfly_target_layer,
+                lora_runtime=lora_runtime)
         if self.row_shard_dma:
             st = self.shard_tokens
             self.attention_reduce = None
@@ -1471,9 +1533,11 @@ class PreparedLayer:
                     pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
-                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
+                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
+                allow_fused_swiglu_down=not self.has_shared_lora)
             self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+            if (not self.has_shared_lora and mode in ("decode", "verify", "draft")
+                    and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap):
                 rows = s.ffn_hc.normalized.shape[0]
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
@@ -2299,13 +2363,17 @@ class PreparedLayer:
 
     def __call__(self, incoming, pre_mix, metadata, indices, selection, *, boundary=None, window_cache=None,
                  image_mask=None, engram_projected=None, engram_gathered=None, engram_overlap=None,
-                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False):
+                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False, lora_ctx=None):
         if getattr(self, "row_shard_dma", False):
+            if lora_ctx is not None:
+                raise ValueError("DeepSeek-V4.1 row-sharded DMA prefill does not support LoRA adapters")
             return self._run_row_shard_dma(incoming, pre_mix, metadata, indices, selection,
                 window_cache=window_cache, image_mask=image_mask, engram_projected=engram_projected,
                 engram_gathered=engram_gathered, engram_overlap=engram_overlap, engram_project=engram_project,
                 ffn_engram_overlaps=ffn_engram_overlaps, shard_inputs=shard_inputs)
         if getattr(self, "row_shard_roce", False):
+            if lora_ctx is not None:
+                raise ValueError("DeepSeek-V4.1 row-sharded RoCE prefill does not support LoRA adapters")
             return self._run_row_shard_roce(incoming, pre_mix, metadata, indices, selection,
                 window_cache=window_cache, image_mask=image_mask,
                 engram_projected=engram_projected, engram_gathered=engram_gathered,
@@ -2337,14 +2405,15 @@ class PreparedLayer:
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                 out_b = self.attention.run_half(norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1)
             else:
-                src = incoming[0]
                 attn_mix_a = torch.empty_like(pre_mix[:h])
-                res_a, post_a, comb_a, norm_a = self.attention_hc(src[:h], pre_mix=pre_mix[:h], pre_out=attn_mix_a)
+                res_a, post_a, comb_a, norm_a = self.attention_hc(
+                    *(t[:h] for t in incoming), pre_mix=pre_mix[:h], pre_out=attn_mix_a)
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0)
                 p_att_a = self.cr_att_0.start(out_a, dependencies=(out_a,))
                 attn_mix_b = torch.empty_like(pre_mix[h:])
-                res_b, post_b, comb_b, norm_b = self.attention_hc(src[h:], pre_mix=pre_mix[h:], pre_out=attn_mix_b)
+                res_b, post_b, comb_b, norm_b = self.attention_hc(
+                    *(t[h:] for t in incoming), pre_mix=pre_mix[h:], pre_out=attn_mix_b)
                 out_b = self.attention.run_half(norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1)
             records = (wc, None)
             if self.attention.mode == "prefill":
@@ -2462,6 +2531,8 @@ class PreparedLayer:
                     qkv_srows,
                     qkv_smma,
                 )
+            if lora_ctx is not None:
+                attn_kwargs = {**attn_kwargs, "lora_ctx": lora_ctx}
             attended, records, selection = self.attention(normalized, metadata, selection,
                 indices=indices, window_cache=window_cache, **attn_kwargs)
             att_reduce_deps = ()
@@ -2590,8 +2661,14 @@ class PreparedLayer:
             routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                                   selected_logits=route.selected_logits, image_mask=image_mask,
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **expert_kwargs)
+            has_shared_lora = (
+                lora_ctx is not None
+                and lora_ctx.runtime.has_any_site(self.index, _SHARED_EXPERT_LORA_SITES)
+            )
+            shared_lora_kw = ({"lora_ctx": lora_ctx, "lora_layer": self.index,
+                               "lora_module_prefix": "mlp.shared_experts"} if has_shared_lora else {})
             if pending_ffn_hc is not None:
-                shared = (self.shared(normalized) if self.concurrent_shared is None
+                shared = (self.shared(normalized, **shared_lora_kw) if self.concurrent_shared is None
                           else self.concurrent_shared.finish(pending, routed))
                 if steering is not None:
                     shared = steer_shared_expert(shared, steering, token_scale)
@@ -2599,6 +2676,7 @@ class PreparedLayer:
                 incoming = (routed, shared, residual, post, comb)
             else:
                 if (steering is None
+                        and not has_shared_lora
                         and self.concurrent_shared is None
                         and not getattr(self.mlp_reduce, "fused_addend", False)
                         and getattr(self.shared, "supports_residual", False)):
@@ -2606,7 +2684,7 @@ class PreparedLayer:
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
                     output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
                 else:
-                    shared = (self.shared(normalized) if self.concurrent_shared is None
+                    shared = (self.shared(normalized, **shared_lora_kw) if self.concurrent_shared is None
                               else self.concurrent_shared.finish(pending, routed))
                     if steering is not None:
                         shared = steer_shared_expert(shared, steering, token_scale)
@@ -2636,13 +2714,20 @@ class PreparedLayer:
             expert_kwargs["has_draft_ctx"] = True
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                               selected_logits=route.selected_logits, image_mask=image_mask, **expert_kwargs)
+        has_shared_lora = (
+            lora_ctx is not None
+            and lora_ctx.runtime.has_any_site(self.index, _SHARED_EXPERT_LORA_SITES)
+        )
+        shared_lora_kw = ({"lora_ctx": lora_ctx, "lora_layer": self.index,
+                           "lora_module_prefix": "mlp.shared_experts"} if has_shared_lora else {})
         if (steering is None
+                and not has_shared_lora
                 and self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
             output = self.mlp_reduce(self.shared(normalized, residual=routed))
         else:
-            shared = (self.shared(normalized) if self.concurrent_shared is None
+            shared = (self.shared(normalized, **shared_lora_kw) if self.concurrent_shared is None
                       else self.concurrent_shared.finish(pending, routed))
             if steering is not None:
                 shared = steer_shared_expert(shared, steering, token_scale)
@@ -2662,6 +2747,7 @@ class PreparedDecoder:
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
+        self.lora_runtime = getattr(weights, "lora", None)
         self._offload_runtime = None
         if weights.layers and getattr(
             getattr(getattr(weights.layers[0], "experts", None), "experts", None),
@@ -2811,6 +2897,7 @@ class PreparedDecoder:
         layer_pipelined = [
             can_overlap
             and self._offload_runtime is None
+            and (self.lora_runtime is None or not self.lora_runtime.has_any_site(i, _ALL_LORA_SITES))
             and (
                 _is_dma_runtime(_layer_runtime(i))
                 or (self.row_shard_dma and i < decoder_start and _is_roce_overlap_runtime(_layer_runtime(i)))
@@ -3053,7 +3140,8 @@ class PreparedDecoder:
                 incoming_post=incoming_post,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
-                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index))
+                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
+                lora_runtime=self.lora_runtime)
             if pipelined_attn_hc:
                 prev_reduce = self.layers[index - 1].cr_mlp_1.reduce
                 prev_plan = prev_reduce.plan
@@ -3305,6 +3393,14 @@ class PreparedDecoder:
         source_metadata = metadata
         if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
+        lora_runtime = getattr(self, "lora_runtime", None)
+        lora_ctx = None
+        if lora_runtime is not None:
+            if getattr(metadata, "lora_adapters", None) is None or getattr(metadata, "lora_scales", None) is None:
+                raise ValueError("LoRA-enabled decoder requires per-request lora_adapters and lora_scales metadata")
+            lora_ctx = lora_runtime.prepare_step(
+                metadata.lora_adapters, metadata.lora_scales, metadata.requests, metadata.positions >= 0,
+            )
         raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
                   if self.vision is not None else metadata.token_ids)
@@ -3444,6 +3540,10 @@ class PreparedDecoder:
                 selection = (torch.full((metadata.positions.numel(), 512), -1,
                                        dtype=torch.int32, device=embedding.device), None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
+                if lora_runtime is not None:
+                    lora_ctx = lora_runtime.prepare_step(
+                        metadata.lora_adapters, metadata.lora_scales, metadata.requests, metadata.positions >= 0,
+                    )
             if aux_inputs is not None and index in self.aux_layers:
                 aux_inputs[self.aux_layers.index(index)] = incoming[0]
             engram_projected = None
@@ -3476,6 +3576,8 @@ class PreparedDecoder:
                 layer_kw["shard_inputs"] = shard_inputs
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
+            if lora_ctx is not None:
+                layer_kw["lora_ctx"] = lora_ctx
             layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
                 boundary=boundary, window_cache=None if staging is None else staging[index],

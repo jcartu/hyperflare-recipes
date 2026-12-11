@@ -7,6 +7,11 @@
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
+[ ] Qualify DeepSeek V4.1 LoRA with compiled prefill/decode and native serving
+    on TP3, TP4, and TP6. Compare resident and tiered adapter outputs with a
+    checkpoint reference, including zero-scale requests, padded attention
+    groups and adapter eviction, and measure throughput against the base core.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently
@@ -514,3 +519,12 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Re-export and serve the Qwen multi-LoRA bank after commit `f2fd74ff`
+    (compile-worker serialization) and the PR `#244` FP32 scaling / vectorized
+    expand-add updates. At TP1, verify adapter selection and host-RAM reloads
+    with two device slots, then compare prompt and generated token IDs with a
+    resident-bank control (prior SM120 `bd800523` run measured `0/10`
+    cross-export sequence parity). Record TP2/TP4, mixed prefill, MTP and
+    DFlash2 separately; a successful transfer does not establish prediction
+    parity.

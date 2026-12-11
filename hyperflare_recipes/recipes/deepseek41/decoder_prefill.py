@@ -36,7 +36,8 @@ class PreparedDecoderSuffix:
         self.window = window
         self.metadata = Metadata.allocate(window, 1, metadata.page_table.shape[1], metadata.positions.device,
                                           samples=metadata.sample_indices.numel(),
-                                          steering=getattr(metadata, "steering_scale", None) is not None)
+                                          steering=getattr(metadata, "steering_scale", None) is not None,
+                                          lora=getattr(metadata, "lora_adapters", None) is not None)
         self.replay_start = torch.zeros_like(metadata.starts)
 
     def functional(self):
@@ -44,6 +45,8 @@ class PreparedDecoderSuffix:
         return self
 
     def begin(self, source):
+        if source.starts.numel() != 1:
+            raise ValueError("decoder suffix packing requires a single-request source metadata")
         offsets = torch.arange(self.window, device=source.positions.device)
         count = source.lengths[0].long()
         kept = count.clamp(max=self.window)
@@ -69,6 +72,12 @@ class PreparedDecoderSuffix:
                 None
                 if getattr(source, "steering_scale", None) is None
                 else torch.where(live[:, None], source.steering_scale[indices], 0.0)
+            ),
+            lora_adapters=(
+                None if getattr(source, "lora_adapters", None) is None else source.lora_adapters[:1]
+            ),
+            lora_scales=(
+                None if getattr(source, "lora_scales", None) is None else source.lora_scales[:1]
             ),
         )
         return DecoderSuffix(metadata, indices, live, torch.where(skipped > 0, starts, 0))

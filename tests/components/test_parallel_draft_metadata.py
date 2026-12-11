@@ -38,6 +38,7 @@ def test_proposal_metadata_and_rng_use_runtime_rows_without_retaining_destinatio
     inputs = SimpleNamespace(row_slot_ids=torch.tensor([2, 0], dtype=torch.int32),
         query_lengths=torch.tensor([3, 1], dtype=torch.int32), request_state_rows=torch.tensor([[1], [2], [3]]),
         page_tables=torch.tensor([[0], [1], [2]], dtype=torch.int32), live_rows=torch.tensor([2], dtype=torch.int32))
+    inputs.lora_adapters, inputs.lora_scales = torch.tensor([2., 1.]), torch.tensor([.5, 1.])
     owner = SimpleNamespace(requests=requests, inputs=inputs, block_size=3, logit_offset=1,
         weights=SimpleNamespace(config=SimpleNamespace(draft=SimpleNamespace(noise_token=7))),
         generation=torch.tensor([4, 5, 0]), offset=torch.tensor([40, 50, 60]))
@@ -64,6 +65,7 @@ def test_proposal_metadata_and_rng_use_runtime_rows_without_retaining_destinatio
         setattr(operation, name, None)
     probabilities = torch.empty(2, 2, 8)
     first = operation.propose(probabilities=probabilities)
+    assert observed_metadata[0].lora_adapters is None and observed_metadata[0].lora_scales is None
     assert first.candidates.tolist() == [[3, 6, 5], [1, 0, 0]]
     assert first.valid.tolist() == [[True, True], [False, False]]
     assert first.before.tolist() == [9, 3]
@@ -96,6 +98,7 @@ def test_verification_passes_local_metadata_through_commit_and_preserves_inactiv
     inputs = SimpleNamespace(row_slot_ids=torch.tensor([2, 0]), query_lengths=torch.tensor([3, 1]),
         request_state_rows=torch.tensor([[1], [2], [3]]), page_tables=torch.tensor([[0], [1], [2]]),
         live_rows=torch.tensor([2], dtype=torch.int32))
+    inputs.lora_adapters, inputs.lora_scales = torch.tensor([2., 1.]), torch.tensor([.5, 1.])
     hidden = torch.arange(12).view(6, 2).float()
     pool = SimpleNamespace(last_hidden=torch.full((4, 2), -3.))
     calls = []
@@ -149,6 +152,7 @@ def test_verification_passes_local_metadata_through_commit_and_preserves_inactiv
     assert actual_acceptance is acceptance and actual_commit is committed
     assert [kind for kind, _ in calls] == ["decode", "commit", "context"]
     assert all(value is metadata for _, value in calls)
+    assert metadata.lora_adapters.tolist() == [2., 1.] and metadata.lora_scales.tolist() == [.5, 1.]
     assert metadata.starts.tolist() == [9, 3] and metadata.lengths.tolist() == [3, 0]
     assert metadata.token_ids.tolist() == [3, 6, 5, 0]
     assert torch.equal(pool.last_hidden[3], hidden[1])

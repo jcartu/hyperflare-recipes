@@ -237,6 +237,7 @@ def create_prefill_dma_all_reduce_runtime(
     ipc=None,
     element_bytes=2,
     async_transfer_enabled: bool = False,
+    dma_factory=None,
 ):
     """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
 
@@ -246,14 +247,11 @@ def create_prefill_dma_all_reduce_runtime(
     """
     if async_transfer_enabled:
         return None
-    return create_dma_all_reduce_runtime(
-        group,
-        device,
-        max_tokens=max_tokens,
-        hidden_size=hidden_size,
-        ipc=ipc,
-        element_bytes=element_bytes,
-    )
+    factory = create_dma_all_reduce_runtime if dma_factory is None else dma_factory
+    kwargs = {"max_tokens": max_tokens, "hidden_size": hidden_size, "ipc": ipc}
+    if element_bytes != 2:
+        kwargs["element_bytes"] = element_bytes
+    return factory(group, device, **kwargs)
 
 
 def packed_broadcast_layout(fields):

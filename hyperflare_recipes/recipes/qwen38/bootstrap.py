@@ -81,7 +81,9 @@ from ignition.progress import phase
 from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
+from hyperflare_recipes.components.lora import LoRARuntime
 from .decoder import (
+    qwen38_lora_sites,
     _PIPELINED_PREFILL_MIN_TOKENS,
     DecoderScratch,
     ModelWeights,
@@ -178,6 +180,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def lora_adapters(self) -> tuple[str, ...]:
+        return self.parameters.lora.adapters
+
+    @property
+    def lora_device_slots(self) -> int:
+        return self.parameters.lora.device_slots
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -248,6 +258,12 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None and self.shard_hyperconnections:
             raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
+        if self.lora_adapters and self.shard_hyperconnections:
+            raise ValueError("--lora cannot accompany --shard-hyperconnections")
+        if self.lora_adapters and self.lora_device_slots > 0:
+            from hyperflare_recipes.lora_parameters import validate_device_slots
+
+            validate_device_slots(self.lora_device_slots, len(self.lora_adapters), self.max_active)
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -380,7 +396,16 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None):
+def _lora_identity_fields(config, bank_sha256):
+    if bank_sha256 is None:
+        return {}
+    lora = config.parameters.lora
+    return {"lora_bank_sha256": bank_sha256, "lora_device_slots": lora.effective_device_slots(),
+            "lora_tiered": lora.tiered}
+
+
+def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
+              lora_bank_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -392,6 +417,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
+    value.update(_lora_identity_fields(config, lora_bank_sha256))
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -604,7 +630,7 @@ def _collective_runtimes(
             max_tokens=config.prefill_chunk_size,
             hidden_size=reduction_width,
             ipc=ipc,
-            async_transfer_enabled=config.tiered_moe_offload.enabled,
+            async_transfer_enabled=config.parameters.lora.tiered or config.tiered_moe_offload.enabled,
         )
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
         else None
@@ -705,173 +731,212 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         rank=shard.rank, world_size=shard.world_size,
         lcm_shards=lcm_shards,
     )
-    spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
-    include_replicated_row_shard = (
-        not config.shard_hyperconnections
-        and config.stream_overlap
-        and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
-        and not spans_hosts
-    )
-    has_mtp = config.mtp and config.speculative_method == "mtp"
-    has_dflash = config.mtp and config.speculative_method == "dflash2"
-    target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
-    mtp_weights = None
-    draft_config = draft_weights = draft_head = draft_embedding = None
-    with transient_storage_context(core_storage):
-        weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
-            shard_hyperconnections=config.shard_hyperconnections,
-            force_moe_decode_a16=config.force_moe_decode_a16,
-            expert_scale_compression=config.expert_scale_compression,
-            tiered_packer=tiered.packer,
-            include_replicated_row_shard=include_replicated_row_shard,
-            steering_sidecar=config.steering_sidecar,
-            online_mxfp8=target_online_mxfp8,
-            target_head_quantization=config.target_head_quantization)
-        if config.target_head_quantization is not None and (
-            not isinstance(weights.target_lm_head, torch.Tensor)
-            or weights.target_lm_head.dtype != torch.bfloat16
-        ):
-            raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
-        if has_mtp:
-            from .mtp_weights import MTPWeights
-
-            mtp_weights = MTPWeights.load(manifest, device,
-                embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
-                lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
-                shard_hyperconnections=config.shard_hyperconnections,
-                expert_quantization=config.mtp_expert_quantization)
-        if has_dflash and config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
-
-            head = weights.target_lm_head
-            if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
-                raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
-            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](head)
-            del head
-        if (
-            (config.target_head_quantization is not None or target_online_mxfp8)
-            and weights.lm_head is None
-            and weights.tree.lm_head.weight.dtype == torch.bfloat16
-        ):
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
-
-            bf16_head = weights.tree.lm_head.weight
-            bf16_head_bytes = bf16_head.nbytes
-            reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
-            target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
-            if has_dflash and draft_head is None and config.target_head_quantization is None:
-                draft_head = target_head
-            if mtp_weights is not None:
-                # Release the transient BF16 head before deleting it; classic MTP drafts
-                # through its NVFP4 draft_head, and clearing lm_head keeps each MXFP8
-                # target-head leaf declared once under weights.lm_head.
-                mtp_weights = replace(mtp_weights, lm_head=None)
-            scale_mma = getattr(target_head.weight, "scale_mma", None)
-            # draft_head (if pre-allocated above) is outside ModelWeights.load's accounting,
-            # so add target_head's MXFP8 footprint unconditionally when replacing BF16 lm_head.
-            target_head_bytes = (
-                target_head.weight.values.nbytes
-                + target_head.weight.scale_rows.nbytes
-                + (0 if scale_mma is None else scale_mma.nbytes)
-            )
-            weights.tree.lm_head.weight = torch.nn.Parameter(
-                torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
-            )
-            del bf16_head
-            delta_bytes = target_head_bytes - bf16_head_bytes
-            weights = replace(
-                weights,
-                lm_head=target_head,
-                allocated_bytes=max(0, weights.allocated_bytes + delta_bytes),
-            )
-    tiered.bind_weights(weights, device=device, core_storage=core_storage)
-    has_steering = getattr(weights, "steering", None) is not None
-    steering_hex = weights.steering.sha256.hex() if has_steering else None
-    if torch.cuda.get_device_properties(device).is_integrated:
-        from ignition.preparation.host_memory import release_page_cache
-
-        release_page_cache(manifest.shard_paths)
-    if has_dflash:
-        from .draft_config import load as load_draft_config
-        from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
-        from hyperflare_recipes.components.dflash2_weights import DraftWeights
-
-        spec = draft_spec(g)
-        draft_snapshot = resolve_draft_snapshot(
-            config.draft_snapshot,
-            repository=spec.repository,
-            revision=spec.revision,
-            rank=rank,
-            hosts=config.hosts,
+    lora_runtime = None
+    table = None
+    session = None
+    try:
+        spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
+        include_replicated_row_shard = (
+            not config.shard_hyperconnections
+            and not config.lora_adapters
+            and not config.tiered_moe_offload.enabled
+            and config.stream_overlap
+            and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
+            and not spans_hosts
         )
-        draft_config = load_draft_config(draft_snapshot, geometry=g)
-        draft_config.validate_context(config.context)
+        target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
+        has_mtp = config.mtp and config.speculative_method == "mtp"
+        has_dflash = config.mtp and config.speculative_method == "dflash2"
+        mtp_weights = None
+        draft_config = draft_weights = draft_head = draft_embedding = None
         with transient_storage_context(core_storage):
-            draft_weights = DraftWeights.load(draft_snapshot, draft_config, device, shard,
-                                              progress=progress, online_mxfp8=config.online_mxfp8)
-        from .dflash import draft_embedding as rank_draft_embedding
+            weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
+                shard_hyperconnections=config.shard_hyperconnections,
+                force_moe_decode_a16=config.force_moe_decode_a16,
+                expert_scale_compression=config.expert_scale_compression,
+                tiered_packer=tiered.packer,
+                include_replicated_row_shard=include_replicated_row_shard,
+                steering_sidecar=config.steering_sidecar,
+                online_mxfp8=target_online_mxfp8,
+                target_head_quantization=config.target_head_quantization)
+            if config.target_head_quantization is not None and (
+                not isinstance(weights.target_lm_head, torch.Tensor)
+                or weights.target_lm_head.dtype != torch.bfloat16
+            ):
+                raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
+            if has_mtp:
+                from .mtp_weights import MTPWeights
 
-        draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
-    host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
-    table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
-    active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
-    from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
+                mtp_weights = MTPWeights.load(manifest, device,
+                    embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
+                    lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
+                    shard_hyperconnections=config.shard_hyperconnections,
+                    expert_quantization=config.mtp_expert_quantization)
+            if has_dflash and config.draft_head_quantization is not None:
+                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 
-    dflash_vocabulary_top_k = bounded_vocabulary_top_k(active_recipe.sampling_defaults) if has_dflash else None
-    if config.mtp:
-        sample_rows = (
-            max((b * w for b, w, _ in config.speculative_round_shapes), default=config.request_capacity)
-            if has_dflash
-            else max((p for _, _, p in config.speculative_round_shapes), default=config.request_capacity)
+                head = weights.target_lm_head
+                if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+                    raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
+                converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
+                draft_head = converters[config.draft_head_quantization](head)
+                del head
+            if (
+                (config.target_head_quantization is not None or target_online_mxfp8)
+                and weights.lm_head is None
+                and weights.tree.lm_head.weight.dtype == torch.bfloat16
+            ):
+                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+
+                bf16_head = weights.tree.lm_head.weight
+                bf16_head_bytes = bf16_head.nbytes
+                reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
+                target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
+                if has_dflash and draft_head is None and config.target_head_quantization is None:
+                    draft_head = target_head
+                if mtp_weights is not None:
+                    # MTP keeps its NVFP4 proposal head, not the transient BF16 target.
+                    mtp_weights = replace(mtp_weights, lm_head=None)
+                scale_mma = getattr(target_head.weight, "scale_mma", None)
+                # ModelWeights.load accounts for the BF16 head, not a separately converted draft head.
+                target_head_bytes = (
+                    target_head.weight.values.nbytes
+                    + target_head.weight.scale_rows.nbytes
+                    + (0 if scale_mma is None else scale_mma.nbytes)
+                )
+                weights.tree.lm_head.weight = torch.nn.Parameter(
+                    torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
+                )
+                del bf16_head
+                delta_bytes = target_head_bytes - bf16_head_bytes
+                weights = replace(
+                    weights,
+                    lm_head=target_head,
+                    allocated_bytes=max(0, weights.allocated_bytes + delta_bytes),
+                )
+        tiered.bind_weights(weights, device=device, core_storage=core_storage)
+        has_steering = getattr(weights, "steering", None) is not None
+        steering_hex = weights.steering.sha256.hex() if has_steering else None
+        coordinator = None
+        if config.lora_adapters:
+            coordinator = CollectivePreparation(group) if group is not None else None
+            lora_max_tokens = max(
+                config.token_capacity,
+                config.prefill_chunk_size,
+                *(b * w + p for _, b, w, p in config.mixed_shapes),
+                *(b * w for b, w, _ in config.speculative_round_shapes),
+                *(p for _, _, p in config.speculative_round_shapes),
+            )
+            lora_bank = config.parameters.lora.load_bank(
+                qwen38_lora_sites(g, shard), shard=shard, coordinator=coordinator,
+            )
+            lora_runtime = LoRARuntime(
+                lora_bank,
+                device=device,
+                device_slots=config.lora_device_slots,
+                max_tokens=lora_max_tokens,
+                max_batch_adapters=config.max_active,
+                kernel_cache=config.kernel_cache,
+                core_storage=core_storage,
+                rank=shard.rank,
+                world_size=shard.world_size,
+            )
+            del lora_bank
+            weights = replace(weights, lora=lora_runtime)
+        has_lora = lora_runtime is not None
+        lora_hex = lora_runtime.bank_sha256 if has_lora else None
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+
+            release_page_cache(manifest.shard_paths)
+        if has_dflash:
+            from .draft_config import load as load_draft_config
+            from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+            from hyperflare_recipes.components.dflash2_weights import DraftWeights
+            from .dflash import draft_embedding as rank_draft_embedding
+
+            spec = draft_spec(g)
+            draft_snapshot = resolve_draft_snapshot(
+                config.draft_snapshot,
+                repository=spec.repository,
+                revision=spec.revision,
+                rank=rank,
+                hosts=config.hosts,
+            )
+            draft_config = load_draft_config(draft_snapshot, geometry=g)
+            draft_config.validate_context(config.context)
+            with transient_storage_context(core_storage):
+                draft_weights = DraftWeights.load(draft_snapshot, draft_config, device, shard,
+                                                  progress=progress, online_mxfp8=config.online_mxfp8)
+            draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
+        host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
+        table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
+        active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
+        from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
+
+        dflash_vocabulary_top_k = bounded_vocabulary_top_k(active_recipe.sampling_defaults) if has_dflash else None
+        if config.mtp:
+            sample_rows = (
+                max((b * w for b, w, _ in config.speculative_round_shapes), default=config.request_capacity)
+                if has_dflash
+                else max((p for _, _, p in config.speculative_round_shapes), default=config.request_capacity)
+            )
+        else:
+            sample_rows = config.request_capacity
+        sample_rows += bool(config.mixed_shapes)
+        if coordinator is None and group is not None:
+            coordinator = CollectivePreparation(group)
+        ipc = None if core_storage is None else core_storage.peer_storage
+        (
+            collective,
+            prefill_collective,
+            vocabulary_collective,
+            hidden_gather_collective,
+            result_collective,
+            shortlist_gather_collective,
+            target_topk_gather_collective,
+            logprob_gather_collective,
+            qsa_decode_gather_collective,
+            qsa_prefill_gather_collective,
+        ) = _collective_runtimes(
+            config,
+            group,
+            device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            geometry=g,
+            sample_rows=sample_rows,
+            draft_config=draft_config,
+            dflash_vocabulary_top_k=dflash_vocabulary_top_k,
         )
-    else:
-        sample_rows = config.request_capacity
-    sample_rows += bool(config.mixed_shapes)
-    coordinator = CollectivePreparation(group) if group is not None else None
-    ipc = None if core_storage is None else core_storage.peer_storage
-    (
-        collective,
-        prefill_collective,
-        vocabulary_collective,
-        hidden_gather_collective,
-        result_collective,
-        shortlist_gather_collective,
-        target_topk_gather_collective,
-        logprob_gather_collective,
-        qsa_decode_gather_collective,
-        qsa_prefill_gather_collective,
-    ) = _collective_runtimes(
-        config,
-        group,
-        device,
-        coordinator=coordinator,
-        core_storage=core_storage,
-        geometry=g,
-        sample_rows=sample_rows,
-        draft_config=draft_config,
-        dflash_vocabulary_top_k=dflash_vocabulary_top_k,
-    )
-    collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
-    session = preparation_session(
-        compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
-        native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-        device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
-        namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
-                   "shard_hyperconnections": config.shard_hyperconnections,
-                   "force_moe_decode_a16": config.force_moe_decode_a16,
-                   "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
-                   **({"online_mxfp8_scope": config.online_mxfp8_scope}
-                      if config.online_mxfp8_scope != "all" else {}),
-                   **({"expert_scale_compression": config.expert_scale_compression}
-                      if config.expert_scale_compression is not None else {}),
-                   **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
-                   **({} if config.target_head_quantization is None else {
-                       "target_head_quantization": config.target_head_quantization})},
-        forward_namespace=tiered.identity_fields(),
-        headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
-    session.__enter__()
+        collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
+        session = preparation_session(
+            compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
+            native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+            device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
+            namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
+                       "shard_hyperconnections": config.shard_hyperconnections,
+                       "force_moe_decode_a16": config.force_moe_decode_a16,
+                       "speculative_method": config.speculative_method,
+                       "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                       **({"online_mxfp8_scope": config.online_mxfp8_scope}
+                          if config.online_mxfp8_scope != "all" else {}),
+                       **({"expert_scale_compression": config.expert_scale_compression}
+                          if config.expert_scale_compression is not None else {}),
+                       **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
+                       **({} if config.target_head_quantization is None else {
+                           "target_head_quantization": config.target_head_quantization})},
+            forward_namespace={**tiered.identity_fields(), **_lora_identity_fields(config, lora_hex)},
+            headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+        session.__enter__()
+    except BaseException:
+        for resource in (session, table, lora_runtime, tiered):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    pass
+        raise
     graphs = {}
     try:
         with phase(progress, "Allocate model state"):
@@ -896,7 +961,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering)
+            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering, lora=has_lora)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
@@ -936,6 +1001,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             tiered.register_buffers(buffers)
+            if lora_runtime is not None:
+                lora_runtime.register_buffers(buffers)
             functions, signatures, decoders, owners = {}, {}, [], []
             speculation = None
             if config.mtp:
@@ -1140,7 +1207,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
-                        snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+                        snapshot_fields = tuple(
+                            f for f in forward_fields if f not in ("steering_scales", "lora_adapters", "lora_scales")
+                        )
                         fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))
@@ -1217,6 +1286,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),
         )
+        if lora_runtime is not None:
+            lora_export = lora_runtime.export_kwargs(
+                stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+                serving_graph_names=tuple(graphs.keys()),
+            )
+            tiered_export = LoRARuntime.merge_export_kwargs(tiered_export, lora_export)
         session.freeze()
         free, total = device_memory_info(device)
         memory = {"weights_bytes": weights.allocated_bytes, "ngram_request_bytes": table.mailbox.host_view.nbytes,
@@ -1257,12 +1332,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         buffers["request_pending_token"] = requests.pending_token
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
-            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex),
+            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex, lora_bank_sha256=lora_hex),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering, lora_adapters=0 if lora_runtime is None else lora_runtime.num_adapters),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if (
@@ -1280,7 +1355,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 speculative_fixed_width=config.speculative_fixed_width)
         resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
-            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
+            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, lora_runtime, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
@@ -1301,19 +1376,32 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
-                                *tiered.zero_ranges()),
+                                *tiered.zero_ranges(),
+                                *(() if lora_runtime is None else lora_runtime.zero_ranges())),
             export_events=table.events(), core_data=table if rank == 0 else None,
             resources=resources, server_config=server_config, memory_report=memory, session=session,
             close_resources=(table, *((scoring,) if scoring is not None else ()),
+                             *((lora_runtime,) if lora_runtime is not None else ()),
                              *tiered.close_resources(),
                              *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
     except BaseException:
-        torch.cuda.synchronize(device)
-        for graph in graphs.values():
-            graph.reset()
-        tiered.close()
-        session.close()
-        table.close()
+        try:
+            try:
+                torch.cuda.synchronize(device)
+            except Exception:
+                pass
+            for graph in graphs.values():
+                try:
+                    graph.reset()
+                except Exception:
+                    pass
+        finally:
+            for resource in (lora_runtime, tiered, session, table):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:
+                        pass
         raise

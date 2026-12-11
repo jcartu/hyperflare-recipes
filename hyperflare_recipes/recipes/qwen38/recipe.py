@@ -33,6 +33,7 @@ from ignition.parameters import (
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
+from hyperflare_recipes.lora_parameters import LoRAParameters, validate_device_slots
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
@@ -160,6 +161,7 @@ class Qwen38Parameters(RecipeParameters):
         help="store the target vocabulary head as MXFP8 while loading instead of BF16",
         status_label=lambda v: f"target head {v.upper()}" if v else None,
     )
+    lora: LoRAParameters = LoRAParameters()
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -197,6 +199,15 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.lora.enabled and self.shard_hyperconnections:
+            raise UsageError("--lora cannot accompany --shard-hyperconnections")
+        if self.lora.enabled and self.lora.device_slots > 0:
+            validate_device_slots(
+                self.lora.device_slots,
+                len(self.lora.adapters),
+                self.max_concurrency,
+                error_cls=UsageError,
+            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():

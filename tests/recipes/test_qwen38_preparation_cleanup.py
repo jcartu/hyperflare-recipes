@@ -4,6 +4,7 @@
 """CPU allocation-routing and exception ownership checks for Qwen preparation."""
 
 import contextlib
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,7 +42,7 @@ class Routing:
         storage._allocator = self.pool()
         storage._preparation_pools = set()
         storage._retention_scope = False
-        storage._context_tokens = []
+        storage._enter_stacks = []
         storage._persistent_arena = None
         storage._persistent_model_owned = False
         storage.numeric_storage = contextlib.nullcontext()
@@ -108,6 +109,34 @@ def test_weight_load_failure_closes_routing_with_exception_retained(monkeypatch,
 
     monkeypatch.setattr(bootstrap.ModelWeights, "load", load)
     assert_failure_closes_routing(routing, failure)
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_unified_expert_offload_omits_row_shard_replica(monkeypatch, tmp_path, world_size):
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    cfg = bootstrap.PreparationConfig(devices=tuple(range(world_size)))
+    params = replace(cfg.parameters, prefill_chunk=4096, stream_overlap=replace(cfg.parameters.stream_overlap, enabled=True))
+    offload = replace(params.tiered_moe_offload, enabled=True)
+    variants = offload.unified_export_variants(SimpleNamespace(lcm_shards=None), kernel_cache=tmp_path, staging_dir=tmp_path)
+
+    class WeightRequest(Exception):
+        pass
+
+    def load(*args, include_replicated_row_shard, **kwargs):
+        raise WeightRequest(include_replicated_row_shard)
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", load)
+    monkeypatch.setattr(TieredMoeAttachment, "configure", lambda p, **kw: SimpleNamespace(
+        packer=object() if p.enabled else None, close=lambda: None,
+    ))
+    requests = {}
+    for variant in variants:
+        config = replace(cfg, parameters=replace(params, tiered_moe_offload=variant.group))
+        with pytest.raises(WeightRequest) as request:
+            bootstrap.prepare_model(tmp_path, config, group=object())
+        requests[variant.label], = request.value.args
+    assert requests == {"resident": True, "offload": False}
 
 
 def test_construction_failure_closes_routing_after_owner_cleanup(monkeypatch, routing):

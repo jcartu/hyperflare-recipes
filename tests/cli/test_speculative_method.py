@@ -25,6 +25,56 @@ def selected(*flags, model="qwen3.8-flash", configuration=None):
     return preparation.resolve_parameters(resolve(model), args, configuration).speculation
 
 
+@pytest.fixture
+def deepseek_lora_flags(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    flags = []
+    for i in (1, 2):
+        path = tmp_path / str(i)
+        path.mkdir()
+        (path / "adapter_config.json").write_text('{"r": 1}')
+        save_file({"layers.0.self_attn.q_a_proj.lora_A.weight": torch.ones(1, 5120),
+                   "layers.0.self_attn.q_a_proj.lora_B.weight": torch.full((1280, 1), float(i))},
+                  path / "adapter_model.safetensors")
+        flags.extend(("--lora", str(path)))
+    return flags
+
+
+@pytest.mark.parametrize("flag", ["--row-shard-prefill", "--row-shard-attention"])
+def test_deepseek_lora_rejects_row_sharding_before_placement(deepseek_lora_flags, flag):
+    with pytest.raises(UsageError, match="--lora cannot accompany"):
+        selected(*deepseek_lora_flags, flag, model="deepseek-v4.1-flash")
+
+
+def test_deepseek_lora_slot_and_device_admission(deepseek_lora_flags):
+    model = resolve("deepseek-v4.1-flash")
+    def parameters(concurrency, slots):
+        args = parse_args(["export", model.checkpoint.alias, *deepseek_lora_flags,
+                           "--max-concurrency", str(concurrency), "--lora-device-slots", str(slots)], recipes=recipes())
+        return preparation.resolve_parameters(model, args)
+
+    with pytest.raises(UsageError, match="--lora-device-slots"):
+        parameters(2, 1)
+    assert parameters(1, 1).lora.tiered
+    assert not parameters(4, 2).lora.tiered
+    params = parameters(4, 0)
+    gpu = planning.Gpu(0, "B300", "GPU-test", 288 << 30, 280 << 30, (10, 3))
+    with pytest.raises(UsageError, match="SM103 does not support --lora"):
+        planning.plan(model.recipe, model.checkpoint, (gpu,), selected=(0,), parameters=params)
+
+
+@pytest.mark.parametrize("flags", [
+    [], ["--speculative-method", "dspark"],
+    ["--speculative-method", "dfly2", "--mtp-draft-tokens", "5", "--vocabulary-parallel-sampling"],
+])
+def test_deepseek_lora_preserves_speculation_selection(deepseek_lora_flags, flags):
+    base = selected(*flags, model="deepseek-v4.1-flash")
+    assert base.draft_tokens > 0
+    assert selected(*deepseek_lora_flags, *flags, model="deepseek-v4.1-flash") == base
+
+
 def test_flash_default_mtp_and_explicit_dflash_preserve_requested_capacities():
     default = selected()
     assert default.method == "mtp" and default.draft_tokens == 5

@@ -9,6 +9,7 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.lora import bind_lora_contract
 from hyperflare_recipes.components.steering import bind_steering_contract
 
 VOCABULARY = 129280
@@ -41,7 +42,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False):
+            regions=(), steering=False, lora_adapters=0):
     regions = list(regions)
     for name, tensor in pool.pages.items():
         layer = int(name.split(".")[0].removeprefix("layer"))
@@ -51,6 +52,8 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             tokens_per_record=ratio))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
+    if lora_adapters > 0:
+        core_parameters = (*core_parameters, *bind_lora_contract(inputs, num_adapters=lora_adapters))
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

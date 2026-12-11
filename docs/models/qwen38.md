@@ -95,6 +95,51 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   export/serving re-verification and remaining targets (`qwen4-35b-a3b`, classic
   MTP, `--prompt-logprobs`, SM120/SM103) are tracked in
   [docs/TODO.txt](../TODO.txt).
+- **Multi-LoRA serving (`--lora`, `--lora-device-slots`):** Opt-in repeatable
+  `--lora PATH` bundles one or more PEFT adapter directories
+  (`adapter_config.json` + `adapter_model.safetensors`, heterogeneous ranks
+  padded to multiples of 16) targeting full-attention `q/k/v/o_proj` and
+  shared-expert `gate/up/down_proj`. Exposes per-request `CoreParameter`s
+  `lora_adapter` (`[0, N]`, default `0.0` = base weights) and `lora_scale`
+  (`[0, 2]`, default `1.0`), giving native Helios `PrefixHistory` prefix-cache
+  isolation per `(lora_adapter, lora_scale)` via Helios `PrefixHistory`
+  parameter isolation.
+  Planning pins the config and weights digests in selector order. Each rank
+  verifies the bytes it loaded against the plan before publishing. Combining
+  deployments requires the same ordered membership. Moving identical files or
+  changing tensor-parallel width does not change membership. A bank without
+  recorded member digests cannot be combined with one that declares them.
+  Membership does not identify base weights.
+  A device slot count of zero or at least the bank size keeps every adapter
+  resident. Tiering requires `--max-concurrency <= --lora-device-slots` and
+  fewer device slots than adapters, so concurrency must be below the bank size.
+  Helios enforces the serving host-pool budget. The recipe rounds the bank's
+  byte ceiling up to a 2 MiB allocation boundary; only complete slabs count
+  as slots, up to the number of adapters. Enabling `--lora` is
+  incompatible with `--shard-hyperconnections` and disables replicated
+  row-shard weights, row-sharded prefill,
+  staged per-layer compilation, `ConcurrentSharedExpert`, and fused
+  `PreparedFusedSwiGLUDown` when `shared_expert.down_proj` is targeted; when
+  `--lora` is omitted, no LoRA parameters, buffers, or operations are emitted.
+  On a single host, tensor-parallel prefill uses the ordinary PCIe reduction
+  when adapters or routed experts use asynchronous transfers. Helios cannot
+  load a core that combines these channels with copy-engine peer transfers.
+  Expert offload also omits the weight replicas used only by row-sharded prefill.
+  A fully resident bank without expert offload keeps the copy-engine prefill
+  path for eligible chunk sizes.
+  The core identity and compiled-forward cache distinguish the adapter weights
+  and effective VRAM slot count. Equivalent all-resident slot settings share
+  the same identity. On SM120 at commit `bd800523` (Flare v0.7.2, with the
+  [Qwen preparation fix](https://github.com/local-inference-lab/hyperflare-recipes/pull/202)),
+  Qwen4-35B-A3B served at TP1 with four adapters, two device slots and a
+  128 MiB host budget (plus a `--pool-ram 0` disk-only transfer check). That
+  run qualified the transfer path only; cross-export generated-sequence parity
+  was measured at `0/10` matching sequences and predates commit `f2fd74ff`
+  (compile-worker serialization) and the FP32 adapter-scaling / vectorized
+  expand-add updates in PR `#244`. Re-qualifying TP1 host-RAM reloads and
+  resident-vs-tiered prediction parity after `f2fd74ff`, alongside TP2/TP4
+  LoRA serving, mixed prefill, MTP and DFlash2, remains open in
+  [the qualification checklist](../TODO.txt).
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`

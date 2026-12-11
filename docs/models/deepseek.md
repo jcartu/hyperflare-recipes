@@ -71,6 +71,41 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--lora PATH` (repeatable): loads PEFT adapters for `self_attn.q_a_proj`,
+    `kv_a_proj_with_mqa`, `q_b_proj`, `o_proj`, and
+    `mlp.shared_experts.{gate,up,down}_proj`. The `o_proj` delta maps the
+    flattened, inverse-rotated attention heads to hidden states; it does not
+    adapt either factor of the grouped base projection individually. Routed
+    expert adapters, row-sharded prefill/attention, and reference SM103
+    preparation are not supported with `--lora`.
+    Shared `MIXED` batch preparation rejects LoRA inputs rather than discarding their submission-row selectors.
+    With DSpark or DFly2, the selected adapter and scale apply to target
+    verification, not to draft projections. Proposals still use context from
+    the adapted target. Draft acceptance rates and native speculative output
+    parity with these adapters have not been qualified.
+    The parent plan pins ordered adapter content digests before starting tensor-parallel
+    ranks. Each rank checks the bytes it loaded against that plan. Combining deployments
+    requires the same members in selector order, independent of tensor-parallel width and paths.
+    A change in bank membership does not by itself prevent base-weight reuse.
+    Adapter files contain complete A/B pairs at checkpoint widths. The 32,768
+    `q_b_proj` outputs and `o_proj` inputs follow the base weights' eight
+    groups of 4,096 features. TP3 allocates three groups per rank (one padding
+    group on rank 2); TP6 allocates two per rank (ranks 4 and 5 own only
+    padding). Preparation zeros the corresponding B rows or A columns, not
+    the replicated factor. Shared-expert width 2,304 divides without padding.
+  - `--lora-device-slots N`: zero or sufficient slots keep the bank resident.
+    A smaller positive capacity must fit `min(max_concurrency, adapter_count)`
+    and uses demand transfers. The recipe issues no advisory adapter prefetch.
+    On a single host, tiered adapters use PCIe all-reduce for prefill because
+    Helios cannot combine peer DMA copy nodes with adapter transfer channels.
+    Resident adapters retain DMA eligibility; cross-host ranks retain RoCE.
+    The effective slot count distinguishes core and compiled-forward identities.
+    LoRA execution disables concurrent query projection, fused query RoPE,
+    fused inverse-RoPE MXFP8 `W_O` prefill epilogue, fused SwiGLU/down
+    projection, shared-expert overlap, and pipelined FFN per layer and
+    targeted site (LoRA-free layers retain those fast paths).
+    Adapter packing has CPU coverage; native serving parity and the throughput
+    cost of these execution choices are unqualified.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

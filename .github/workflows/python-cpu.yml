@@ -175,7 +175,35 @@ jobs:
             --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
             --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
             -q -ra
-      - name: Run component contract tests
+      - name: Resolve the engine revision for signed-core fixtures
+        id: engine-fixtures
+        run: |
+          override="$RUNNER_TEMP/depends-on-src/NVIDIA__hyperflare-inference"
+          if [[ -d "$override" ]]; then
+            echo "root=$override" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "root=$GITHUB_WORKSPACE/.ci/engine-fixtures" >> "$GITHUB_OUTPUT"
+          .venv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+          from importlib.metadata import distribution
+          import json, re
+          origin = json.loads(distribution("ignition").read_text("direct_url.json"))
+          revision = origin["vcs_info"]["commit_id"]
+          if not re.fullmatch(r"[0-9a-f]{40}", revision):
+              raise ValueError("the installed ignition source must name an exact Git revision")
+          print(f"revision={revision}")
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ steps.engine-fixtures.outputs.revision != '' }}
+        with:
+          repository: NVIDIA/hyperflare-inference
+          ref: ${{ steps.engine-fixtures.outputs.revision }}
+          path: .ci/engine-fixtures
+          persist-credentials: false
+          sparse-checkout: |
+            helios/tests
+            tests/preparation
+      - name: Run CPU component contract tests
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -187,6 +215,21 @@ jobs:
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py
+      - name: Run tiered LoRA and engine-fixture CPU tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          FLARE_TEST_ENGINE_ROOT: ${{ steps.engine-fixtures.outputs.root }}
+        run: |
+          test -f "$FLARE_TEST_ENGINE_ROOT/tests/preparation/payload_fixture.py"
+          .venv/bin/python -m pytest -q -ra \
+            tests/components/test_lora.py \
+            tests/recipes/test_deepseek41_lora.py \
+            tests/components/test_packed_and_mixed_batch.py::test_lora_submission_rows_reject_incomplete_inputs_without_mutation \
+            tests/components/test_packed_and_mixed_batch.py::test_mixed_batches_refuse_adapter_rows_rather_than_losing_selectors \
+            tests/recipes/test_qwen38_roce_sharded_qsa.py::test_single_host_prefill_transport \
+            tests/recipes/test_qwen38_roce_sharded_qsa.py::test_tiered_lora_keeps_single_rank_and_roce_prefill \
+            tests/recipes/test_qwen38_preparation_cleanup.py::test_unified_expert_offload_omits_row_shard_replica
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

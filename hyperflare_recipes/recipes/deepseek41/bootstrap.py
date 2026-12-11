@@ -45,7 +45,7 @@ from hyperflare_recipes.components.deepseek_vision import (PreparedVision, Visio
 from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_prefill_dma_all_reduce_runtime, create_result_broadcast_runtime
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
@@ -72,7 +72,8 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch
+from hyperflare_recipes.components.lora import LoRARuntime
+from .decoder import PreparedDecoder, Scratch, DraftScratch, deepseek41_lora_sites
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
@@ -205,6 +206,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def lora_adapters(self) -> tuple[str, ...]:
+        return self.parameters.lora.adapters
+
+    @property
+    def lora_device_slots(self) -> int:
+        return self.parameters.lora.device_slots
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -326,10 +335,19 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.lora_adapters:
+                raise ValueError("reference SM103 preparation does not support --lora")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
+        if self.lora_adapters:
+            if self.row_shard_prefill or self.row_shard_attention:
+                raise ValueError("--lora cannot accompany --row-shard-prefill or --row-shard-attention")
+            if self.lora_device_slots > 0:
+                from hyperflare_recipes.lora_parameters import validate_device_slots
+
+                validate_device_slots(self.lora_device_slots, len(self.lora_adapters), self.max_active)
         if self.lcm_shards is not None:
             if type(self.lcm_shards) is not int or self.lcm_shards <= 0:
                 raise ValueError("lcm_shards must be a positive integer")
@@ -648,31 +666,38 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             hidden_size=5120, gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
         return runtime, runtime, runtime, runtime if layouts else None, runtime if config.dspark else None
     ipc = core_storage.peer_storage
-    if config.tiered_moe_offload.enabled:
-        # Helios rejects combining peer DMA copy nodes with AsyncTransfer channels.
-        collective = create_all_reduce_runtime(
+    async_transfer_enabled = config.parameters.lora.tiered or config.tiered_moe_offload.enabled
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=(
+            max(config.pcie_all_reduce_tokens, config.prefill_chunk_size)
+            if async_transfer_enabled
+            else config.pcie_all_reduce_tokens
+        ),
+        hidden_size=5120,
+        ipc=ipc,
+    )
+    has_dma_prefill = any(
+        _prefill_uses_dma(cap, len(config.devices), stream_overlap=config.stream_overlap)
+        for cap in (
+            *config.prefill_capacities,
+            *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
+        )
+    )
+    prefill = (
+        create_prefill_dma_all_reduce_runtime(
             group,
             device,
-            max_tokens=max(config.pcie_all_reduce_tokens, config.prefill_chunk_size),
+            max_tokens=_prefill_dma_tokens(config),
             hidden_size=5120,
             ipc=ipc,
+            async_transfer_enabled=async_transfer_enabled,
+            dma_factory=create_dma_all_reduce_runtime,
         )
-        prefill = None
-    else:
-        collective = create_all_reduce_runtime(group, device, max_tokens=config.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc)
-        has_dma_prefill = any(
-            _prefill_uses_dma(cap, len(config.devices), stream_overlap=config.stream_overlap)
-            for cap in (
-                *config.prefill_capacities,
-                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
-            )
-        )
-        if has_dma_prefill:
-            dma_tokens = _prefill_dma_tokens(config)
-            prefill = create_dma_all_reduce_runtime(group, device,
-                max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
-        else:
-            prefill = None
+        if has_dma_prefill
+        else None
+    )
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
     vocabulary = create_all_gather_runtime(group, device, max_rows=sample_rows,
         columns=local_vocab * len(config.devices) * 2, ipc=ipc)
@@ -1551,6 +1576,16 @@ def _capture_w4a8_resident_repack(
     )
 
 
+def _preparation_identities(tuning_payload, tiered_fields, lora):
+    tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+    forward_namespace = dict(tiered_fields)
+    if lora.enabled:
+        forward_namespace.update(lora_device_slots=lora.effective_device_slots(), lora_tiered=lora.tiered)
+    identity_payload = {**tuning_payload, **forward_namespace}
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+    return tuning_identity, identity, forward_namespace
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -1579,6 +1614,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     load_engram_full = (
         shard.world_size > 1
         and not config.tiered_moe_offload.enabled
+        and not config.parameters.lora.tiered
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
@@ -1662,6 +1698,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
         release_unused()
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    lora_runtime = None
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
     if progress is not None:
@@ -1692,16 +1729,35 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
         has_steering = getattr(weights, "steering", None) is not None
-        inputs = BatchInputs.allocate(
-            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering,
-        )
-        admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
-        commands = StateCommands.allocate(device, capacity=slots)
-        completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         verification_samples = (
             slots * max(config.speculative_widths)
             if config.packed_verification else config.decode_tokens
         )
+        if config.lora_adapters:
+            lora_max_tokens = max(config.prefill_chunk_size, config.decode_tokens, verification_samples)
+            lora_bank = config.parameters.lora.load_bank(
+                deepseek41_lora_sites(weights.config, shard), shard=shard, coordinator=coordinator,
+            )
+            lora_runtime = LoRARuntime(
+                lora_bank,
+                device=device,
+                device_slots=config.lora_device_slots,
+                max_tokens=lora_max_tokens,
+                max_batch_adapters=config.max_active,
+                kernel_cache=config.kernel_cache,
+                core_storage=core_storage,
+                rank=shard.rank,
+                world_size=shard.world_size,
+            )
+            del lora_bank
+            weights = replace(weights, lora=lora_runtime)
+        has_lora = lora_runtime is not None
+        inputs = BatchInputs.allocate(
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, lora=has_lora,
+        )
+        admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
+        commands = StateCommands.allocate(device, capacity=slots)
+        completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         collective, prefill_collective, vocabulary_collective, result_collective, draft_vocabulary_collective = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             verification_samples=verification_samples)
@@ -1730,13 +1786,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuning_payload["dfly2"] = dfly_identity
         if getattr(weights, "steering", None) is not None:
             tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
-        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
-        identity_payload = {**tuning_payload, **tiered.identity_fields()}
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        if lora_runtime is not None:
+            tuning_payload["lora_bank_sha256"] = lora_runtime.bank_sha256
+        tuning_identity, identity, forward_namespace = _preparation_identities(
+            tuning_payload, tiered.identity_fields(), config.parameters.lora)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
@@ -1779,6 +1836,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
+        if lora_runtime is not None:
+            lora_runtime.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
             if tables.prefetch_mailboxes else None
@@ -1871,7 +1930,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         metadata[name] = Metadata.allocate(
-                            capacity, rows, blocks, device, steering=has_steering,
+                            capacity, rows, blocks, device, steering=has_steering, lora=has_lora,
                         )
                         storage = prefill_storage if mode == "prefill" else decoder_storage
                         if graph_kind == "scored_prefill":
@@ -1917,7 +1976,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
                 metadata[name] = Metadata.allocate(
                     packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
-                    steering=has_steering,
+                    steering=has_steering, lora=has_lora,
                 )
                 scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
                 from b12x.comm import pcie
@@ -1969,7 +2028,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
+        resume_inputs = (
+            *row_inputs,
+            *(("steering_scales",) if has_steering else ()),
+            *(("lora_adapters", "lora_scales") if has_lora else ()),
+            "sampling_grammar_mask",
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -2047,7 +2111,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuned_bindings=repack_tuned_bindings,
             repack_flag=repack_needed,
         )
+        if lora_runtime is not None:
+            lora_export = lora_runtime.export_kwargs(
+                stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+                serving_graph_names=tuple(graphs.keys()),
+            )
+            tiered_export = LoRARuntime.merge_export_kwargs(tiered_export, lora_export)
     except Exception:
+        if lora_runtime is not None:
+            lora_runtime.close()
         tiered.close()
         raise
     finally:
@@ -2073,7 +2145,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
-            steering=has_steering)}
+            steering=has_steering, lora_adapters=len(config.lora_adapters))}
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
@@ -2130,16 +2202,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
+                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges(),
+                           *(lora_runtime.zero_ranges() if lora_runtime is not None else ())),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
-            vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
+            vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources(), *((lora_runtime,) if lora_runtime is not None else ())),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources(), lora_runtime) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

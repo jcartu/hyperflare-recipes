@@ -715,10 +715,10 @@ def _should_use_request_page_table(
     )
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device, has_o_proj_lora=False):
+    """o_proj LoRA needs the BF16 heads that the fused inverse-RoPE/quantization epilogue elides."""
     return (
-        mode == "prefill"
+        not has_o_proj_lora and mode == "prefill"
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -740,12 +740,25 @@ class PreparedAttention:
     use_request_page_table = False
     fused_mxfp8_wo = False
 
+    q_lora_rank: int = 1280
+
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
                  mla_compute_mode="auto", window_metadata=None, examples=None, pipelined_mode=None,
                  qkv_encoded=None, shard_tokens=None, replicated_weights=None, dfly_target_layer=None,
-                 shard_rows=None, window_target=None, runtime=None, coordinator=None):
+                 shard_rows=None, window_target=None, runtime=None, coordinator=None,
+                 lora_runtime=None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
+        self.has_o_proj_lora = (
+            lora_runtime.has_site(layer, "self_attn.o_proj")
+            if lora_runtime is not None
+            else False
+        )
+        self.has_q_b_lora = (
+            lora_runtime.has_site(layer, "self_attn.q_b_proj")
+            if lora_runtime is not None
+            else False
+        )
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
         self.dfly_target_layer = dfly_target_layer
@@ -779,6 +792,7 @@ class PreparedAttention:
                 raise ValueError("row-sharded attention indexer requires an encoder layer before candidate selection")
         self.pipelined_mode = pipelined_mode
         config = pool.config
+        self.q_lora_rank = int(config.text.get("q_lora_rank", 1280))
         draft = mode == "draft"
         self.ratio = 0 if draft else config.text["compress_ratios"][layer]
         self.source = (config.source(dfly_target_layer) if dfly_target_layer is not None
@@ -890,6 +904,7 @@ class PreparedAttention:
         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
+            has_o_proj_lora=self.has_o_proj_lora,
         )
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
@@ -964,10 +979,10 @@ class PreparedAttention:
             self.query_norm = self.window_norm = None
         else:
             self.q_norm_weight = self.kv_norm_weight = None
-            self.query_norm = (PreparedRMSNorm(scratch.projected[:prefix_tokens, :1280], weights["q_norm"],
+            self.query_norm = (PreparedRMSNorm(scratch.projected[:prefix_tokens, :self.q_lora_rank], weights["q_norm"],
                 scratch.query_low[:prefix_tokens], eps=self.eps, session=session, name=name + ".q_norm")
                 if self.norm_quant is None else None)
-            self.window_norm = (PreparedRMSNorm(scratch.projected[:prefix_tokens, 1280:], weights["kv_norm"],
+            self.window_norm = (PreparedRMSNorm(scratch.projected[:prefix_tokens, self.q_lora_rank:], weights["kv_norm"],
                 scratch.window_values[:prefix_tokens], eps=self.eps, session=session, name=name + ".kv_norm")
                 if self.norm_quant is None else None)
         if isinstance(output_weight, dict):
@@ -1093,7 +1108,7 @@ class PreparedAttention:
             workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
         self.concurrent_query = None
         overlap_indexer = False
-        if (mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
+        if (not self.has_q_b_lora and mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
                 and isinstance(workspace, ScratchArena) and workspace.overlap
                 and self.angles is not None and self.angles.split
                 and isinstance(self.projections["q_b"], QuantizedProjection)
@@ -1168,13 +1183,13 @@ class PreparedAttention:
 
     def _finalize_standalone_rope(self):
         q_b = self.projections["q_b"]
-        if (not self.row_shard_attention and self.shard_rows is None
+        if (not self.has_q_b_lora and not self.row_shard_attention and self.shard_rows is None
                 and self.concurrent_query is None
                 and self.angles is not None and self.angles.split
                 and isinstance(q_b, QuantizedProjection)
                 and q_b.encoded is None and q_b.encoded_layout is None):
             self.q_b_fused_rope = register_tc_gemv_rope(q_b.plan, head_dim=512, rope_dim=64)
-        if (not self.q_b_fused_rope and self.concurrent_query is None
+        if (not self.has_q_b_lora and not self.q_b_fused_rope and self.concurrent_query is None
                 and self.angles is not None and self.angles.split
                 and isinstance(q_b, QuantizedProjection)):
             self.q_b_dense_rope = register_dense_gemm_rope(
@@ -1191,11 +1206,15 @@ class PreparedAttention:
             self.index_query_dense_rope = register_dense_gemm_rope(
                 self.index_query.plan, head_dim=128, rope_dim=64, rope_split=True)
 
-    def _project_q_b_with_rope(self, query_low, layer_angles, *, encoded_bases=None):
+    def _project_q_b_with_rope(self, query_low, layer_angles, *, encoded_bases=None, lora_ctx=None):
         q_b = self.projections["q_b"]
-        if self.q_b_fused_rope:
+        has_q_b_lora = (
+            lora_ctx is not None
+            and lora_ctx.runtime.has_site(self.layer, "self_attn.q_b_proj")
+        )
+        if not has_q_b_lora and self.q_b_fused_rope:
             return run_mxfp8_projection_rope(q_b, query_low, layer_angles, head_dim=512).view(self.query_shape)
-        if self.q_b_dense_rope:
+        if not has_q_b_lora and self.q_b_dense_rope:
             if q_b.encoded_layout is not None:
                 if encoded_bases is None and q_b.quantizer_plan is not None:
                     encoded_bases = tuple(
@@ -1210,8 +1229,13 @@ class PreparedAttention:
                     ).view(self.query_shape)
             else:
                 return run_mxfp8_projection_rope(q_b, query_low, layer_angles, head_dim=512).view(self.query_shape)
-        query = (q_b(query_low, encoded_bases=encoded_bases) if isinstance(q_b, QuantizedProjection)
-                 else q_b(query_low)).view(self.query_shape)
+        query_flat = (q_b(query_low, encoded_bases=encoded_bases) if isinstance(q_b, QuantizedProjection)
+                      else q_b(query_low))
+        if has_q_b_lora:
+            query_flat = lora_ctx.runtime.apply_projection(
+                lora_ctx, self.layer, "self_attn.q_b_proj", query_low, query_flat
+            )
+        query = query_flat.view(self.query_shape)
         self.angles.apply(query, layer_angles)
         return query
 
@@ -1293,8 +1317,8 @@ class PreparedAttention:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
         elif self.norm_quant is None:
-            query_low = self.query_norm(projected[:, :1280])
-            window_values = self.window_norm(projected[:, 1280:])
+            query_low = self.query_norm(projected[:, :self.q_lora_rank])
+            window_values = self.window_norm(projected[:, self.q_lora_rank:])
             self.angles.apply(window_values, layer_angles)
         elif getattr(self, "norm_quant_fused_kv_rope", False):
             query_low, window_values, encoded_bases = self.norm_quant(
@@ -1484,8 +1508,8 @@ class PreparedAttention:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
         elif self.norm_quant is None:
-            query_low = self.query_norm(projected[:, :1280])
-            window_values = self.window_norm(projected[:, 1280:])
+            query_low = self.query_norm(projected[:, :self.q_lora_rank])
+            window_values = self.window_norm(projected[:, self.q_lora_rank:])
             self.angles.apply(window_values, layer_angles)
         elif getattr(self, "norm_quant_fused_kv_rope", False):
             query_low, window_values, encoded_bases = self.norm_quant(
@@ -1523,8 +1547,8 @@ class PreparedAttention:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
         elif self.norm_quant is None:
-            query_low = self.query_norm(projected[:, :1280])
-            window_values = self.window_norm(projected[:, 1280:])
+            query_low = self.query_norm(projected[:, :self.q_lora_rank])
+            window_values = self.window_norm(projected[:, self.q_lora_rank:])
             self.angles.apply(window_values, layer_angles)
         elif getattr(self, "norm_quant_fused_kv_rope", False):
             query_low, window_values, encoded_bases = self.norm_quant(
@@ -1586,15 +1610,16 @@ class PreparedAttention:
         return output
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-                 shard_inputs=None, qkv_encoded_bases=None):
+                 shard_inputs=None, qkv_encoded_bases=None, lora_ctx=None):
         output, record, selection, _ = self._run(source, metadata, selection, indices=indices,
                                                replay_start=replay_start, window_cache=window_cache,
                                                shard_inputs=shard_inputs,
-                                               qkv_encoded_bases=qkv_encoded_bases)
+                                               qkv_encoded_bases=qkv_encoded_bases,
+                                               lora_ctx=lora_ctx)
         return output, record, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             shard_inputs=None, qkv_encoded_bases=None):
+             shard_inputs=None, qkv_encoded_bases=None, lora_ctx=None):
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)
@@ -1626,6 +1651,14 @@ class PreparedAttention:
                 torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in qkv.encoded_layout)
         projected = (qkv(source, encoded_bases=qkv_encoded_bases) if isinstance(qkv, QuantizedProjection)
                      else qkv(source))
+        if lora_ctx is not None:
+            projected = lora_ctx.runtime.apply_projection(
+                lora_ctx, self.layer, "self_attn.q_a_proj", source, projected, out_col_offset=0
+            )
+            projected = lora_ctx.runtime.apply_projection(
+                lora_ctx, self.layer, "self_attn.kv_a_proj_with_mqa", source, projected,
+                out_col_offset=self.q_lora_rank,
+            )
         encoded_bases = None
         angle_key = (self.use_compressed_rope, 0)
         layer_angles = (
@@ -1637,7 +1670,7 @@ class PreparedAttention:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
         elif self.norm_quant is None:
-            query_low = self.query_norm(projected[:, :1280])
+            query_low = self.query_norm(projected[:, :self.q_lora_rank])
         elif getattr(self, "norm_quant_fused_kv_rope", False):
             query_low, window_values, encoded_bases = self.norm_quant(
                 projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:])
@@ -1666,14 +1699,19 @@ class PreparedAttention:
                 anchors=(aux_anchor,))
         if not self.fused_qkv_norm_rope and not getattr(self, "norm_quant_fused_kv_rope", False):
             if self.window_norm is not None:
-                window_values = self.window_norm(projected[:, 1280:])
+                window_values = self.window_norm(projected[:, self.q_lora_rank:])
             self.angles.apply(window_values, layer_angles)
         p_win = None
         if getattr(self, "cr_window_gather", None) is not None and self.concurrent_query is None:
             win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
             p_win = self.cr_window_gather.start(window_values, anchors=win_anchors)
         if self.concurrent_query is None:
-            query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+            if lora_ctx is None or not lora_ctx.runtime.has_site(self.layer, "self_attn.q_b_proj"):
+                query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+            else:
+                query = self._project_q_b_with_rope(
+                    query_low, layer_angles, encoded_bases=encoded_bases, lora_ctx=lora_ctx
+                )
         if p_win is not None:
             window_values = self.cr_window_gather.finish(p_win, query)
         elif getattr(self, "window_gather", None) is not None:
@@ -1770,6 +1808,15 @@ class PreparedAttention:
             positions=self.token_offsets,
             layer_angles=layer_angles,
         )
+        if lora_ctx is not None and lora_ctx.runtime.has_site(self.layer, "self_attn.o_proj"):
+            o_lora_in = attended
+            if self.angles is not None:
+                o_lora_in = attended.clone()
+                self.angles.apply(o_lora_in, layer_angles, inverse=True)
+            output = lora_ctx.runtime.apply_projection(
+                lora_ctx, self.layer, "self_attn.o_proj",
+                o_lora_in.reshape(o_lora_in.shape[0], -1), output,
+            )
         record = window_cache, records
         if self.mode == "prefill":
             self.commit(m.lengths, record, m)

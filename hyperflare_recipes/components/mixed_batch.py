@@ -224,6 +224,8 @@ def combine_mixed_metadata(
     build_partitions: bool = False,
 ) -> tuple[Metadata, FunctionalMixedPartitions | None]:
     """Merge validated single-row prompt metadata and B-row decode/verify metadata into one `Metadata`."""
+    if any(x is not None for m in (prompt_meta, decode_meta) for x in (m.lora_adapters, m.lora_scales)):
+        raise ValueError("mixed batches do not support LoRA submission rows")
     device = prompt_meta.starts.device
     batch = decode_meta.starts.numel()
     prefill = prompt_meta.token_ids.numel()
@@ -349,6 +351,8 @@ class PreparedMixedBatch:
     ):
         if inputs.prefill_row is None:
             raise ValueError("PreparedMixedBatch requires BatchInputs allocated with mixed=True")
+        if inputs.lora_adapters is not None or inputs.lora_scales is not None:
+            raise ValueError("mixed batches do not support LoRA submission rows")
         self.inputs = inputs
         self.requests = requests
         self.batch = batch

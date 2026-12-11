@@ -536,7 +536,7 @@ def test_prepared_moe_parts_runtime_preserves_num_valid_tokens():
     moe.concurrent_shared = None
     moe.experts = FakeExperts()
     moe.shared = SimpleNamespace(
-        project_runtime=lambda src: (src * 3.0, torch.full((src.shape[0], 1), 0.5, dtype=src.dtype)),
+        project_runtime=lambda src, *, lora_ctx=None: (src * 3.0, torch.full((src.shape[0], 1), 0.5, dtype=src.dtype)),
         finish_runtime=PreparedSharedExpert.finish_runtime,
     )
     moe.router_projection = lambda src: src

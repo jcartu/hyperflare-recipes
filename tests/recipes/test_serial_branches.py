@@ -88,7 +88,7 @@ def test_qwen_shared_expert_overlaps_routing_or_precedes_it_on_the_main_stream(m
             self.gate_projection = Operator(launches, "gate")
             self.output = None
 
-        def project_runtime(self, source):
+        def project_runtime(self, source, *, lora_ctx=None):
             launches.append("shared")
             return None, None
 

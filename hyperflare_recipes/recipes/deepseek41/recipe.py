@@ -27,6 +27,7 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.lora_parameters import LoRAParameters, validate_device_slots
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
@@ -86,6 +87,7 @@ class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    lora: LoRAParameters = LoRAParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
@@ -228,6 +230,17 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.lora.enabled:
+            if self.row_shard_prefill or self.row_shard_attention:
+                raise UsageError("--lora cannot accompany --row-shard-prefill or --row-shard-attention")
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("DeepSeek V4.1 preparation on SM103 does not support --lora")
+            validate_device_slots(
+                self.lora.device_slots,
+                len(self.lora.adapters),
+                self.max_concurrency,
+                error_cls=UsageError,
+            )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")

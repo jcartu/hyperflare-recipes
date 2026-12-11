@@ -41,6 +41,7 @@ from hyperflare_recipes.recipes.qwen38.qsa_sharded import (
     sharded_prefill_max_rows,
 )
 from ignition.preparation.scratch import ScratchArena
+from tests.lora_adapters import write_q_proj_adapters
 
 
 class _FakeRoceRuntime(roce.AllReduce):
@@ -205,12 +206,9 @@ def test_single_host_pcie_collective_runtimes_preserve_qsa_channels(monkeypatch,
 
     monkeypatch.setattr(qwen_bootstrap, "create_roce_runtime", lambda *a, **kw: pytest.fail("unexpected RoCE call"))
     monkeypatch.setattr(qwen_bootstrap, "create_all_gather_runtime", fake_all_gather)
-    for name in (
-        "create_all_reduce_runtime",
-        "create_prefill_dma_all_reduce_runtime",
-        "create_result_broadcast_runtime",
-    ):
-        monkeypatch.setattr(qwen_bootstrap, name, lambda *a, **kw: SimpleNamespace(kind=name))
+    monkeypatch.setattr("b12x.comm.pcie.DmaAllReduce", lambda **kw: object())
+    for name in ("create_all_reduce_runtime", "create_result_broadcast_runtime"):
+        monkeypatch.setattr(qwen_bootstrap, name, lambda *a, **kw: object())
 
     runtimes = qwen_bootstrap._collective_runtimes(
         cfg,
@@ -231,6 +229,53 @@ def test_single_host_pcie_collective_runtimes_preserve_qsa_channels(monkeypatch,
     assert prefill_kwargs["max_rows"] == 4096 // 2
     assert runtimes.qsa_decode_gather is decode_rt
     assert runtimes.qsa_prefill_gather is prefill_rt
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("slots, offload, extents, tokens, expect_dma", [
+    pytest.param(None, False, None, 512, False, id="short-prefill"),
+    pytest.param(None, False, None, 1024, True, id="base-at-threshold"),
+    pytest.param(0, False, None, 4096, True, id="resident-default"),
+    pytest.param(3, False, "shared", 1024, True, id="resident-shared-extents"),
+    pytest.param(2, False, None, 1024, False, id="tiered-adapters"),
+    pytest.param(None, True, "shared", 4096, False, id="tiered-experts"),
+    pytest.param(2, True, "shared", 4096, False, id="both-transfer-channels"),
+])
+def test_single_host_prefill_transport(tmp_path, monkeypatch, world_size, slots, offload, extents, tokens, expect_dma):
+    from b12x.comm import pcie
+
+    cfg = _config(world_size=world_size, max_active=2, prefill_chunk=tokens, spans_hosts=False)
+    adapters = () if slots is None else write_q_proj_adapters(tmp_path, 3)
+    cfg = replace(cfg, parameters=replace(
+        cfg.parameters,
+        lora=replace(cfg.parameters.lora, adapters=adapters, device_slots=slots or 0),
+        tiered_moe_offload=replace(cfg.tiered_moe_offload, enabled=offload, extents_dir=extents),
+    ))
+    # Run the recipe's size and layout checks. Only the rank lookup and GPU allocations are replaced.
+    dma_allocations = []
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: world_size)
+    monkeypatch.setattr(pcie.AllReduce, "from_exchange_group", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(pcie.DcpAllToAll, "from_exchange_group", lambda **kw: object())
+    monkeypatch.setattr(pcie, "DmaAllReduce", lambda **kw: dma_allocations.append(kw["max_bytes"]) or object())
+
+    rt = qwen_bootstrap._collective_runtimes(cfg, None, None, coordinator=None, core_storage=None)
+    prefill_bytes = tokens * cfg.geometry.hidden_size * 2
+    assert dma_allocations == ([prefill_bytes] if expect_dma else [])
+    assert (rt.prefill is not None) == expect_dma
+    assert rt.collective.max_size >= prefill_bytes
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_tiered_lora_keeps_single_rank_and_roce_prefill(tmp_path, monkeypatch, world_size):
+    cfg = _config(world_size=world_size, max_active=2, prefill_chunk=4096)
+    lora = replace(cfg.parameters.lora, adapters=write_q_proj_adapters(tmp_path, 3), device_slots=2)
+    cfg = replace(cfg, parameters=replace(cfg.parameters, lora=lora))
+    channel = _FakeRoceRuntime(world_size)
+    monkeypatch.setattr(qwen_bootstrap, "create_roce_runtime", lambda *args, **kwargs: channel)
+    rt = qwen_bootstrap._collective_runtimes(
+        cfg, None, None, coordinator=SimpleNamespace(spans_hosts=world_size > 1), core_storage=None,
+    )
+    assert rt.prefill is (channel if world_size > 1 else None)
 
 
 @pytest.mark.parametrize("geometry", [QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY], ids=["qwen38", "qwen4_35b"])

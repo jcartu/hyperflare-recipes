@@ -20,6 +20,8 @@ from ignition.preparation.execution import GraphSignature
 
 from hyperflare_recipes.components import packed_prefill as pp
 from hyperflare_recipes.components.mixed_batch import (
+    PreparedMixedBatch,
+    combine_mixed_metadata,
     mixed_contract_inputs,
     mixed_forward_inputs,
     mixed_graph_name,
@@ -27,7 +29,7 @@ from hyperflare_recipes.components.mixed_batch import (
     mixed_token_capacity,
     non_mixed_forward_inputs,
 )
-from hyperflare_recipes.components.paged_batch import BatchInputs, RotaryBatchInputs
+from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs
 from hyperflare_recipes.parameters import PackedPrefillParameters
 from hyperflare_recipes.recipes.gemma4 import bootstrap as gemma4_bootstrap
 from hyperflare_recipes.recipes.gemma4 import contract as gemma4_contract
@@ -140,6 +142,36 @@ def test_mixed_batch_helpers_and_batch_inputs_allocation():
     assert inputs["mixed"]["token_ids"]["indexing"] == p.PACKED_TOKEN
     assert inputs["mixed"]["prefill_row"]["source"] == p.PREFILL_ROW
     assert inputs["mixed"]["prefill_row"]["indexing"] == p.SCALAR
+
+
+@pytest.mark.parametrize("invalid", ["short_ids", "short_scales", "rank_two", "missing_scale"])
+def test_lora_submission_rows_reject_incomplete_inputs_without_mutation(invalid):
+    ids, scales = torch.tensor([1., 2., 9.]), torch.tensor([.5, 1.5, 3.])
+    args = (torch.zeros(2, dtype=torch.int64), torch.ones(2, dtype=torch.int32), torch.arange(2),
+            torch.zeros((2, 1), dtype=torch.int32), torch.tensor([[7], [8]]), torch.tensor([2], dtype=torch.int32))
+    meta = Metadata.allocate(2, 2, 1, "cpu", lora=True)
+    meta.set(*args, lora_adapters=ids, lora_scales=scales)
+    torch.testing.assert_close(meta.lora_adapters, ids[:2])
+    torch.testing.assert_close(meta.lora_scales, scales[:2])
+    bad_ids = ids[:1] if invalid == "short_ids" else ids[:, None] if invalid == "rank_two" else ids
+    bad_scales = scales[:1] if invalid == "short_scales" else None if invalid == "missing_scale" else scales
+    with pytest.raises(ValueError, match="LoRA metadata requires"):
+        meta.set(*args[:4], torch.tensor([[1], [2]]), args[5], lora_adapters=bad_ids, lora_scales=bad_scales)
+    assert meta.token_ids.tolist() == [7, 8]
+    with pytest.raises(ValueError, match="LoRA metadata requires"):
+        Metadata.pack(*args, token_capacity=2, lora_adapters=bad_ids, lora_scales=bad_scales)
+
+
+def test_mixed_batches_refuse_adapter_rows_rather_than_losing_selectors():
+    inputs = BatchInputs.allocate(5, 1, "cpu", capacity=2, mixed=True, lora=True)
+    with pytest.raises(ValueError, match="mixed batches do not support LoRA"):
+        PreparedMixedBatch(inputs, None, batch=2, width=1, prefill=4, blocks=1, shard=None, pool=None)
+    prompt = Metadata.allocate(4, 1, 1, "cpu")
+    decode = Metadata.allocate(2, 2, 1, "cpu", lora=True)
+    decode.lora_adapters.copy_(torch.tensor([1., 2.]))
+    with pytest.raises(ValueError, match="mixed batches do not support LoRA"):
+        combine_mixed_metadata(prompt, decode, prompt_row=torch.tensor(0), tokens=5, width=1,
+                               live_rows=torch.tensor([2], dtype=torch.int32))
 
 
 def test_batch_inputs_persistent_backing_is_wired_through(monkeypatch):

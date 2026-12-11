@@ -63,9 +63,11 @@ class BatchInputs:
     sample_enabled: torch.Tensor
     prefill_row: torch.Tensor | None = field(default=None, kw_only=True)
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_adapters: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False, persistent=False):
+    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, lora=False, mixed=False, persistent=False):
         # Recipes whose graph inputs survive the preparation transient pool into
         # capture and serving back their uploads with persistent storage.
         if persistent:
@@ -88,6 +90,8 @@ class BatchInputs:
             zeros(capacity),
             prefill_row=zeros(1).fill_(-1) if mixed else None,
             steering_scales=zeros(capacity, torch.float32) if steering else None,
+            lora_adapters=zeros(capacity, torch.float32) if lora else None,
+            lora_scales=zeros(capacity, torch.float32) if lora else None,
         )
 
     def buffers(self):
@@ -125,6 +129,14 @@ class RotaryBatchInputs(BatchInputs):
         return buffers
 
 
+def _lora_rows(adapters, scales, rows):
+    if adapters is None or scales is None:
+        raise ValueError("LoRA metadata requires both lora_adapters and lora_scales")
+    if adapters.ndim != 1 or scales.ndim != 1 or adapters.numel() < rows or scales.numel() < rows:
+        raise ValueError("LoRA metadata requires an adapter and scale for each submission row")
+    return adapters[:rows], scales[:rows]
+
+
 @dataclass(frozen=True)
 class Metadata:
     token_ids: torch.Tensor
@@ -141,10 +153,12 @@ class Metadata:
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
     steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_adapters: torch.Tensor | None = field(default=None, kw_only=True)
+    lora_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
     def allocate(cls, tokens, rows, blocks, device, *, samples=None, buffers=None, max_query_tokens=None,
-                 steering=False):
+                 steering=False, lora=False):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
             raise ValueError("per-request query capacity must be a positive integer")
@@ -167,10 +181,15 @@ class Metadata:
             zeros(2),
             query_capacity,
             steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
+            lora_adapters=zeros(rows, torch.float32) if lora else None,
+            lora_scales=zeros(rows, torch.float32) if lora else None,
         )
 
-    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None):
+    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None,
+            lora_adapters=None, lora_scales=None):
         rows, width = tokens.shape
+        if self.lora_adapters is not None:
+            lora_adapters, lora_scales = _lora_rows(lora_adapters, lora_scales, rows)
         offsets = torch.arange(self.token_ids.numel(), device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths
@@ -201,10 +220,14 @@ class Metadata:
             self.steering_scale.copy_(
                 gather_token_steering_scale(steering_scales, request, self.positions >= 0)
             )
+        if self.lora_adapters is not None:
+            self.lora_adapters.copy_(lora_adapters)
+            self.lora_scales.copy_(lora_scales)
 
     @classmethod
     def pack(cls, starts, lengths, state_rows, pages, tokens, live_rows, *, token_capacity,
-             sample_count=None, max_query_tokens=None, rotary_offset=None, steering_scales=None):
+             sample_count=None, max_query_tokens=None, rotary_offset=None, steering_scales=None,
+             lora_adapters=None, lora_scales=None):
         """Return packed metadata with forward-local destinations.
 
         ``rotary_offset`` supplies each row's rotary offset from its token index,
@@ -291,7 +314,8 @@ class Metadata:
                     query_capacity,
                     rotary_positions=out_rotary_positions,
                 )
-                return cls._with_steering_scale(packed, steering_scales)
+                packed = cls._with_steering_scale(packed, steering_scales)
+                return cls._with_lora(packed, lora_adapters, lora_scales)
         offsets = torch.arange(token_capacity, device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths
@@ -316,6 +340,7 @@ class Metadata:
             query_capacity,
         )
         packed = cls._with_steering_scale(packed, steering_scales)
+        packed = cls._with_lora(packed, lora_adapters, lora_scales)
         if rotary_offset is None:
             return packed
         positions = packed.positions
@@ -331,9 +356,21 @@ class Metadata:
             steering_scale=gather_token_steering_scale(steering_scales, packed.requests, packed.positions >= 0),
         )
 
+    @staticmethod
+    def _with_lora(
+        packed: "Metadata",
+        lora_adapters: torch.Tensor | None,
+        lora_scales: torch.Tensor | None,
+    ) -> "Metadata":
+        if lora_adapters is None and lora_scales is None:
+            return packed
+        adapters, scales = _lora_rows(lora_adapters, lora_scales, packed.starts.numel())
+        return replace(packed, lora_adapters=adapters, lora_scales=scales)
+
 
 class PreparedBatch:
     _has_steering: bool = False
+    _has_lora: bool = False
 
     def __init__(
         self,
@@ -356,6 +393,7 @@ class PreparedBatch:
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
         self._has_steering = getattr(metadata, "steering_scale", None) is not None
+        self._has_lora = getattr(metadata, "lora_adapters", None) is not None
         if mode not in ("prefill", "decode"):
             raise ValueError("Paged batch requires prefill or decode mode")
         if mode == "prefill" and self.rows != 1:
@@ -481,6 +519,9 @@ class PreparedBatch:
         b = self.inputs if inputs is None else inputs
         if b is None:
             raise ValueError("dynamic prepared batch requires runtime inputs")
+        lora_adapters, lora_scales = (
+            _lora_rows(b.lora_adapters, b.lora_scales, self.rows) if self._has_lora else (None, None)
+        )
         r, t = self.requests, self.token_state
         device = r.generation.device
         participants = totals[0, r.capacity : 2 * r.capacity]
@@ -546,6 +587,8 @@ class PreparedBatch:
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
             steering_scale=steering_scale,
+            lora_adapters=lora_adapters,
+            lora_scales=lora_scales,
         )
         return metadata, source_offsets
 

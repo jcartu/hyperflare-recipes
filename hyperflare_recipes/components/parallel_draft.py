@@ -249,6 +249,7 @@ class PreparedParallelDraftRound:
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            lora=getattr(o.inputs, "lora_adapters", None) is not None,
         )
         self.validator = prepare_batch(
             o.inputs,
@@ -1241,7 +1242,9 @@ class PreparedParallelDraftRound:
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
-            steering_scales=getattr(o.inputs, "steering_scales", None))
+            steering_scales=getattr(o.inputs, "steering_scales", None),
+            lora_adapters=getattr(o.inputs, "lora_adapters", None),
+            lora_scales=getattr(o.inputs, "lora_scales", None))
         if getattr(self.decoder, "accepts_draft_ctx", False):
             ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
             draft_ctx = gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
