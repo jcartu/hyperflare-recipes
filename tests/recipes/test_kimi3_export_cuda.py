@@ -3,7 +3,6 @@
 
 """Shard index constants survive disposable-storage clearing and AOT rebinding."""
 
-import ctypes as C
 import os
 from types import SimpleNamespace
 
@@ -34,29 +33,36 @@ class _ColumnForward:
 @torch.no_grad()
 def test_shard_columns_survive_export_scratch_clearing(tmp_path):
     from ignition.preparation.aot import aot_forward
+    from qualify.disposable_verify import verify_graph_catalog_export_zeroing
     from ignition.preparation.disposable import storage_ranges
-    from ignition.preparation.runtime_core import _Cuda
 
     torch.cuda.set_device(0)
     first = _ColumnForward(0)
     artifact = tmp_path / "columns.bin"
     aot_forward(first).save_compiled_function(str(artifact))
-    cuda = _Cuda()
     for rank in (0, 15):
         forward = _ColumnForward(rank)
         with artifact.open("rb") as source:
             compiled = torch.compiler.load_compiled_function(source)
         compiled(forward)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            compiled(forward)
-        torch.cuda.synchronize()
-        for address, size in storage_ranges(forward.output):
-            cuda.call("cuMemsetD8_v2", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size))
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(forward.output["hidden"],
-                                   forward.hidden[:, rank * 448:(rank + 1) * 448], rtol=0, atol=0)
-        torch.testing.assert_close(forward.output["latent"],
-                                   forward.latent[:, rank * 224:(rank + 1) * 224], rtol=0, atol=0)
-        graph.reset()
+        try:
+            with torch.cuda.graph(graph):
+                compiled(forward)
+            torch.cuda.synchronize()
+            verify_graph_catalog_export_zeroing(
+                {f"rank-{rank}": graph},
+                storage_ranges(forward.output),
+                read_outputs=lambda _name, fwd=forward: {
+                    "hidden": fwd.output["hidden"],
+                    "latent": fwd.output["latent"],
+                },
+                reference_fn=lambda _name, fwd=forward, r=rank: {
+                    "hidden": fwd.hidden[:, r * 448:(r + 1) * 448],
+                    "latent": fwd.latent[:, r * 224:(r + 1) * 224],
+                },
+                device=0,
+                check_zero_allocations=True,
+            )
+        finally:
+            graph.reset()

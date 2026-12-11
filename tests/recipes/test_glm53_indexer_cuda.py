@@ -132,30 +132,56 @@ def test_glm_indexer_checkpoint_native_replay(model_weights, mode, rows):
                 expected = tuple(getattr(scratch, name).clone() for name in intermediates)
                 expected_cache, expected_tail = state.cache.clone(), state.tail.clone()
                 expected_indices, expected_lengths = scratch.physical.clone(), scratch.selected_lengths.clone()
-                state.cache.copy_(before_cache)
-                state.tail.copy_(before_tail)
-                # Poison readbacks so every compared value must be written by replay.
-                for field in fields(scratch):
-                    getattr(scratch, field.name).view(torch.uint8).zero_()
-                torch.cuda.synchronize(device)
-                before = torch.cuda.memory_stats(device)
-                ticket = worker.submit(0)
-                completion = worker.poll(timeout_ms=120000)
-                assert completion is not None and completion.ticket == ticket and completion.error is None
-                after = torch.cuda.memory_stats(device)
-                for key in ("allocation.all.allocated", "allocation.all.freed",
-                            "segment.all.allocated", "segment.all.freed"):
-                    assert before[key] == after[key]
-                for name, reference in zip(intermediates, expected, strict=True):
-                    value = getattr(scratch, name)
-                    if value.dtype == torch.float8_e4m3fn:
-                        value, reference = value.view(torch.uint8), reference.view(torch.uint8)
-                    torch.testing.assert_close(value, reference, rtol=0, atol=0,
-                                               msg=lambda message, name=name: f"{name}: {message}")
-                torch.testing.assert_close(state.cache, expected_cache, rtol=0, atol=0)
-                torch.testing.assert_close(state.tail, expected_tail, rtol=0, atol=0)
-                torch.testing.assert_close(scratch.selected_lengths, expected_lengths, rtol=0, atol=0)
-                torch.testing.assert_close(scratch.physical.sort().values, expected_indices.sort().values, rtol=0, atol=0)
+                from qualify.disposable_verify import (
+                    assert_disposable_ranges_disjoint,
+                    default_compare_outputs,
+                    verify_graph_catalog_export_zeroing,
+                )
+                from ignition.preparation.disposable import storage_ranges
+
+                def _replay_native(_name, _graph):
+                    ticket = worker.submit(0)
+                    completion = worker.poll(timeout_ms=120000)
+                    assert completion is not None and completion.ticket == ticket and completion.error is None
+
+                def _restore(_name, _state):
+                    state.cache.copy_(before_cache)
+                    state.tail.copy_(before_tail)
+
+                def _read(_name):
+                    return {
+                        "intermediates": {n: getattr(scratch, n) for n in intermediates},
+                        "cache": state.cache,
+                        "tail": state.tail,
+                        "selected_lengths": scratch.selected_lengths,
+                        "physical_sorted": scratch.physical.sort().values,
+                    }
+
+                expected_bundle = {
+                    "intermediates": dict(zip(intermediates, expected, strict=True)),
+                    "cache": expected_cache,
+                    "tail": expected_tail,
+                    "selected_lengths": expected_lengths,
+                    "physical_sorted": expected_indices.sort().values,
+                }
+                scratch_ranges = storage_ranges(scratch)
+                assert_disposable_ranges_disjoint(
+                    scratch_ranges,
+                    {"source": source, "query": query_residual, "cache": state.cache, "tail": state.tail},
+                )
+                verify_graph_catalog_export_zeroing(
+                    {f"glm53-indexer-{mode}-{rows}-step{step}": graph},
+                    scratch_ranges,
+                    read_outputs=_read,
+                    reference_fn=lambda _name: expected_bundle,
+                    restore_state=_restore,
+                    replay_fn=_replay_native,
+                    compare_fn=lambda name, fill, actual, exp: default_compare_outputs(
+                        actual, exp, context=f"{name} (fill=0x{fill:02x})"
+                    ),
+                    device=device,
+                    check_zero_allocations=True,
+                )
         finally:
             if worker is not None:
                 worker.close()
