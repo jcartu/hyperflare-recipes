@@ -76,7 +76,8 @@ class ModelWeights:
     steering: SteeringSidecar | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
+    def load(cls, manifest, device, *, shard, progress=None, mtp=False,
+             expert_activation="a4", target_expert_activation=None,
              expand_expert_scales=False, draft_head_quantization=None, draft_projection_quantization=None,
              language_model_only=False, tiered_packer=None, steering_sidecar=None):
         import torch
@@ -91,8 +92,13 @@ class ModelWeights:
         if device.type != "cuda":
             raise ValueError("GLM model weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
-        if torch.cuda.get_device_capability(device) not in SUPPORTED_CAPABILITIES:
+        capability = torch.cuda.get_device_capability(device)
+        if capability not in SUPPORTED_CAPABILITIES:
             raise ValueError(f"GLM prepared execution requires {SUPPORTED_ARCHITECTURES}")
+        if target_expert_activation is not None and (
+            target_expert_activation != "a4" or capability != (12, 0) or tiered_packer is not None
+        ):
+            raise ValueError("GLM target expert activation override requires resident W4A4 on SM120")
         tree = create_model_tree(manifest.snapshot)
         before = allocated_tensor_bytes(device)
         layers = []
@@ -103,6 +109,9 @@ class ModelWeights:
                 from hyperflare_recipes.components.sm103 import is_sm103
 
                 require_draft_experts_supported(loader.quantization, sm103=is_sm103(device))
+            if target_expert_activation is not None:
+                require_csf_target_experts(loader.quantization)
+                loader.expert_activation = target_expert_activation
             names = [f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight"]
             for name in names:
                 path, attribute = name.rsplit(".", 1)
@@ -121,6 +130,9 @@ class ModelWeights:
                     loader.load_mlp(index, scale_scratch=scales, tiered_packer=tiered_packer),
                     loader.load_residual(index),
                 ))
+            if mtp and target_expert_activation is not None:
+                # The draft shares the checkpoint reader but not the target precision override.
+                loader.expert_activation = expert_activation
             draft = (
                 loader.load_mtp(scales, temporary_draft_proj=draft_projection_quantization is not None)
                 if mtp else None
@@ -369,6 +381,16 @@ class GlmWeightLoader(DirectWeightLoader):
                 for name in (
             "input_layernorm.weight", "post_attention_layernorm.weight",
             "hc_attn_base", "hc_attn_fn", "hc_attn_scale", "hc_ffn_base", "hc_ffn_fn", "hc_ffn_scale")}
+
+
+def require_csf_target_experts(quantization):
+    """Require calibrated CSF on every routed target layer, independently of the draft."""
+    from ignition.preparation.quantization import expert_format
+
+    for layer in range(3, 45):
+        prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+        if expert_format(quantization, prefix) != ("nvfp4_csf", "a4"):
+            raise ValueError(f"{prefix}: --target-expert-activation a4 requires calibrated NVFP4-CSF experts")
 
 
 def require_draft_experts_supported(quantization, *, sm103):

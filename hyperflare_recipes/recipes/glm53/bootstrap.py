@@ -212,6 +212,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(error)
         if type(self.mtp) is not bool:
             raise TypeError("mtp must be a boolean")
+        if self.parameters.target_expert_activation is not None and self.tiered_moe_offload.uses_shared_extents:
+            raise ValueError("GLM target expert activation override requires resident experts without shared extents")
         if type(self.row_shard_prefill) is not bool or type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_prefill and row_shard_attention must be booleans")
         if self.row_shard_attention and not self.row_shard_prefill:
@@ -250,6 +252,19 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("minimum page capacity must be positive and at most the fixed page capacity")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
+
+    def forward_identity(self, steering):
+        """Precision and steering settings that distinguish compiled forwards over one checkpoint."""
+        fields = {}
+        if self.parameters.target_expert_activation is not None:
+            fields["target_expert_activation"] = self.parameters.target_expert_activation
+        if self.draft_head_quantization is not None:
+            fields["draft_head_quantization"] = self.draft_head_quantization
+        if self.draft_projection_quantization is not None:
+            fields["draft_projection_quantization"] = self.draft_projection_quantization
+        if steering is not None:
+            fields["steering_sidecar_sha256"] = steering.sha256.hex()
+        return fields
 
     @property
     def speculative_shapes(self):
@@ -404,6 +419,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     with transient_storage_context(core_storage):
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                     expert_activation=expert_activation,
+                                    target_expert_activation=config.parameters.target_expert_activation,
                                     expand_expert_scales=config.expand_expert_scales,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_projection_quantization=config.draft_projection_quantization,
@@ -531,12 +547,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
         forward_namespace = dict(tiered.identity_fields())
-        if config.draft_head_quantization is not None:
-            forward_namespace["draft_head_quantization"] = config.draft_head_quantization
-        if config.draft_projection_quantization is not None:
-            forward_namespace["draft_projection_quantization"] = config.draft_projection_quantization
-        if weights.steering is not None:
-            forward_namespace["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+        forward_namespace.update(config.forward_identity(weights.steering))
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity = hashlib.sha256(json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(

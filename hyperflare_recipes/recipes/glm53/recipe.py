@@ -97,6 +97,17 @@ class Glm53Parameters(RecipeParameters):
              " sharded attention weights on the fly with sequence-parallel KDA/MLA; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    target_expert_activation: str | None = param(
+        None,
+        flag="--target-expert-activation",
+        choices=("a4",),
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint and device policy",
+        help="use calibrated W4A4 for resident NVFP4-CSF target experts on SM120 during prefill, decode"
+             " and verification instead of two-term A4 prefill and A16 decode; changes model outputs",
+        status_label=lambda v: "target MoE W4A4" if v else None,
+    )
     draft_projection_quantization: str | None = param(
         None,
         flag="--draft-projection-quantization",
@@ -127,6 +138,8 @@ class Glm53Parameters(RecipeParameters):
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
     def __post_init__(self):
+        if self.target_expert_activation not in (None, "a4"):
+            raise ValueError("target_expert_activation must be None or 'a4'")
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -151,6 +164,11 @@ class Glm53Parameters(RecipeParameters):
                 raise UsageError("draft projection quantization requires positive learned draft depth")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+        if self.target_expert_activation is not None:
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise UsageError("--target-expert-activation requires resident experts without offload or shared extents")
+            if any(gpu.capability != (12, 0) for gpu in context.gpus):
+                raise UsageError("--target-expert-activation requires SM120 on every rank")
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -205,6 +223,8 @@ class Glm53Parameters(RecipeParameters):
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         result = super().to_dict(context)
+        if self.target_expert_activation is None:
+            result.pop("target_expert_activation", None)
         if (
             self.speculation is not None
             and self.draft_projection_quantization is not None
@@ -231,6 +251,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
+    if plan.parameters.target_expert_activation is not None:
+        from ignition.preparation.quantization import quantized_layers
+        from .weights import require_csf_target_experts
+
+        require_csf_target_experts(quantized_layers(json.loads((Path(snapshot) / "config.json").read_text())))
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
