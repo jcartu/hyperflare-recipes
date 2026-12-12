@@ -59,6 +59,63 @@ def _metadata(lengths, starts, device='cpu'):
     return m
 
 
+def test_ring_window_stage_aot_guards_exclude_compiled_kernel(monkeypatch, tmp_path):
+    import hyperflare_recipes
+    from triton.compiler import CompiledKernel
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.source_identity import source_roots
+    from hyperflare_recipes.recipes.inkling2 import attention
+    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE, PAGE_TOKENS
+
+    kernel = object.__new__(CompiledKernel)
+    kernel.module = None
+    ring = attention.PreparedRingWindow.__new__(attention.PreparedRingWindow)
+    ring.key_rings = torch.zeros((1, 16), dtype=torch.uint8)
+    ring.value_rings = torch.zeros((1, 16), dtype=torch.uint8)
+    ring._requests = 1
+    ring._tokens = 2
+    ring.kv_heads = 1
+    ring.dim = 4
+    ring.staged_pages = 1
+    ring._stage_prepared = True
+    ring._stage_compiled = kernel
+    ring._stage_grid = (1, PAGE_TOKENS, 1)
+    ring._stage_opts = {}
+    key = torch.zeros((2, 1, 4), dtype=torch.bfloat16)
+    value = torch.zeros_like(key)
+    metadata = _metadata([2], [0])
+    metadata.state_rows.zero_()
+    launches = []
+
+    def eager_launch(raw_kernel, compiled, arguments, grid, **options):
+        launches.append((raw_kernel, compiled))
+
+    monkeypatch.setattr(attention, 'launch_triton', eager_launch)
+    outputs = ring.stage(key, value, metadata)
+    assert launches == [(attention._stage_kv_kernel, kernel)]
+    assert [tuple(output.shape) for output in outputs] == [
+        (1, PAGE_TOKENS, 1, 4), (1, PAGE_TOKENS, 1, 4), (1,),
+    ]
+    assert all(output.dtype == KV_DTYPE for output in outputs[:2])
+
+    def aot_launch(raw_kernel, compiled, arguments, grid, **options):
+        # Stand in for the device write while tracing the real stage guard on CPU.
+        arguments[-1].copy_(arguments[6])
+
+    monkeypatch.setattr(attention, 'launch_triton', aot_launch)
+    with source_roots((('hyperflare_recipes', hyperflare_recipes.__path__[0]),)):
+        artifact = aot_forward(
+            attention.PreparedRingWindow.stage,
+            example_args=(ring, key, value, metadata),
+            options={'compile_threads': 1},
+        )
+    path = tmp_path / 'ring_window_aot.bin'
+    artifact.save_compiled_function(str(path))
+    metadata.lengths.fill_(1)
+    _, _, lengths = artifact(attention.PreparedRingWindow.stage, (ring, key, value, metadata))
+    assert lengths.tolist() == [1] and lengths.data_ptr() != metadata.lengths.data_ptr()
+
+
 def test_short_convolution_matches_canonical_packed_sequences():
     torch.manual_seed(7)
     m = _metadata([5, 2], [9, 0])
