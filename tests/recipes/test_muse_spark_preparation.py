@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import torch
+
 from google.protobuf.json_format import ParseDict
 
 from hyperflare_recipes.components.paged_batch import BatchInputs
@@ -96,3 +98,23 @@ def test_dflash_catalog_covers_width_one_and_packed_full_depth(tmp_path):
     ordinary = PreparationConfig()
     assert not ordinary.speculative_round_shapes
     assert ordinary.decode_tokens == ordinary.decode_samples == 4
+
+
+def test_dflash_preparation_releases_declaration_examples():
+    from ignition.components.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.muse_spark.dflash import SpeculativePreparation
+
+    draft = SimpleNamespace(block_size=8, attention=SimpleNamespace(window=16),
+                            text={"hidden_size": 64, "vocab_size": 128})
+    weights = SimpleNamespace(config=SimpleNamespace(draft=draft), shard=TensorParallelShard(0, 1))
+    requests = DeviceRequestState.allocate("cpu", vocab_size=128, capacity=2)
+    examples = SimpleNamespace(hidden=torch.empty(2, 64), logits=torch.empty(2, 128))
+    owner = SpeculativePreparation(weights, SimpleNamespace(backing=torch.empty(0)), requests, None, examples,
+        completion=None, frame=None, sequence=None, session=None, workspace=None, runtime=None,
+        vocabulary_runtime=None, context_runtime=None, embedding_runtime=None, preexpert_runtime=None,
+        coordinator=None)
+    assert owner.draft_scratch.logit_shape == (16, 128)
+    assert not any(isinstance(value, torch.Tensor) for value in vars(owner.draft_scratch).values())
+    owner.release_examples()
+    assert owner.scratch is None and owner.draft_scratch is None
+    assert owner.requests is requests and owner.pool.backing.device.type == "cpu"

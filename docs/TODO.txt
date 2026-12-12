@@ -89,10 +89,12 @@
     seeds 119 or 1234 and unchanged sampling defaults produce different text using
     step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
 
-[ ] Validate compiler-owned temporaries in complete GLM and Kimi exports. Migrate
-    Step, Muse, and MiMo from graph-buffer pools, then validate complete exports.
+[ ] Validate compiler-owned temporaries in complete GLM, Kimi, Step, Muse, and
+    MiMo exports, plus checkpoint-backed single-GPU paths (Step-5 MTP,
+    reference, and overlap; MiMo vision; Muse Spark checkpoint MoE and DFlash).
     Exercise native text/image transitions, speculative rollback, and full graph
-    catalogs with tensor parallelism. Measure fixed memory and KV capacity. See
+    catalogs with tensor parallelism, and measure fixed memory and KV capacity.
+    See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
 [ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split
@@ -168,7 +170,7 @@
     validation.
 
 [ ] Validate vision and speculative temporary storage in complete exported cores
-    across Qwen, GLM, DeepSeek V4, MiMo, Step, and Nemotron. Measure
+    across Qwen, GLM, DeepSeek V4, and Nemotron. Measure
     fixed memory and KV capacity with full catalogs and tensor parallelism;
     exercise alternating text/image graphs, proposal/verification, and rollback.
     See NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
@@ -413,11 +415,13 @@
 
 [ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
     `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
-    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, and `step5`,
-    which pass `correction_bias` without `num_valid_tokens`; and
-    `qwen38`, which calls unbiased `PreparedRouter` without
-    `num_valid_tokens`). Plain-scale DeepSeek V4.1 checkpoints require SM103
-    MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
+    masks `ids` via `metadata.positions >= 0`; `glm53` and `kimi3`, which pass
+    `correction_bias` without `num_valid_tokens`; and `qwen38`, which calls
+    unbiased `PreparedRouter` without `num_valid_tokens`). Both `mimo_v2` and
+    `step5` now pass `metadata.live_counts[:1]`, with full-checkpoint
+    padded-row CUDA qualification still open. Plain-scale DeepSeek V4.1
+    checkpoints require SM103 MXFP4 expert support (`_sm103_fp4_experts`
+    currently accepts only NVFP4
     storage) before valid-token routing can be qualified on SM103; the `csf`
     scale-compression route is not blocked by this prerequisite. Repeat
     compiled-layer replay and signed TP4 serving on SM120 PCIe and SM121 RoCE

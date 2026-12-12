@@ -563,6 +563,10 @@ def test_window_attention_tuning_uses_backed_continuation_rows(recipe, mode, tmp
             assert expected < key.shape[0]
             assert key[:expected].float().count_nonzero() == 0
             assert int(pool.memory_capacity[1]) == 7
+        elif recipe == "muse_spark":
+            assert operation.tuning_page_count == prepared.staged_key_shape[0]
+            assert prepared.attention_key is None
+            assert scratch.window_key.untyped_storage().data_ptr() != region.address
         else:
             assert operation.tuning_page_count == prepared.staged_key.shape[0]
             assert prepared.staged_key.untyped_storage().data_ptr() != region.address

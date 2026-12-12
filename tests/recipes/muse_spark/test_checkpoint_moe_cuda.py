@@ -73,7 +73,7 @@ def test_checkpoint_moe_e256_tp8_arithmetic(layer, tokens, valid):
     from hyperflare_recipes.components.route_finalizer import PreparedRouteFinalizer
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from ignition.preparation.compilation import compile_forward
-    from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+    from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.muse_spark.model import norm
     from hyperflare_recipes.recipes.muse_spark.weights import BF16Experts, MuseSparkWeightLoader
 
@@ -107,17 +107,27 @@ def test_checkpoint_moe_e256_tp8_arithmetic(layer, tokens, valid):
             output = torch.empty_like(raw_reference)
             with ExitStack() as resources:
                 if isinstance(experts, BF16Experts):
-                    op = PreparedBF16Experts(source, experts.gate_up, experts.down, ids, weights, output, count,
-                        buffers=GraphBufferPool("cuda").cursor())
+                    op = PreparedBF16Experts(source, experts.gate_up, experts.down, ids, weights, output, count)
+                    op.functional(session=None)
+                    def forward(prepared=op, destination=output):
+                        destination.copy_(prepared.run(source, ids, weights, count))
                 else:
                     session = resources.enter_context(PreparationSession(device="cuda:0", autotune=False, compile_workers=0))
                     arena = ScratchArena("cuda")
                     op = PreparedRoutedExperts(source, experts, ids, weights, output, session=session,
                         name="routes", workspace=arena)
-                    arena.finalize()
+                    # Standalone preparation binds during construction; read the selected
+                    # scale-math before functional() retires the binding.
                     scale_math = "dynamic_fast" if op.binding.fast_math else "dynamic_precise"
-                op()
-                run = compile_forward(op) if rank == 0 else op
+                    op.functional(session=session)
+                    arena.finalize()
+                    arena.freeze()
+                    arena.release_preparation()
+                    assert op.binding is op.scratch is None
+                    def forward(prepared=op, destination=output):
+                        destination.copy_(prepared(source, ids, weights, num_valid_tokens=count))
+                forward()
+                run = compile_forward(forward) if rank == 0 else forward
                 run()
                 if quantized:
                     session.freeze()

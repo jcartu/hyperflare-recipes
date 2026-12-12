@@ -114,13 +114,16 @@ independently without a shared model framework:
   or collective requests afterward while non-owning ranks still join completion
   and failure relays.
 - **Temporary lifetimes:** Prefer invocation-local tensors allocated in compiled
-  forwards over caller-owned scratch pools. Step, Muse, and MiMo retain
-  caller-owned graph-buffer pools whose cursors must reuse storage only after
-  the last consumer while keeping concurrent branches and draft context
-  disjoint. Preserve model-specific retention boundaries (Qwen image validation
-  before active metadata and prefill target residuals through feedback
-  absorption; recurrent correction/compressor records through accepted-state
-  commit; DeepSeek bounded decoder suffix disjoint from full prefill).
+  forwards over caller-owned scratch pools. Step (`step5`) and Muse
+  (`muse_spark`) now use compiler-planned forward-local temporaries rather than
+  caller-owned graph-buffer pools, keeping concurrent branches and draft context
+  disjoint (`mimo_v2` retains `GraphBufferPool` for decoder scratch, window
+  staging, and vision after `#260`); checkpoint-backed single-GPU and complete
+  multi-GPU export qualification remain tracked in `docs/TODO.txt`. Preserve model-specific retention
+  boundaries (Qwen image validation before active metadata and prefill target
+  residuals through feedback absorption; recurrent correction/compressor records
+  through accepted-state commit; DeepSeek bounded decoder suffix disjoint from
+  full prefill).
 
 ## Sampling and frontend assets
 

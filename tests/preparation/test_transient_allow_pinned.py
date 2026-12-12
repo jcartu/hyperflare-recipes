@@ -299,7 +299,8 @@ def test_kimi31_tune_local_slots_releases_fixtures_before_transient_exit(monkeyp
 
 
 def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_scale_scratch_survives(monkeypatch):
-    """Blocker #1: all 5 Step-5 and Muse Spark immutable checkpoint weights allocate via persistent helpers."""
+    """Immutable weights use persistent helpers; returned experts retain their mutable scale views."""
+    from b12x.moe import fused_moe
     from hyperflare_recipes.recipes.muse_spark import weights as muse_weights
     from hyperflare_recipes.recipes.step5 import vision_weights as step5_vision
     from hyperflare_recipes.recipes.step5 import weights as step5_weights
@@ -335,26 +336,49 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     assert torch.equal(s_head[:4], src_head)
     assert torch.all(s_head[4:] == 0)
 
-    # Verify Step-5 ModelWeights.load retains mutable scale_scratch across strict transient exit
-    class _Step5Stub:
+    # Use the routed layer and scale-view builders without running checkpoint quantization on CUDA.
+    class _Step5Stub(step5_weights.Step5WeightLoader):
         def __init__(self, manifest, device, *, shard, progress=None, mtp=True, expert_scale_compression=None):
-            self.config = SimpleNamespace(hidden=8, layers=0, text={"num_nextn_predict_layers": 0})
-            self.scale_scratch = (torch.ones(16, dtype=torch.uint8),)
+            self.device, self.shard = device, shard
+            self.expert_scale_compression = expert_scale_compression
+            self.config = SimpleNamespace(
+                hidden=64, layers=1, attention=lambda _: SimpleNamespace(heads=1, kv_heads=1, dimension=64, window=1),
+                expert_format=lambda _: "bf16",
+                text=dict(hidden_size=64, moe_layer_list=[0], moe_num_experts=1, moe_intermediate_size=128,
+                          share_expert_dim=32, swiglu_limits=[1.0]),
+            )
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
-            return False
+            for value, buffer in enumerate(self.scale_scratch, start=1):
+                buffer.view(torch.uint8).fill_(value)
 
         def load_tensor(self, name, extent=None):
-            return torch.zeros((4, 8), dtype=torch.bfloat16)
+            return torch.zeros((4, self.config.hidden), dtype=torch.bfloat16)
 
         def norm(self, name, width):
             return torch.ones(width, dtype=torch.float32)
 
         def head(self, name):
-            return s_head
+            return self.load_tensor(name)
+
+        def load_linear(self, name, *, columns=None):
+            return self.load_tensor(name)
+
+        def load_linear_group(self, names, *, row_ranges):
+            return self.load_tensor(names[0])
+
+        def mlp(self, prefix, intermediate):
+            return step5_weights.MLPWeights(self.load_tensor(prefix), self.load_tensor(prefix))
+
+        def load_bf16_experts_as_nvfp4(self, prefix, *, scale_scratch, **kwargs):
+            return fused_moe.PackedWeights(
+                w13=torch.empty((1, 256, 32), dtype=torch.uint8), w2=torch.empty((1, 64, 64), dtype=torch.uint8),
+                w13_block_scales=scale_scratch[0], w2_block_scales=scale_scratch[1],
+                w13_global_scales=torch.ones(1), w2_global_scales=torch.ones(1),
+            )
 
     monkeypatch.setattr(step5_weights, "Step5WeightLoader", _Step5Stub)
     monkeypatch.setattr(step5_vision.VisionWeights, "load", classmethod(lambda cls, loader: "stub-vision"))
@@ -362,13 +386,16 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     s_loaded = step5_weights.ModelWeights.load(
         object(),
         torch.device("cpu"),
-        shard=SimpleNamespace(partition=lambda width: (0, width)),
+        shard=SimpleNamespace(partition=lambda width, alignment=1: (0, width), replicated_partition=lambda width: (0, width)),
         mtp=False,
         expert_scale_compression="csf",
         core_storage=s_storage,
     )
     assert s_storage.calls == [False]
-    assert len(s_loaded.scale_scratch) == 1 and int(s_loaded.scale_scratch[0].sum()) == 16
+    experts = s_loaded.layers[0].experts
+    for view, shape, value in ((experts.w13_block_scales, (1, 256, 4), 1), (experts.w2_block_scales, (1, 64, 8), 2)):
+        assert view.shape == shape
+        assert (view.view(torch.uint8) == value).all()
 
     # 2. Step-5 VisionWeights QKV weight and bias use persistent_empty
     v_loader = SimpleNamespace(
