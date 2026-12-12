@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from hyperflare_recipes.components.moe import slice_valid_tokens
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
@@ -1099,7 +1100,7 @@ class PreparedDecoder:
                 moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                     scratch=layer_scratch.moe, workspace=workspaces,
                     projection_workspace=workspaces, prefill=state.mode == "prefill",
-                    num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
+                    num_valid_tokens=state.gdn.num_tokens,
                     reserve_sms=moe_reserve_sms,
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
@@ -1728,10 +1729,19 @@ class PreparedDecoder:
         self._runtime = self._barrier_runtime = self._coordinator = None
 
     @staticmethod
-    def _prepare_ffn_shard(moe, mixed_shard: torch.Tensor) -> torch.Tensor:
+    def _prepare_ffn_shard(
+        moe,
+        mixed_shard: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         from hyperflare_recipes.components.moe import RouteRecord
 
-        route_ids, route_weights, gate = moe.route_shard_runtime(mixed_shard)
+        route_ids, route_weights, gate = (
+            moe.route_shard_runtime(mixed_shard)
+            if num_valid_tokens is None
+            else moe.route_shard_runtime(mixed_shard, num_valid_tokens=num_valid_tokens)
+        )
         packed_routes = RouteRecord.empty(route_ids.shape[0], route_ids.shape[1], route_ids.device)
         packed_routes.write(route_ids, route_weights)
         # Pad the [st, 1] BF16 shared gate so total packed row width is 32-aligned (64 bytes).
@@ -1756,18 +1766,23 @@ class PreparedDecoder:
         return moe.run_gathered_runtime(mixed_full, route_ids, route_weights, gate_full)
 
     def _prepare_layer_ffn_shard(
-        self, layer_index: int, moe, mixed_shard: torch.Tensor
+        self,
+        layer_index: int,
+        moe,
+        mixed_shard: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None] | None]:
         if self.row_shard_ffn_pack[layer_index] == "a4_routes":
             from hyperflare_recipes.components.row_shard_pack import pack_a4_routes
 
             packed_gate = bool(getattr(moe, "_packed_router_gate", False))
             route_ids, route_weights, shared_gate = moe.route_shard_runtime(
-                mixed_shard, include_shared_gate=packed_gate
+                mixed_shard, include_shared_gate=packed_gate, num_valid_tokens=num_valid_tokens
             )
             x_q, x_sf = moe.a4_quant_shard_runtime(mixed_shard)
             return pack_a4_routes(x_q, x_sf, route_ids, route_weights), (mixed_shard, shared_gate)
-        return self._prepare_ffn_shard(moe, mixed_shard), None
+        return self._prepare_ffn_shard(moe, mixed_shard, num_valid_tokens=num_valid_tokens), None
 
     @staticmethod
     def _run_local_shared(
@@ -1847,6 +1862,11 @@ class PreparedDecoder:
         steering = getattr(self.weights, "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
+        live = runtime.gdn.num_tokens
+        valid_a = slice_valid_tokens(live, 0, h)
+        valid_b = slice_valid_tokens(live, h, h)
+        valid_a_sh = slice_valid_tokens(live, self.shard_offset_a, self.shard_tokens)
+        valid_b_sh = slice_valid_tokens(live, self.shard_offset_b, self.shard_tokens)
         # Layer 0 stays un-sharded so PLE runs on the full [tokens, 10240] residual before row sharding.
         attn_hc0, attention0, mlp_hc0, moe0 = self.layers[0]
         cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[0]
@@ -1863,14 +1883,14 @@ class PreparedDecoder:
             att_a = steer_attention(att_a, layer0_steering, token_scale[:h])
         res_a, norm_a = attn_hc0.combine_norm_runtime(res_a, att_a, attn_inj_a)
         mixed_a, mlp_inj_a = mlp_hc0.mix_runtime(res_a, norm_a)
-        moe_a = moe0(mixed_a)
+        moe_a = moe0(mixed_a, num_valid_tokens=valid_a)
         att_b = cr_att_1.finish(p_att_b, moe_a)
         p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
         if layer0_steering is not None:
             att_b = steer_attention(att_b, layer0_steering, token_scale[h:])
         res_b, norm_b = attn_hc0.combine_norm_runtime(res_b, att_b, attn_inj_b)
         mixed_b, mlp_inj_b = mlp_hc0.mix_runtime(res_b, norm_b)
-        moe_b = moe0(mixed_b)
+        moe_b = moe0(mixed_b, num_valid_tokens=valid_b)
         mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
         p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
         res_a = mlp_hc0.combine_runtime(res_a, mlp_a, mlp_inj_a)
@@ -2084,7 +2104,7 @@ class PreparedDecoder:
                     att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
+                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh, num_valid_tokens=valid_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.finish_sequence_runtime(
@@ -2130,7 +2150,7 @@ class PreparedDecoder:
                     att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
+                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh, num_valid_tokens=valid_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(gathered_b, ffn_a_send))
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.attend_project_runtime(stage_b, gathered_b)
@@ -2165,7 +2185,7 @@ class PreparedDecoder:
                     att_a = steer_attention(att_a, layer_steering, scale_a)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
+                ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh, num_valid_tokens=valid_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 ffn_a_full = cr_ffn_0.finish(p_ffn_a, ffn_a_send if shared_a_sh is None else shared_a_sh)
@@ -2180,7 +2200,7 @@ class PreparedDecoder:
                 att_b = steer_attention(att_b, layer_steering, scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b_sh, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
-            ffn_b_send, shared_src_b = self._prepare_layer_ffn_shard(index, moe, mixed_b_sh)
+            ffn_b_send, shared_src_b = self._prepare_layer_ffn_shard(index, moe, mixed_b_sh, num_valid_tokens=valid_b_sh)
             mlp_a = cr_mlp_0.finish(p_mlp_a, ffn_b_send)
 
             if index < last_layer:
@@ -2271,6 +2291,9 @@ class PreparedDecoder:
         steering = getattr(self.weights, "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
+        live = runtime.gdn.num_tokens
+        valid_a = slice_valid_tokens(live, 0, h)
+        valid_b = slice_valid_tokens(live, h, h)
         res_a, res_b = residual[:h], residual[h:]
         norm_a = norm_b = None
         normalized = None
@@ -2413,7 +2436,7 @@ class PreparedDecoder:
                 att_a = steer_attention(att_a, layer_steering, token_scale[:h])
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
             mixed_a, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-            moe_a = moe(mixed_a)
+            moe_a = moe(mixed_a, num_valid_tokens=valid_a)
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
@@ -2421,7 +2444,7 @@ class PreparedDecoder:
                 att_b = steer_attention(att_b, layer_steering, token_scale[h:])
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
-            moe_b = moe(mixed_b)
+            moe_b = moe(mixed_b, num_valid_tokens=valid_b)
             mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
 
             p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))

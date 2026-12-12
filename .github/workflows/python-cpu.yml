@@ -187,6 +187,20 @@ jobs:
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py
+      - name: Run CPU prefill-routing regressions
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/components/test_roce_reduce_scatter_addend.py \
+            tests/recipes/test_glm53_moe_sm_reservation.py \
+            tests/recipes/test_kimi31_prefill_pipeline.py \
+            tests/recipes/test_kimi31_row_shard_prefill.py \
+            tests/recipes/test_pipelined_valid_tokens_and_ds4_residual.py \
+            tests/recipes/test_qwen38_decoder_capacity.py \
+            tests/recipes/test_steering_sidecar.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

@@ -287,9 +287,15 @@ class PreparedLayer:
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
         routes = self.router(self.router_projection(normalized), metadata)
         routed = self.experts(normalized, routes.ids, routes.weights)
-        shared = (self.shared(normalized) if pending is None
-                  else self.concurrent_shared.finish(pending, routed))
-        output = self.mlp_reduce(routed, addend=shared)
+        if (pending is None
+                and not getattr(self.mlp_reduce, "fused_addend", False)
+                and getattr(self.shared, "supports_residual", False)):
+            summed = self.shared(normalized, residual=routed)
+            output = summed if self.mlp_reduce.single else self.mlp_reduce(summed)
+        else:
+            shared = (self.shared(normalized) if pending is None
+                      else self.concurrent_shared.finish(pending, routed))
+            output = self.mlp_reduce(routed, addend=shared)
         if self.post is None:
             return (output, residual, post, comb), records
         result = self.post(output, residual, post, comb, torch.empty_like(residual))
