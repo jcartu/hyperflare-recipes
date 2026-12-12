@@ -94,6 +94,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_head_calibration(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_calibration
+
+    @property
     def markov_head_quantization(self) -> str | None:
         return self.parameters.draft_quantization.markov_head_quantization
 
@@ -120,6 +124,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek V4 Markov head quantization must be omitted, nvfp4, or fp8")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and self.draft_tokens < 1:
             raise ValueError("draft head quantization requires positive learned draft depth")
+        if self.draft_head_calibration is not None:
+            if not isinstance(self.draft_head_calibration, str) or not self.draft_head_calibration.strip():
+                raise ValueError("draft head calibration requires a non-empty file path")
+            if not self.dspark or self.draft_tokens < 1:
+                raise ValueError("draft head calibration requires positive learned draft depth")
+            if self.draft_head_quantization != "nvfp4":
+                raise ValueError("draft head calibration requires nvfp4 draft head quantization")
 
         image_capacity(self.max_active, self.image_concurrency)
         if type(self.stream_overlap) is not bool:
@@ -262,7 +273,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                     draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization)
+                                    draft_head_calibration=config.draft_head_calibration,
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    group=group)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -631,6 +644,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "device": config.devices[rank],
         "weights_bytes": weights.allocated_bytes,
         "draft_head_quantization": config.draft_head_quantization,
+        "draft_head_calibration": config.draft_head_calibration,
         "markov_head_quantization": config.markov_head_quantization,
         "mapped_host_bytes": 0,
         "offloaded_bytes": 0,

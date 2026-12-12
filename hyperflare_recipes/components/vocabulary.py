@@ -150,11 +150,8 @@ class PreparedVocabularyProjection:
 _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
-def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
-    """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
-    from b12x.gemm.blockscaled import pack_weight
-    from b12x.quantization import swizzle_block_scale
-
+def _quantize_nvfp4_tensors(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
+    """Quantize chunk-dequantized FP32 [chunk, columns] rows into NVFP4 nibbles, E4M3 scales, and gain."""
     global_scale = (6.0 * 448.0) / max_abs.float().clamp_min(1e-8)
     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
     scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
@@ -174,31 +171,95 @@ def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: i
         scales[start:end] = scale.view(-1, columns // 16)
     gain = persistent_empty((1,), dtype=torch.float32, device=device)
     gain.copy_((1.0 / global_scale).reshape(1).float())
+    return values, scales, gain
+
+
+def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
+    """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    values, scales, gain = _quantize_nvfp4_tensors(
+        rows, columns, device=device, rows_per_chunk=rows_per_chunk, max_abs=max_abs, read_chunk=read_chunk,
+    )
     return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
                        global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
 
 
 @torch.no_grad()
-def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
+def _nvfp4_draft_head_tensors(
+    weight: torch.Tensor,
+    *,
+    rows_per_chunk: int = 1024,
+    alignment: torch.Tensor | None = None,
+    channel_scale: torch.Tensor | None = None,
+):
+    if type(rows_per_chunk) is not int or rows_per_chunk < 1:
+        raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
+    # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
+    if (
+        weight.ndim != 2
+        or not weight.numel()
+        or weight.dtype != torch.bfloat16
+        or weight.shape[1] % 128
+        or weight.shape[0] % 64
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
+    rows, columns = weight.shape
+    if alignment is None and channel_scale is None:
+        max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
+        for start in range(0, rows, rows_per_chunk):
+            max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+        return _quantize_nvfp4_tensors(
+            rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+            read_chunk=lambda start, end: weight[start:end].float(),
+        )
+    from .draft_wsp_realign import transform_weight_chunk, validate_weight_transform
+
+    alignment_t, scale = validate_weight_transform(
+        columns, device=weight.device, alignment=alignment, channel_scale=channel_scale,
+    )
+    max_abs = torch.zeros((), dtype=torch.float32, device=weight.device)
+    for start in range(0, rows, rows_per_chunk):
+        transformed = transform_weight_chunk(
+            weight[start:start + rows_per_chunk], alignment_t=alignment_t, channel_scale=scale,
+        )
+        max_abs = torch.maximum(max_abs, transformed.abs().amax())
+    if not max_abs.isfinite():
+        raise ValueError("transformed NVFP4 draft head weights must be finite")
+    return _quantize_nvfp4_tensors(
+        rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+        read_chunk=lambda start, end: transform_weight_chunk(
+            weight[start:end], alignment_t=alignment_t, channel_scale=scale,
+        ),
+    )
+
+
+@torch.no_grad()
+def nvfp4_draft_head(
+    weight: torch.Tensor,
+    *,
+    rows_per_chunk: int = 1024,
+    alignment: torch.Tensor | None = None,
+    channel_scale: torch.Tensor | None = None,
+):
     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
 
     E4M3 scales cover 16 values and one amax-derived FP32 gain covers the shard. A
     proposal distribution only has to be the q that generated it, so verification
-    keeps the BF16 head and stays exact.
+    keeps the BF16 head and stays exact. Optional export-time ``alignment`` and
+    ``channel_scale`` transforms stream per chunk without materializing a dense
+    copy of the vocabulary head.
     """
-    if rows_per_chunk < 1:
-        raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
-    rows, columns = weight.shape
-    # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
-    if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
-        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
-    max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
-    for start in range(0, rows, rows_per_chunk):
-        max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
-    return _quantize_nvfp4_blocks(
-        rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
-        read_chunk=lambda start, end: weight[start:end].float(),
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    values, scales, gain = _nvfp4_draft_head_tensors(
+        weight, rows_per_chunk=rows_per_chunk, alignment=alignment, channel_scale=channel_scale,
     )
+    return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+                       global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
 
 
 @torch.no_grad()

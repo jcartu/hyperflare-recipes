@@ -472,8 +472,21 @@ class DraftQuantizationParameters(ParameterGroup):
         default_label="checkpoint precision",
         help="prepare the draft Markov transition projection in a quantized format",
     )
+    draft_head_calibration: str | None = param(
+        None,
+        flag="--draft-head-calibration",
+        metavar="PATH",
+        value_type=str,
+        enabled_attr="draft_head_calibration_enabled",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="none",
+        help="local safetensors calibration file with quantized_states and reference_states for "
+             "export-time WSP and SmoothQuant alignment of an NVFP4 draft head",
+    )
     draft_head_choices: tuple[str, ...] = ()
     draft_head_help_extra: str | None = None
+    draft_head_calibration_enabled: bool = False
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
     default_method: str | None = None
@@ -508,6 +521,15 @@ class DraftQuantizationParameters(ParameterGroup):
                 raise UsageError(f"--draft-body-quantization is not supported for {alias}")
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
+        if self.draft_head_calibration is not None:
+            if not self.draft_head_calibration_enabled:
+                raise UsageError(f"--draft-head-calibration is not supported for {alias}")
+            if not isinstance(self.draft_head_calibration, str) or not self.draft_head_calibration.strip():
+                raise UsageError("--draft-head-calibration requires a non-empty file path")
+            if spec is None or spec.draft_tokens < 1:
+                raise UsageError("--draft-head-calibration requires positive learned draft depth")
+            if self.draft_head_quantization != "nvfp4":
+                raise UsageError("--draft-head-calibration requires --draft-head-quantization nvfp4")
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         if context.root is None or context.root.speculation is None:
@@ -529,6 +551,8 @@ class DraftQuantizationParameters(ParameterGroup):
             section["draft_body_quantization"] = self.draft_body_quantization
         if self.markov_head_choices:
             section["markov_head_quantization"] = self.markov_head_quantization
+        if self.draft_head_calibration is not None:
+            section["draft_head_calibration"] = self.draft_head_calibration
         return {"speculation": section} if section else {}
 
     def status_parts(self, context: ParameterContext) -> list[str]:

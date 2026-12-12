@@ -82,7 +82,8 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=True,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, draft_head_calibration=None,
+             markov_head_quantization=None, group=None):
         from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
         config = ModelConfig.load(manifest.metadata_path)
         before = allocated_tensor_bytes(device)
@@ -94,7 +95,20 @@ class ModelWeights:
             draft = DSparkWeights.load(loader, markov_head_quantization=markov_head_quantization) if dspark else None
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
-                    draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                    if draft_head_calibration is not None:
+                        from hyperflare_recipes.components.draft_wsp_realign import (
+                            load_draft_head_calibration,
+                            realign_nvfp4_draft_head,
+                        )
+                        calibration = load_draft_head_calibration(draft_head_calibration, device=device)
+                        folded_norm, draft_head = realign_nvfp4_draft_head(
+                            draft.norm, head, calibration, group=group
+                        )
+                        # Preserve draft.norm's persistent arena allocation in place.
+                        draft.norm.copy_(folded_norm)
+                        draft = replace(draft, draft_head=draft_head)
+                    else:
+                        draft = replace(draft, draft_head=nvfp4_draft_head(head))
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
             vision = {
