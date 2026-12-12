@@ -10,7 +10,12 @@ import torch
 
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.weights import MLPWeights
-from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
+from ignition.preparation.persistent import (
+    allocated_tensor_bytes,
+    persistent_cat,
+    persistent_copy,
+)
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
@@ -49,7 +54,7 @@ class DSparkWeights:
     draft_head: object | None = None
 
     @classmethod
-    def load(cls, loader, *, markov_head_quantization=None):
+    def load(cls, loader, *, markov_head_quantization=None, calibrated_draft_norm=False):
         c, shard = loader.config.draft, loader.shard
         last = f"mtp.{c.layers - 1}"
         return cls(
@@ -57,7 +62,7 @@ class DSparkWeights:
             loader.load_linear("mtp.0.main_proj"),
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(c.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
-            loader.load_tensor(last + ".norm.weight"),
+            loader.load_tensor(last + ".norm.weight", temporary=calibrated_draft_norm),
             loader.load_head_mix(last + "."),
             loader.load_tensor(last + ".markov_head.markov_w1.weight"),
             loader.load_tensor(
@@ -79,22 +84,57 @@ class ModelWeights:
     draft: DSparkWeights | None
     vision: dict
     allocated_bytes: int
+    draft_head_calibration_sha256: str | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=True,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, draft_head_calibration=None,
+             markov_head_quantization=None, group=None):
         from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
         config = ModelConfig.load(manifest.metadata_path)
+        if draft_head_calibration is not None and (
+            not dspark or draft_head_quantization != "nvfp4"
+        ):
+            raise ValueError(
+                "draft_head_calibration requires dspark=True and draft_head_quantization='nvfp4'"
+            )
         before = allocated_tensor_bytes(device)
+        calibrated_draft_norm = draft_head_calibration is not None
+        calibration_sha256 = None
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_tensor("head.weight", extent=slice(*shard.partition(129280, alignment=64)))
             head_mix = loader.load_head_mix("")
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
-            draft = DSparkWeights.load(loader, markov_head_quantization=markov_head_quantization) if dspark else None
+            draft = (
+                DSparkWeights.load(
+                    loader,
+                    markov_head_quantization=markov_head_quantization,
+                    calibrated_draft_norm=calibrated_draft_norm,
+                )
+                if dspark
+                else None
+            )
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
-                    draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                    if draft_head_calibration is not None:
+                        from hyperflare_recipes.components.draft_wsp_realign import (
+                            load_draft_head_calibration,
+                            realign_nvfp4_draft_head,
+                        )
+                        calibration = load_draft_head_calibration(draft_head_calibration, device=device)
+                        calibration_sha256 = calibration.sha256
+                        folded_norm, draft_head = realign_nvfp4_draft_head(
+                            draft.norm, head, calibration, group=group
+                        )
+                        # Store the SmoothQuant-folded gain in a fresh persistent unprovenanced
+                        # tensor so declare_weights never attaches stale checkpoint provenance.
+                        folded = persistent_copy(folded_norm.contiguous())
+                        record_numeric_tensor(folded)
+                        draft = replace(draft, norm=folded, draft_head=draft_head)
+                        del calibration, folded_norm
+                    else:
+                        draft = replace(draft, draft_head=nvfp4_draft_head(head))
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
             vision = {
@@ -113,6 +153,7 @@ class ModelWeights:
             draft,
             vision,
             allocated_tensor_bytes(device) - before,
+            draft_head_calibration_sha256=calibration_sha256,
         )
 
 

@@ -143,5 +143,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   over RoCEnante. At TP2 concurrency 16 with 8,192-token chunks on GB10, fixed
   allocations take 85.3 GiB/rank with 14.4 GiB KV cache at the 4 GiB reserve
   (image requests and four-Spark TP4 are unqualified on GB10).
-- **Flags:** `--draft-head-quantization`, `--markov-head-quantization`, and
-  `--no-stream-overlap`.
+- **Flags:** `--draft-head-quantization`, `--draft-head-calibration` (folds
+  WSP and SmoothQuant scales from a local safetensors calibration artifact into
+  the single-consumer DSpark draft norm before NVFP4 draft-head packing),
+  `--markov-head-quantization`, and `--no-stream-overlap`.
