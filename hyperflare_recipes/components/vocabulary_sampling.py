@@ -208,7 +208,7 @@ def _score_tiles(
     invalid = tl.sum(((value != value) | (value == float("inf"))).to(tl.int32), 0) != 0
     if tile == 0:
         invalid |= ~_row_live(Slots, Generations, LiveRows, Generation, Status, request_row, CAPACITY, BATCH, RUNNING)
-    if not SAMPLE:
+    if not SAMPLE and TopK is not None:
         top_k = tl.load(TopK + slot)
         invalid |= (top_k > 0) & (top_k < VOCAB)
         invalid |= (tl.load(Params + slot * 6 + 1) != 1) | (tl.load(Params + slot * 6 + 2) != 0)
@@ -863,11 +863,24 @@ def _complete_block(
     tl.store(Increment + row, tl.where(valid, RESERVATION, 0))
 
 
-class PreparedVocabularySoftmax:
-    """Full-softmax or greedy target distributions, retaining only local FP32 p.
+def sampling_policy_uses_filters(sampling) -> bool:
+    """Return whether a declared sampling policy permits top-k, top-p, or min-p filtering."""
+    if sampling is None:
+        return False
+    return (
+        sampling.top_p != 1
+        or sampling.top_k > 0
+        or sampling.min_p != 0
+        or bool({"top_p", "top_k", "min_p"} & set(sampling.ranges))
+    )
 
-    Top-k, top-p and min-p filters must be disabled in the declared serving
-    policy. Unexpected device filter state invalidates the row. Penalties,
+
+class PreparedVocabularySoftmax:
+    """Local FP32 distributions with global target cutoffs and full-softmax proposals.
+
+    Targets apply top-k, then top-p including boundary ties, then min-p.
+    Fixed unfiltered policies can omit the radix passes; unexpected filters then
+    invalidate the row. Proposals retain the distribution used for the draw. Penalties,
     temperature and grammar use global token IDs and the committed histogram.
     """
 
@@ -888,6 +901,7 @@ class PreparedVocabularySoftmax:
         coordinator,
         name,
         workspace=None,
+        apply_filters=False,
         embedding=None,
         head=None,
         pending=None,
@@ -1030,6 +1044,12 @@ class PreparedVocabularySoftmax:
             name=name + ".statistics",
             has_gate=self.step_gated,
         )
+        self.filter_gather = None
+        if not sample and apply_filters:
+            self.filter_gather = PreparedAllGather(
+                self.scratch["summary"], self.scratch["gathered"], runtime=runtime,
+                session=session, coordinator=coordinator, name=name + ".cutoffs", has_gate=True,
+            )
         self.step_gate_kernel = None
         self.steps = None
 
@@ -1089,7 +1109,7 @@ class PreparedVocabularySoftmax:
                 state.generation,
                 state.status,
                 state.parameters,
-                state.top_k,
+                state.top_k if self.filter_gather is None else None,
                 state.grammar_mask,
                 state.grammar_enabled,
                 self.seeds,
@@ -1217,11 +1237,42 @@ class PreparedVocabularySoftmax:
                                               if id(value) in names)
                 operation.args = tuple(None if id(value) in names else value for value in operation.args)
         self.gather.functional(session=session)
+        if self.filter_gather is not None:
+            self.filter_gather.functional(session=session)
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
         self.sample_indices = self.sample_limits = None
         self._step_gate_views = ()
         return self
+
+    def _filtered_target(self, local):
+        from .vocabulary_filter import filter_scores
+
+        def launch(operation):
+            if local is None:
+                operation()
+            else:
+                args = list(operation.args)
+                for index, name in operation.local_slots:
+                    args[index] = local[name]
+                launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+
+        score, summary, normalize = self.steps[0]
+        scratch = self.scratch if local is None else local
+        scores = self.probabilities if local is None else local["probabilities"]
+        indices = self.sample_indices if local is None else local["sample_indices"]
+        launch(score)
+        launch(summary)
+        records = self.gather(scratch["summary"], output=scratch["gathered"])
+        active_gate = filter_scores(
+            scores, indices, scratch["partials"], records, self.slots, self.state.parameters,
+            self.state.top_k, self.filter_gather, width=self.width,
+            vocabulary=self.state.vocab_size, world=self.world,
+        )
+        launch(summary)
+        self.filter_gather(scratch["summary"], output=scratch["gathered"], gate=active_gate)
+        launch(normalize)
+        return scores
 
     def prepare_proposal_step_gates(self, token_limits, *, valid, tokens, confidence=None):
         """Compute per-step proposal execution gates and clear inactive slots once per round."""
@@ -1307,6 +1358,8 @@ class PreparedVocabularySoftmax:
                             ("tile_masses", tile_masses), ("confidence", confidence)):
             if value is not None:
                 local[name] = value
+        if self.filter_gather is not None:
+            return self._filtered_target(local), local["valid"], None
         if self.step_gate_kernel is not None:
             if step_gates is not None:
                 _tensor(
@@ -1343,6 +1396,8 @@ class PreparedVocabularySoftmax:
         return local["probabilities"], local["valid"], local.get("tokens")
 
     def __call__(self):
+        if self.filter_gather is not None and self.steps is not None:
+            return self._filtered_target(None)
         if self.steps is None:
             raise RuntimeError("vocabulary distributions require preparation")
         if self.step_gate_kernel is not None:

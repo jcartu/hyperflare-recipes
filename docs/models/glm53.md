@@ -38,6 +38,12 @@ reasoning effort is `max`.
   `--row-shard-prefill`).
 - `--draft-projection-quantization nvfp4`: quantizes eligible BF16 MTP draft
   projections to NVFP4.
+- `--vocabulary-parallel-sampling`: opt-in vocabulary-sharded MTP proposal,
+  distributed inclusive top-k/top-p/min-p target filtering, and block rejection
+  sampling on single-host SM120 TP2/TP4 with positive learned draft depth.
+  Trims full-vocabulary collective and declaration logit storage to request
+  concurrency; exported-core Layer-3 qualification and A/B timing remain open
+  in [docs/TODO.txt](../TODO.txt).
 - `--steering-sidecar PATH`: removes up to two orthonormal directions from
   attention outputs scaled per request by `core_parameters.steering_scale` in
   `[0, 1]`.

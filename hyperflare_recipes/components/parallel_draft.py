@@ -731,6 +731,7 @@ class PreparedParallelDraftRound:
         )
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
+            apply_filters=bool(getattr(o, "vocabulary_filter_targets", False)),
             tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b], **index_kwargs)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,

@@ -69,6 +69,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -1831,6 +1832,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=use_vp_sampling,
+                vocabulary_filter_targets=sampling_policy_uses_filters(RECIPE.sampling_defaults),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,

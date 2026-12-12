@@ -51,8 +51,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
     executes single-GPU full-vocabulary sampling while retaining the
     vocabulary-parallel `markov_head` LCM partition layout). Requires positive
-    draft depth, BF16 or FP8 Markov weights (rejects NVFP4 Markov), and
-    disabled top-k/top-p/min-p. Changes Markov partition layout (needs fresh
+    draft depth and BF16 or FP8 Markov weights (rejects NVFP4 Markov). Supports
+    distributed inclusive top-k, top-p, and min-p target filtering when declared
+    by the recipe sampling policy, while fixed-unfiltered policies omit the
+    radix passes. Changes Markov partition layout (needs fresh
     weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
     remain open in [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and

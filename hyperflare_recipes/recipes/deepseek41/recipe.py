@@ -263,16 +263,6 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
             if self.draft_quantization.markov_head_quantization == "nvfp4":
                 raise UsageError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
-            if context.recipe is not None:
-                sampling = context.recipe.sampling_defaults
-                if (
-                    sampling.top_p != 1 or sampling.top_k > 0 or sampling.min_p != 0
-                    or {"top_p", "top_k", "min_p"} & sampling.ranges.keys()
-                ):
-                    raise UsageError(
-                        "--vocabulary-parallel-sampling requires a sampling policy without"
-                        " top-k, top-p, or min-p filtering"
-                    )
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             if context.world_size is not None and context.world_size not in allowed_vocab:
                 allowed = " or ".join(map(str, allowed_vocab))

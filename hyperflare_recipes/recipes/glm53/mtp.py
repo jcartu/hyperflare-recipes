@@ -217,7 +217,7 @@ class PreparedMTP:
 
     def __init__(self, weights, state, metadata, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, cache_only=False, max_cache_pages=None, scratch=None,
-                 context=None, row_shard_runtime=None):
+                 context=None, row_shard_runtime=None, vocabulary_parallel=False):
         from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention, Glm5NextTextMoE
 
         config = deepcopy(weights.tree.config.text_config)
@@ -300,10 +300,11 @@ class PreparedMTP:
                     runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce",
                     has_addend=True)
             self.local_logits = buffer(rows, 154880 // weights.shard.world_size)
-            self.logits = buffer(rows, 154880)
+            self.logits = self.local_logits if vocabulary_parallel else buffer(rows, 154880)
             head = weights.mtp.draft_head if weights.mtp.draft_head is not None else weights.head
             self.head = PreparedVocabularyProjection(self.hidden, head,
-                self.local_logits, self.logits, runtime=vocabulary_runtime, coordinator=coordinator,
+                self.local_logits, self.logits, gather=not vocabulary_parallel,
+                runtime=vocabulary_runtime, coordinator=coordinator,
                 session=session, name=f"{name}.lm_head", workspace=workspace)
 
     def rebind_pages(self):

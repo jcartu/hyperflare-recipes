@@ -59,6 +59,7 @@ class SpeculativePreparation:
         result_runtime=None,
         block_proposal_broadcast=False,
         vocabulary_parallel_sampling=False,
+        vocabulary_filter_targets=False,
         sampling_runtime=None,
         logprob_runtime=None,
         block_size=None,
@@ -74,6 +75,7 @@ class SpeculativePreparation:
             "runtime": runtime, "vocabulary_runtime": vocabulary_runtime, "coordinator": coordinator
         }
         self.vocabulary_parallel_sampling = vocabulary_parallel_sampling
+        self.vocabulary_filter_targets = bool(vocabulary_filter_targets)
         self.sampling_runtime, self.logprob_runtime = sampling_runtime, logprob_runtime
         self.markov_runtime = markov_runtime
         # Only sampling uses the result channel; model forwards receive the collectives above.

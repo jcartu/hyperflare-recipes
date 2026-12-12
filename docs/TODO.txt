@@ -530,3 +530,10 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Qualify `glm53` `--vocabulary-parallel-sampling` via full `ignition export`
+    and live `flare run` serving on single-host SM120 TP2 and TP4 (default
+    `top_p=0.95` policy and mixed `top_k`/`top_p`/`min_p` batches), including
+    A/B decode latency and output parity against default full-vocabulary
+    replicated sampling. Close when exported-core serving parity and latency
+    checks pass on SM120.

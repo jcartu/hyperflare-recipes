@@ -491,3 +491,125 @@ def test_functional_distributions_and_verification_return_local_replay_values(fp
             torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
     assert proposal.scratch is None and verification.scratch is None
     graph.reset()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_target_filtered_sampling_parity_and_compiled_cuda_graph(compact):
+    from ignition.preparation.compilation import compile_forward
+
+    device = torch.device("cuda")
+    b, w, vocab = 2, 3, 1025
+    blocks = triton.cdiv(vocab, 256)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=b)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(7)
+    state.seed.copy_(torch.arange(b, device=device, dtype=torch.int64) + 901)
+    state.parameters.copy_(torch.tensor([1., 1., 0., 1., 0., 0.], device=device))
+    state.top_k.fill_(-1)
+    slots = torch.arange(b, device=device, dtype=torch.int32)
+    epochs = torch.full((b,), 7, device=device, dtype=torch.int64)
+    live = torch.tensor([b], device=device, dtype=torch.int32)
+    drafts = torch.zeros((b, w - 1), device=device, dtype=torch.int64)
+    gen = torch.Generator().manual_seed(2026)
+    raw = torch.randn(b, w, vocab, generator=gen).to(device)
+    # Inject exact boundary ties across tiles on row 0 step 1.
+    raw[0, 1, :] = -4.0
+    raw[0, 1, [3, 257, 513, 900]] = 2.0
+    raw[0, 1, 257] = 2.0
+
+    if compact:
+        # Reversed physical row map exercises HAS_INDICES=True physical indexing.
+        sample_indices = torch.arange(b * w - 1, -1, -1, device=device, dtype=torch.int64)
+        sample_limits = torch.full((b,), w, device=device, dtype=torch.int32)
+        logits = torch.empty((b * w, vocab), device=device)
+        for logical in range(b * w):
+            logits[int(sample_indices[logical].item())].copy_(raw[logical // w, logical % w])
+        p = torch.empty((b * w, vocab), device=device)
+        index_kwargs = dict(
+            token_limits=sample_limits,
+            sample_indices=sample_indices,
+            sample_limits=sample_limits,
+        )
+    else:
+        logits = raw.clone()
+        p = torch.empty((b, w, vocab), device=device)
+        index_kwargs = {}
+    valid = torch.empty((b, w), device=device, dtype=torch.bool)
+    tile_masses = torch.empty((b, w, blocks), device=device)
+
+    graph = None
+    try:
+        target = PreparedVocabularySoftmax(
+            logits, p, valid, state, slots, epochs, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None,
+            name=f"target.filtered.{int(compact)}", apply_filters=True,
+            tile_masses=tile_masses, **index_kwargs,
+        )
+        target.prepare()
+
+        def forward():
+            target()
+
+        call = compile_forward(forward)
+        call()
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            call()
+        cases = [
+            # (row0 (k, p, m, temp), row1 (k, p, m, temp))
+            ((-1, 1.0, 0.0, 1.0), (-1, 1.0, 0.0, 1.0)),
+            ((-1, 0.95, 0.0, 1.0), (-1, 0.95, 0.0, 1.0)),
+            ((64, 0.85, 0.05, 1.0), (50, 1.0, 0.0, 1.0)),
+            ((-1, 0.0, 0.0, 1.0), (-1, 1.0, 0.05, 1.0)),
+            ((16, 0.5, 0.1, 0.0), (16, 0.5, 0.1, 0.0)),
+            ((-1, -0.1, 0.0, 0.0), (-1, 0.95, 0.0, 1.0)),
+        ]
+        for r0, r1 in cases:
+            for row_idx, (k, top_p, minimum, temp) in enumerate((r0, r1)):
+                state.top_k[row_idx] = k
+                state.parameters[row_idx, 0] = temp
+                state.parameters[row_idx, 1] = top_p
+                state.parameters[row_idx, 2] = minimum
+            p.fill_(float("nan"))
+            tile_masses.fill_(float("nan"))
+            torch.cuda.synchronize()
+            allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+            for row_idx, (k, top_p, minimum, temp) in enumerate((r0, r1)):
+                ok = (0.0 <= top_p <= 1.0) and (0.0 <= minimum <= 1.0)
+                assert valid[row_idx].tolist() == [ok] * w
+                for step in range(w):
+                    got = p[int(sample_indices[row_idx * w + step].item())] if compact else p[row_idx, step]
+                    if not ok:
+                        assert got[0].item() == 1.0 and not got[1:].any()
+                        continue
+                    scores = raw[row_idx, step].double()
+                    if temp <= 0.0:
+                        expected = torch.zeros_like(scores)
+                        expected[int(torch.argmax(scores).item())] = 1.0
+                    else:
+                        if 0 < k < vocab:
+                            scores = scores.masked_fill(scores < scores.topk(k).values[-1], -torch.inf)
+                        expected = scores.softmax(-1)
+                        if top_p < 1.0:
+                            ordered = expected.sort(descending=True).values
+                            last = (ordered.cumsum(-1) < top_p).sum(-1, keepdim=True)
+                            expected = expected.masked_fill(expected < ordered.gather(-1, last), 0.0)
+                        expected = expected.masked_fill(expected < minimum * expected.amax(-1, keepdim=True), 0.0)
+                        expected = expected / expected.sum(-1, keepdim=True)
+                    torch.testing.assert_close(got.double(), expected, rtol=3e-6, atol=1e-9)
+                    for tile in range(blocks):
+                        s0, s1 = tile * 256, min(vocab, (tile + 1) * 256)
+                        torch.testing.assert_close(
+                            tile_masses[row_idx, step, tile].double(), expected[s0:s1].sum(),
+                            rtol=3e-6, atol=1e-9,
+                        )
+    finally:
+        if graph is not None:
+            graph.reset()
