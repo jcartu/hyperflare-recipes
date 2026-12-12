@@ -506,3 +506,18 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify precursor `PreGatedRoutingPredictor`
+    (`hyperflare_recipes/components/tiered_moe/pregated_prefetch.py`, bound via
+    `TieredMoeRuntime.build_pregated_predictor`) on live DeepSeek V4.1 and
+    Qwen3.8 token-forward routing traces and CUDA-graph Inductor capture
+    against `--offload-predictor direct` (note: `qualify/` does not yet have a
+    routing-trace recall harness). Measure real-trace DMA/NVMe recall and
+    served decode throughput separating target-RMSNorm gain folding
+    (`PreGatedRoutingPredictor.projections`) from sparse transition tables, and
+    obtain `tiered_moe` maintainer sign-off before exposing public facade
+    exports or `--offload-predictor` wiring. Close by wiring the winning path
+    into `--offload-predictor` / `score_horizons_dual_kernel<int8_t>` if it
+    delivers a net served speedup, or narrowing to pack-time gain folding /
+    removing the transition tables if real-trace lift does not pay for their
+    memory and compute overhead.

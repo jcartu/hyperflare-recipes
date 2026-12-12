@@ -976,6 +976,17 @@ def validate_offload_checkpoint(
     return {"d_model": d_model, "e_dim": e_dim, "d_attn": SHADOW_ATTN_DIM, "max_embed_r": max_embed_r}
 
 
+def horizons_for_layer(layer: int, num_layers: int, k_dma: int, k_nvme: int) -> tuple[int, int]:
+    """Return ``(dma_target, nvme_target)`` lookahead layers for ``layer``.
+
+    Only the DMA horizon shortens to ``layer + 1`` near the end of the routed stack;
+    absent horizons are returned as ``-1``.
+    """
+    tl_dma = (layer + k_dma) if (layer + k_dma < num_layers) else ((layer + 1) if (layer + 1 < num_layers) else -1)
+    tl_nvme = (layer + k_nvme) if (layer + k_nvme < num_layers) else -1
+    return tl_dma, tl_nvme
+
+
 @dataclass(frozen=True)
 class TieredMoeConfig:
     """Model-agnostic geometry and predictor configuration for 3-tier MoE offload."""

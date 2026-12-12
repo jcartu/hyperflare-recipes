@@ -37,6 +37,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     TieredMoeConfig,
     TrellisSlabLayout,
     default_predictor_revision,
+    horizons_for_layer,
     quantize_rowwise_int8_packed,
     resolve_predictor_weights,
     trellis_min_dummy_pool_bytes,
@@ -1110,10 +1111,47 @@ class TieredMoeRuntime:
             )
 
     def horizons_for_layer(self, layer: int) -> tuple[int, int]:
-        L = self.config.num_layers
-        tl_dma = (layer + self.k_dma) if (layer + self.k_dma < L) else ((layer + 1) if (layer + 1 < L) else -1)
-        tl_nvme = (layer + self.k_nvme) if (layer + self.k_nvme < L) else -1
-        return tl_dma, tl_nvme
+        return horizons_for_layer(layer, self.config.num_layers, self.k_dma, self.k_nvme)
+
+    def build_pregated_predictor(
+        self,
+        norm_weights: Sequence[torch.Tensor],
+        *,
+        top_m: int = 8,
+        alpha: float = 0.25,
+        eps: float = 1e-6,
+        calibration_ids: torch.Tensor | None = None,
+        calibration_hidden: torch.Tensor | None = None,
+    ) -> Any:
+        """Build an opt-in precursor ``PreGatedRoutingPredictor`` bound to this runtime.
+
+        Accepts both unpacked BF16/FP32 and packed-INT8 (``[E, H + 16]``, e.g. Kimi K3/K3.1)
+        bound ``self.router_weights``. Callers for checkpoints whose ``rms_norm_eps`` differs
+        from ``1e-6`` (for example ``1e-5`` on Kimi K3.1 Pro) must pass ``eps`` explicitly
+        from model config. Tracked in ``docs/TODO.txt`` awaiting live-trace qualification and
+        maintainer sign-off before ``--offload-predictor`` wiring.
+        """
+        if len(self.router_weights) != self.config.num_layers:
+            raise ValueError(
+                f"build_pregated_predictor requires {self.config.num_layers} bound router weights, "
+                f"got {len(self.router_weights)} (bind routers with predictor_mode != 'none')"
+            )
+        from hyperflare_recipes.components.tiered_moe.pregated_prefetch import PreGatedRoutingPredictor
+
+        return PreGatedRoutingPredictor(
+            self.router_weights,
+            norm_weights,
+            top_k=self.config.top_k,
+            top_m=top_m,
+            k_dma=self.k_dma,
+            k_nvme=self.k_nvme,
+            alpha=alpha,
+            eps=eps,
+            router_score_mode=self.config.router_score_mode or "softmax",
+            router_biases=self.router_biases,
+            calibration_ids=calibration_ids,
+            calibration_hidden=calibration_hidden,
+        )
 
     def join_pending_predict(self, pending: tuple[Any, ...], dep: torch.Tensor) -> None:
         """Join an asynchronous predictor branch started by an earlier layer before dependent work."""
