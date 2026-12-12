@@ -78,6 +78,16 @@
     / -11.0% at `M=8192`) are verified. Close once SM120 multi-GPU TP/RoCE,
     SM103, and TP4 exported-core validation pass.
 
+[ ] Complete exported-core ignition export and flare run decode parity and
+    throughput A/B qualification for GLM-5.3-Flash fused MTP draft input mask
+    and paired RMSNorm (hyperflare_recipes/recipes/glm53/mtp.py,
+    _draft_input_norm), plus SM121 (12, 1) evaluation. Single-GPU SM120
+    operator parity (32/32 bit-exact, 0 ULP) and CUDA-graph microbenchmarks
+    (2.46x to 3.71x) are verified; deferred pending dedicated multi-GPU TP4
+    GLM-5.3 export and serving qualification. Close when exported-core flare
+    run confirms parity and no decode regression on SM120 TP4 (and SM121 is
+    either qualified and enabled or explicitly left unfused).
+
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
     checks; add captured replay coverage for IDs outside the INT32 range.
