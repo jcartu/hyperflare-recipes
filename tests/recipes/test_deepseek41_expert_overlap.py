@@ -314,7 +314,7 @@ def test_split_mhc_layer_passes_num_valid_tokens_before_prequant_experts():
     pending = SimpleNamespace(pre_out=torch.zeros((4, 4)))
     layer.attention_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args: pending,
+        start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
@@ -323,7 +323,7 @@ def test_split_mhc_layer_passes_num_valid_tokens_before_prequant_experts():
     prequant_s = torch.ones((4, 1), dtype=torch.uint8)
     layer.ffn_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], prequant_v, prequant_s),
-        start_sinkhorn=lambda *args: pending,
+        start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.router_projection = lambda source: source
@@ -462,7 +462,7 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
     pending = SimpleNamespace(pre_out=torch.zeros((4, 4)))
     layer.attention_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args: pending,
+        start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
@@ -476,7 +476,7 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
     sinkhorn_triggers = []
     layer.ffn_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args: sinkhorn_triggers.append(args) or pending,
+        start_sinkhorn=lambda *args, anchors=(): sinkhorn_triggers.append(args) or pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.router_projection = lambda source: source
@@ -592,7 +592,7 @@ def test_split_mhc_layer_forwards_prequant_qkv_encoded_bases(monkeypatch):
     pending = SimpleNamespace(pre_out=torch.zeros((tokens, 4)))
     layer.attention_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], torch.zeros((tokens, hidden), dtype=torch.bfloat16), prequant_v, prequant_s),
-        start_sinkhorn=lambda *args: pending,
+        start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     seen_attn = []
@@ -605,7 +605,7 @@ def test_split_mhc_layer_forwards_prequant_qkv_encoded_bases(monkeypatch):
     layer.attention_reduce = lambda source, **kwargs: source
     layer.ffn_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args: pending,
+        start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.router_projection = lambda source: source

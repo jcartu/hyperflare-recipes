@@ -704,12 +704,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         post=None,
         attention_hc=SimpleNamespace(
             post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
-            start_sinkhorn=lambda r, dep: "attn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "ffn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "ffn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
@@ -736,12 +736,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         concurrent_shared=None,
         post=None,
         attention_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "attn_tok_1",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_1",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep, *extra: SimpleNamespace(pre_out=None),
+            start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
