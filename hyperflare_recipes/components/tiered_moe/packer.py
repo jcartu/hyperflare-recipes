@@ -406,7 +406,7 @@ def repack_w4a8_weight(
     padded_k_words = kt * 16
     if padded_n == size_n and padded_k_words == q_cols:
         padded = src_i32
-    elif group_rows is not None and padded_n != size_n:
+    elif group_rows not in (None, size_n) and padded_n != size_n:
         half_rows = int(group_rows)
         if half_rows <= 0 or size_n != 2 * half_rows:
             raise ValueError(f"gated RP tail requires size_n == 2 * group_rows, got {size_n} vs {half_rows}")
@@ -470,7 +470,7 @@ def unrepack_w4a8_weight(
         .contiguous()
         .reshape(E, nt * 256, kt * 16)
     )
-    if group_rows is not None and nt * 256 != size_n:
+    if group_rows not in (None, size_n) and nt * 256 != size_n:
         half_rows = int(group_rows)
         half_pad = -(-half_rows // 128) * 128
         logical_i32 = torch.cat(

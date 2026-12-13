@@ -468,6 +468,31 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
             assert int(dst_flat[idx].item()) == int(src_i32[row, col].item())
 
 
+@pytest.mark.parametrize("group_rows", [None, 384])
+def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
+    from flashinfer.experimental.b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
+
+    hidden, inter = 384, 352
+    gen = torch.Generator().manual_seed(42)
+    w13 = torch.randint(256, (2, 2 * inter, hidden // 2), dtype=torch.uint8, generator=gen)
+    w2 = torch.randint(256, (2, hidden, inter // 2), dtype=torch.uint8, generator=gen)
+    packed13 = repack_w4a8_weight(w13, size_n=2 * inter, size_k=hidden, n64_repack=False, group_rows=inter)
+    packed2 = repack_w4a8_weight(w2, size_n=hidden, size_k=inter, n64_repack=False, group_rows=group_rows)
+
+    # The b12x CPU reference takes complete 256 x 128 tiles. Only W13 splits its row padding.
+    padded = torch.nn.functional.pad(w2, (0, (384 - inter) // 2, 0, 512 - hidden))
+    expected = torch.empty_like(packed2)
+    for dst, src in zip(expected, padded, strict=True):
+        _copy_qweight_to_w4a8_rp_inplace(dst, src.view(torch.int32), size_n=512, size_k=384)
+    assert torch.equal(packed2, expected)
+    up, gate, down = unrepack_w4a8_to_logical(
+        packed13, packed2, hidden_size=hidden, intermediate_size=inter, n64_repack=False,
+    )
+    assert torch.equal(up, w13[:, :inter])
+    assert torch.equal(gate, w13[:, inter:])
+    assert torch.equal(down, w2)
+
+
 def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
     L, E = 3, 4
     H, I_full, M = 256, 512, 4
