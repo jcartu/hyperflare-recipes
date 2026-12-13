@@ -478,6 +478,14 @@ def reshard_tp2_layer(
     out_meta["world_size"] = str(target_world_size)
     out_meta["rank"] = str(target_rank)
     out_meta["local_intermediate_size"] = str(local_target)
+    # b12x also reads these width aliases and slices the coupled signs in global channels.
+    for key in ("intermediate_per_rank", "intermediate_size"):
+        if key in out_meta:
+            out_meta[key] = str(local_target)
+    out_meta["slice_begin"] = str(col_start)
+    out_meta["slice_end"] = str(col_end)
+    if "local_atom_begin" in out_meta:
+        out_meta["local_atom_begin"] = str(col_start // 32)
     out_meta["scale_storage"] = "csf" if source_is_csf else "ue8m0"
     if "weight_payload_bits" in meta_0:
         bits_rank2 = int(meta_0["weight_payload_bits"])
@@ -583,6 +591,10 @@ def load_trellismx_layer_payload(
             for k in fh.keys()
             if load_streams or not _is_weight_bank_key(k)
         }
+    if "slice_begin" not in metadata and "local_atom_begin" not in metadata:
+        # Native ranks store three local scale vectors per expert: gate, up and down.
+        local = cpu_tensors["intermediate_scales_fp16"].shape[1] // 3
+        metadata["slice_begin"] = str(rank * local)
     return cpu_tensors, metadata
 
 
