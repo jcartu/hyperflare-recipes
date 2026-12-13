@@ -170,6 +170,10 @@ class Glm53Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+            embedding_bytes = _VOCAB_SIZE * _HIDDEN_SIZE * 2
+            weights_bytes += embedding_bytes - embedding_bytes // context.world_size
         if (
             self.draft_quantization.draft_head_quantization == "nvfp4"
             and self.speculation is not None
