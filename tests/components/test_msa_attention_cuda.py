@@ -11,7 +11,7 @@ import torch
 
 from hyperflare_recipes.components.msa_attention import PreparedPackedAttention
 from hyperflare_recipes.components.msa_attention import PreparedMSAIndexer
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_batch import Metadata
 from ignition.preparation.compilation import compile_forward
 from ignition.preparation.tuning import RecordedPreparationSession
@@ -177,6 +177,96 @@ def test_packed_gemma_rope_index_cache_graph(cache_dtype, start, separate_index_
         )
         torch.testing.assert_close(vc.float(), expected_v.float(), rtol=0, atol=0)
         torch.testing.assert_close(ik.float(), expected_i.float(), rtol=0, atol=0)
+        graph.reset()
+
+
+@pytest.mark.parametrize("mode,rows", [("prefill", 128), ("decode", 1), ("verify", 8)])
+@torch.no_grad()
+def test_nvfp4_msa_replay_uses_live_selected_blocks(mode, rows):
+    from tests.components.test_paged_nvfp4_cuda import _dequantize_nvfp4_4o6k, _require_sm120_sm121, _sdpa_reference
+
+    _require_sm120_sm121()
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(413)
+    metadata = Metadata.allocate(rows, 1, 2, device)
+    metadata.page_table.copy_(torch.tensor([[1, 0]], device=device))
+    metadata.positions.copy_(torch.arange(128, 128 + rows, device=device))
+    metadata.query_start_loc[1] = rows
+    lengths = torch.tensor([128 + rows], dtype=torch.int32, device=device)
+    slots = torch.arange(rows, device=device)
+    selected = torch.full((1, rows, 16), -1, dtype=torch.int32, device=device)
+    selected[:, :, 0] = 1
+    projected = torch.zeros(rows, 20 * 128, dtype=torch.bfloat16, device=device)
+    projected[:, 16 * 128:17 * 128] = 1
+    projected[:, 17 * 128:18 * 128] = 6
+    projected[:, -128:] = 1
+    norms = tuple(projected.new_zeros(128) for _ in range(4))
+    inverse = torch.ones(32, device=device)
+    q = projected.new_empty((rows, 16, 128))
+    iq = torch.empty((rows, 1, 128), dtype=torch.float8_e4m3fn, device=device)
+    index = torch.zeros((2, 128, 128), dtype=iq.dtype, device=device)
+    k, v = (projected.new_empty((rows, 1, 128)) for _ in range(2))
+    key, ks, value, vs = (torch.zeros((2, 128, 1, d), dtype=torch.uint8, device=device) for d in (64, 8, 64, 8))
+    with RecordedPreparationSession(device=device, checkpoint="msa-nvfp4", workload_schema="msa",
+                                    numerical_policy="default", autotune_effort="off") as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        pack = PreparedPackedAttention(projected, *norms, inverse, metadata, q, iq, k, v, index,
+            epsilon=1e-6, session=session, name="pack").functional(session=session)
+        write = PreparedPagedKVWriter(k, v, key, value, slots, k_scales=ks, v_scales=vs,
+            session=session, name="write").functional()
+        attend = PreparedPagedAttention(q, key, value, metadata.page_table, lengths, metadata.query_start_loc,
+            torch.empty_like(q), k_scales=ks, v_scales=vs, mode=mode, width=rows, selected_blocks=selected,
+            session=session, workspace=arena, name="read").functional(session=session, selected_blocks=None)
+        session.tune()
+
+        def step():
+            query, _, key_rows, value_rows = pack(projected, metadata)
+            write(key_rows, value_rows, slots)
+            return attend(query, selected_blocks=selected), query, key_rows, value_rows
+
+        compiled = compile_forward(step)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            output, query, key_rows, value_rows = compiled()
+        session.freeze()
+        for block in (1, 0):
+            selected[:, :, 0] = block
+            for plane in (key, ks, value, vs, index):
+                plane.zero_()
+            graph.replay()
+            torch.testing.assert_close(output.float(), torch.full_like(output.float(), 6. * block), atol=.05, rtol=.02)
+            assert ks[0, :rows].count_nonzero() and index[0, :rows].float().count_nonzero()
+            assert not index[1].float().count_nonzero()
+
+        # Logical block zero is physical page one. A nonempty prefix makes
+        # even single-token decode sensitive to the query and key scores.
+        projected.normal_(std=.25)
+        for data, scales in ((key, ks), (value, vs)):
+            data[1].random_(0, 256)
+            scales[1].view(torch.float8_e4m3fn).fill_(.125)
+        x = projected.view(rows, 20, 128)
+        qk = torch.nn.functional.rms_norm(x[:, :17].float(), (128,), eps=1e-6)
+        angle = metadata.positions[:, None, None].float() * inverse
+        cos, sin = angle.cos().bfloat16().float(), angle.sin().bfloat16().float()
+        a, b = qk[..., :32].clone(), qk[..., 32:64].clone()
+        qk[..., :32], qk[..., 32:64] = a * cos - b * sin, b * cos + a * sin
+        for include_live in (False, True):
+            selected[:, :, 1] = 1 if include_live else -1
+            graph.replay()
+            torch.testing.assert_close(query, qk[:, :16].bfloat16(), atol=.008, rtol=.008)
+            torch.testing.assert_close(key_rows, qk[:, 16:17].bfloat16(), atol=.008, rtol=.008)
+            torch.testing.assert_close(value_rows, x[:, 17:18], atol=0, rtol=0)
+            end = 128 + rows if include_live else 128
+            keys = _dequantize_nvfp4_4o6k(key, ks).flip(0).flatten(0, 1)[:end]
+            values = _dequantize_nvfp4_4o6k(value, vs).flip(0).flatten(0, 1)[:end]
+            expected = _sdpa_reference(query, keys, values, start=128)
+            relative_error = (output.float() - expected).norm() / expected.norm()
+            cosine = torch.nn.functional.cosine_similarity(output.float().flatten(), expected.flatten(), dim=0)
+            assert relative_error < (.04 if mode == "prefill" else .005)
+            assert cosine > (.999 if mode == "prefill" else .9998)
         graph.reset()
 
 
