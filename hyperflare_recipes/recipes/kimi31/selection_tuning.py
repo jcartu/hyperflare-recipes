@@ -8,7 +8,7 @@ import torch
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection, CandidateSelectionForward
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
     composition_race_session,
@@ -187,8 +187,8 @@ class CandidateSelectionTuning:
                             selection.bind(chosen["implementation"])
                         report.append(dict(rows=rows, **chosen))
             finally:
-                for graph in graphs.values():
-                    graph.reset()
+                if graphs:
+                    reset_captured_graphs(graphs, drain_device=device)
                 for forward in compiled.values():
                     forward.retire_after_capture()
                 graphs.clear()
