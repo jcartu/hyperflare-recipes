@@ -60,16 +60,8 @@ class Kimi31Parameters(Kimi3Parameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        if (
-            context.checkpoint is not None
-            and context.checkpoint.scale_compressed_device_bytes
-            and context.world_size is not None
-            and context.world_size > 1
-        ):
-            # Stock K3.1 checkpoints include one copy of the replicated BF16 DSA indexer in
-            # stored/device_bytes (EXL3 replacements clear scale_compressed_device_bytes and
-            # already include their replicated indexer allowance).
-            # Add the remaining (world_size - 1) copies so every rank budgets one full indexer.
+        if context.world_size is not None and context.world_size > 1:
+            # Every K3.1 checkpoint stores one BF16 indexer, but each rank loads a full copy.
             weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
         return weights_bytes
 
