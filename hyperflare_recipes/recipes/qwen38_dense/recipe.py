@@ -23,17 +23,21 @@ from ignition.parameters import (
     SpeculationParameters,
     VisionParameters,
     explicit_flags_from_args,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     PackedPrefillParameters,
     mxfp8_packed_bytes,
 )
 
+# Sixteen full-attention layers, each with four 256-channel K/V heads.
+FP8_PAGE_BYTES = 16 * 2 * 128 * 4 * 256
 # Image feature slot: 16,384 BF16 vectors at each language-model hidden width.
 VISION_SLOT_BYTES = 16_384 * 5_120 * 2  # 167,772,160 (27B)
 VISION_SLOT_BYTES_4B = 16_384 * 2_560 * 2  # 83,886,080 (4B)
@@ -194,6 +198,24 @@ VISION_BYTES_08B = VISION_TOWER_BYTES_08B + VISION_INPUT_BYTES
 
 
 @dataclass(frozen=True)
+class _DenseKvCacheDtypeParameters(KvCacheDtypeParameters):
+    """The dense 256-channel writer and both readers target SM120 only."""
+
+    dtype: str = param(
+        "fp8", flag="--kv-cache-dtype", metavar="DTYPE", choices_attr="supported_dtypes",
+        enabled_fn=lambda group, _: len(group.supported_dtypes) > 1,
+        scope=ParameterScope.DEPLOYMENT, default_label="fp8",
+        manifest_key="kv_cache_dtype", dict_key="kv_cache_dtype",
+        help="target KV storage; nvfp4 requires SM120 and reduces page bytes by 43.75%",
+        status_label=lambda value: f"KV cache {value.upper()}" if value != "fp8" else None,
+    )
+
+    def manifest_parameters(self, context: ParameterContext):
+        # FP8 is implicit in the dense recipe's preparation manifest.
+        return [] if self.dtype == "fp8" else super().manifest_parameters(context)
+
+
+@dataclass(frozen=True)
 class Qwen38DenseParameters(RecipeParameters):
     """Preparation parameters for Qwen3.8 and Qwen3.5 dense checkpoints."""
 
@@ -203,6 +225,9 @@ class Qwen38DenseParameters(RecipeParameters):
         draft_head_choices=("mxfp8", "nvfp4"),
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    kv_cache_dtype: KvCacheDtypeParameters = _DenseKvCacheDtypeParameters(
+        nvfp4_global_page_bytes=((1, FP8_PAGE_BYTES),),
+    )
 
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self
@@ -246,6 +271,8 @@ class Qwen38DenseParameters(RecipeParameters):
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
+        if self.kv_cache_dtype.dtype == "nvfp4" and context.gpus and any(gpu.capability != (12, 0) for gpu in context.gpus):
+            raise UsageError("Qwen dense --kv-cache-dtype nvfp4 requires SM120")
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
                 f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint;"
@@ -499,12 +526,12 @@ RECIPE = Recipe(
     # Reserve continuation memory for the supported sixteen-token verification capacity.
     # A plan with image slots stores the three-axis rotary offset in a row 256 bytes larger.
     ranks=MappingProxyType({1: RankCosts(
-        193_865_984, 4_194_304, _GRAPH_BYTES,
+        193_865_984, FP8_PAGE_BYTES, _GRAPH_BYTES,
         vision_bytes=VISION_BYTES, vision_slot_bytes=VISION_SLOT_BYTES,
         image_state_row_bytes=193_866_240,
     )}),
     plain_ranks=MappingProxyType({1: RankCosts(
-        158_148_864, 4_194_304, _GRAPH_BYTES,
+        158_148_864, FP8_PAGE_BYTES, _GRAPH_BYTES,
         vision_bytes=VISION_BYTES, vision_slot_bytes=VISION_SLOT_BYTES,
         image_state_row_bytes=158_149_120,
     )}),
