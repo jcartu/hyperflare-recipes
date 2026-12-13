@@ -2147,6 +2147,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
     weight_components = ("embedding", "norm", "head", "vision", "draft")
+    if getattr(weights, "steering", None) is not None:
+        weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,

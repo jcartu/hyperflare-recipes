@@ -389,6 +389,19 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            from hashlib import file_digest
+
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
+            try:
+                with sidecar_path.open("rb") as sidecar:
+                    digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
+            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         return entries

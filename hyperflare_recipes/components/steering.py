@@ -119,6 +119,7 @@ def _project_subspace_steering_kernel(
     BasisPtr,
     GainPtr,
     ScalePtr,
+    StrengthPtr,
     strength,
     in_row_stride,
     out_row_stride,
@@ -127,6 +128,7 @@ def _project_subspace_steering_kernel(
     HIDDEN: tl.constexpr,
     RANK: tl.constexpr,
     HAS_STRENGTH: tl.constexpr,
+    STRENGTH_IS_TENSOR: tl.constexpr,
     HAS_GAIN: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -136,7 +138,7 @@ def _project_subspace_steering_kernel(
     out_base = OutPtr + row * out_row_stride
 
     if s == 0.0:
-        # Bit-exact BF16 copy (preserves -0.0 and NaN payloads) without reading Basis or GainPtr.
+        # Preserve BF16 signed zeros and NaN payloads without reading any layer weights.
         in_bits = in_base.to(tl.pointer_type(tl.uint16))
         out_bits = out_base.to(tl.pointer_type(tl.uint16))
         for start in tl.static_range(0, HIDDEN, BLOCK_D):
@@ -145,9 +147,9 @@ def _project_subspace_steering_kernel(
             raw = tl.load(in_bits + cols, mask=mask, other=0)
             tl.store(out_bits + cols, raw, mask=mask)
     else:
-        c0 = tl.full((), 0.0, tl.float32)
-        c1 = tl.full((), 0.0, tl.float32)
         if HAS_STRENGTH:
+            c0 = tl.full((), 0.0, tl.float32)
+            c1 = tl.full((), 0.0, tl.float32)
             for start in tl.static_range(0, HIDDEN, BLOCK_D):
                 cols = start + tl.arange(0, BLOCK_D)
                 mask = cols < HIDDEN
@@ -158,10 +160,14 @@ def _project_subspace_steering_kernel(
                     b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
                     c1 += tl.sum(x * b1, axis=0)
 
-        # Keep arithmetic strictly FP32 under whole-forward compilation (which may pass Python floats as FP64).
-        s_strength = s * tl.cast(strength, tl.float32)
-        coeff0 = s_strength * c0
-        coeff1 = s_strength * c1
+            # Whole-forward compilation may pass a Python strength as FP64.
+            if STRENGTH_IS_TENSOR:
+                strength_fp32 = tl.load(StrengthPtr)
+            else:
+                strength_fp32 = tl.cast(strength, tl.float32)
+            s_strength = s * strength_fp32
+            coeff0 = s_strength * c0
+            coeff1 = s_strength * c1
 
         for start in tl.static_range(0, HIDDEN, BLOCK_D):
             cols = start + tl.arange(0, BLOCK_D)
@@ -182,13 +188,13 @@ def _project_subspace_steering_kernel(
 def _project_subspace_steering_torch(
     output: torch.Tensor,
     basis_2d: torch.Tensor,
-    strength: float,
+    strength: float | torch.Tensor,
     token_scale: torch.Tensor,
     *,
     gain_delta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     projected = output.float()
-    if strength != 0.0:
+    if isinstance(strength, torch.Tensor) or strength != 0.0:
         coords = projected @ basis_2d.t()
         delta = coords @ basis_2d
         projected = projected - (token_scale * strength) * delta
@@ -201,26 +207,37 @@ def _project_subspace_steering_torch(
 def project_subspace_steering(
     output: torch.Tensor,
     basis: torch.Tensor,
-    strength: float,
+    strength: float | torch.Tensor,
     token_scale: torch.Tensor,
     *,
     gain_delta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply scaled orthonormal-subspace removal and optional row-gain rescaling.
 
+    A positive layer strength can be bound as FP32[1] to share a compiled forward
+    across layers without specializing on its value. Only a Python scalar can
+    disable projection at compile time.
+
     Uses a single-launch fused Triton kernel on CUDA BF16 2D activations for rank 1 or 2
     bases (eliminating temporary FP32 activation allocations and skipping basis/gain loads
     when ``token_scale == 0.0``), falling back to a pure PyTorch FP32 implementation on CPU
     or non-BF16 / higher-rank inputs. When the CUDA Triton kernel launches, returns a newly allocated contiguous
     tensor and never mutates or aliases ``output`` in place (the early
-    ``strength == 0.0 and gain_delta is None`` no-op returns ``output``). Rows
+    scalar ``strength == 0.0 and gain_delta is None`` no-op returns ``output``). Rows
     whose ``token_scale`` equals ``0.0`` (including ``-0.0``) retain exact input bits.
     """
-    if strength == 0.0 and gain_delta is None:
+    strength_is_tensor = isinstance(strength, torch.Tensor)
+    has_strength = strength_is_tensor or strength != 0.0
+    if not has_strength and gain_delta is None:
         return output
+    if strength_is_tensor and (strength.dtype != torch.float32 or strength.shape != (1,)):
+        raise ValueError("subspace steering strength tensor must be FP32[1]")
     basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
-    if basis_2d.device != output.device or token_scale.device != output.device or (
-        gain_delta is not None and gain_delta.device != output.device
+    if (
+        basis_2d.device != output.device
+        or token_scale.device != output.device
+        or (strength_is_tensor and strength.device != output.device)
+        or (gain_delta is not None and gain_delta.device != output.device)
     ):
         raise ValueError("subspace steering operands must reside on the same device as output")
     if (
@@ -253,20 +270,23 @@ def project_subspace_steering(
         block_d = min(1024, triton.next_power_of_2(hidden))
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
+        strength_ptr = strength if strength_is_tensor else basis_2d
         torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
             output,
             out,
             basis_2d,
             gain_ptr,
             token_scale,
-            float(strength),
+            strength_ptr,
+            0.0 if strength_is_tensor else float(strength),
             output.stride(0),
             out.stride(0),
             basis_2d.stride(0),
             token_scale.stride(0),
             HIDDEN=hidden,
             RANK=basis_2d.shape[0],
-            HAS_STRENGTH=strength != 0.0,
+            HAS_STRENGTH=has_strength,
+            STRENGTH_IS_TENSOR=strength_is_tensor,
             HAS_GAIN=gain_delta is not None,
             BLOCK_D=block_d,
             num_warps=num_warps,
