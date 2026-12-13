@@ -591,10 +591,21 @@ def load_trellismx_layer_payload(
             for k in fh.keys()
             if load_streams or not _is_weight_bank_key(k)
         }
+    scales = cpu_tensors.get("intermediate_scales_fp16")
+    if scales is None:
+        raise ValueError(f"TrellisMX sidecar {sidecar_path} is missing 'intermediate_scales_fp16'")
+    # Both b12x consumers expect one flat row of gate, up and down scales per expert.
+    if scales.ndim == 3 and scales.shape[1] == 3:
+        scales = scales.flatten(1)
+        cpu_tensors["intermediate_scales_fp16"] = scales
+    if scales.ndim != 2 or not scales.numel() or scales.shape[1] % 3:
+        raise ValueError(
+            f"TrellisMX sidecar {sidecar_path} has unexpected intermediate_scales_fp16 shape {tuple(scales.shape)}"
+        )
     if "slice_begin" not in metadata and "local_atom_begin" not in metadata:
-        # Native ranks store three local scale vectors per expert: gate, up and down.
-        local = cpu_tensors["intermediate_scales_fp16"].shape[1] // 3
+        local = scales.shape[1] // 3
         metadata["slice_begin"] = str(rank * local)
+        metadata["slice_end"] = str((rank + 1) * local)
     return cpu_tensors, metadata
 
 
