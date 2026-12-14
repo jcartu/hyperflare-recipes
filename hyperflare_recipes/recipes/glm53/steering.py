@@ -1,32 +1,68 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared rank-K orthonormal attention-output steering constants for GLM-5.3 decoder layers."""
+"""GLM attention steering before output reduction or on the reduced hidden rows."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import math
 from pathlib import Path
-import re
+from types import MappingProxyType
 
 import torch
 
-from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
-from ignition.preparation.persistent import persistent_copy
+from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.steering import (
+    MAX_SUBSPACE_RANK as MAX_SUBSPACE_RANK,
+    BasisBank,
+    PreAllReduceSteeringHook,
+    SteeringSidecarV2,
+    SteeringTokenMetadata,
+    project_subspace_steering,
+)
 from ignition.preparation.rebuild_manifest import weight_container
-from ignition.preparation.tensor_metadata import record_numeric_tensor
-
-MAX_SUBSPACE_RANK = 2
-_KEY_RE = re.compile(r"^layers\.([0-9]+)\.(strength|basis)$")
 
 
-@weight_container(('basis',))
+@weight_container(('basis', 'read_basis', 'strength'))
 @dataclass(frozen=True)
 class LayerSteering:
-    strength: float
-    basis: torch.Tensor
+    strength: float | torch.Tensor
+    basis: torch.Tensor | BasisBank
+    read_basis: torch.Tensor | None = None
+    read_site: str = "post_o_proj"
+
+    @property
+    def is_pre_o_proj(self) -> bool:
+        read = self.basis.read_basis if isinstance(self.basis, BasisBank) else self.read_basis
+        return read is not None and self.read_site == "pre_o_proj"
+
+    def read_basis_for_projection(
+        self, shard: TensorParallelShard | None, *, row_shard: bool, expected_width: int,
+    ) -> torch.Tensor:
+        """Keep the declared full weight alive for both head and token partitions."""
+        read = self.read_basis
+        if read is None:
+            raise ValueError("GLM projection steering requires read_basis")
+        if self.is_pre_o_proj and not row_shard and shard is not None and shard.world_size > 1:
+            start, end = shard.partition(read.shape[1])
+            # Triton takes the original row stride, so this view needs no separate weight storage.
+            read = read[:, start:end]
+        if read.shape[1] != expected_width or read.stride(1) != 1:
+            raise ValueError(f"GLM read_basis requires width {expected_width} and unit column stride")
+        return read
+
+    def projection_hook(self, shard: TensorParallelShard | None, *, row_shard: bool, expected_width: int):
+        if not self.is_pre_o_proj:
+            return None
+        if isinstance(self.basis, BasisBank):
+            # Profile banks own their rank-local directions and replacement storage.
+            if self.basis.read_basis.shape[-1] != expected_width:
+                raise ValueError(f"GLM bank read_basis requires width {expected_width}")
+            return PreAllReduceSteeringHook(self.basis, strength=self.strength)
+        read = self.read_basis_for_projection(shard, row_shard=row_shard, expected_width=expected_width)
+        return PreAllReduceSteeringHook(self.basis, read_basis=read, strength=self.strength)
 
 
 @weight_container(('layers',))
@@ -44,68 +80,49 @@ class SteeringSidecar:
         hidden_size: int,
         layer_count: int | None = None,
     ) -> SteeringSidecar:
-        any_effective = False
-
-        def _validate_layer(layer: int, tensors: dict[str, torch.Tensor]) -> LayerSteering:
-            nonlocal any_effective
-            prefix = f"layers.{layer}"
-            strength_t = tensors[f"{prefix}.strength"]
-            basis_t = tensors[f"{prefix}.basis"]
-            if strength_t.dtype != torch.float32 or strength_t.shape != torch.Size([]):
-                raise ValueError(f"{prefix}.strength must be a scalar FP32 tensor")
-            if (
-                basis_t.dtype not in (torch.float32, torch.bfloat16)
-                or basis_t.ndim != 2
-                or basis_t.shape[1] != hidden_size
-                or not 1 <= basis_t.shape[0] <= MAX_SUBSPACE_RANK
-            ):
-                raise ValueError(
-                    f"{prefix}.basis must be FP32/BF16[rank, {hidden_size}] with 1 <= rank <= {MAX_SUBSPACE_RANK}"
-                )
-            strength = float(strength_t.item())
-            basis_fp32 = basis_t.float()
-            if not math.isfinite(strength) or strength < 0.0 or not bool(torch.isfinite(basis_fp32).all()):
-                raise ValueError(f"{prefix} contains non-finite or negative-strength steering values")
-            rank = basis_fp32.shape[0]
-            nonzero_rows = 0
-            for r in range(rank):
-                row_norm = float(basis_fp32[r].norm().item())
-                if row_norm > 0.0:
-                    if abs(row_norm - 1.0) >= 2e-3:
-                        raise ValueError(f"{prefix}.basis[{r}] must be zero or unit-norm (got {row_norm})")
-                    nonzero_rows += 1
-            if strength > 0.0 and nonzero_rows == 0:
-                raise ValueError(f"{prefix} has positive strength ({strength}) with an all-zero basis")
-            if strength > 0.0 and nonzero_rows > 0:
-                any_effective = True
-            for i in range(rank):
-                for j in range(i + 1, rank):
-                    dot = float((basis_fp32[i] @ basis_fp32[j]).abs().item())
-                    if dot >= 2e-3:
-                        raise ValueError(
-                            f"{prefix}.basis rows {i} and {j} must be orthogonal (got |dot|={dot})"
-                        )
-            basis_dev = persistent_copy(basis_fp32.to(device=device, non_blocking=False).contiguous())
-            record_numeric_tensor(basis_dev)
-            return LayerSteering(strength=strength, basis=basis_dev)
-
-        layers, digest = load_sidecar_layers(
-            path,
-            _KEY_RE,
-            ("strength", "basis"),
-            _validate_layer,
-            label="GLM-5.3",
-            layer_count=layer_count,
+        read_size = (lambda idx: 16384 if idx % 4 == 3 else 8192) if (hidden_size == 4096 and layer_count == 45) else None
+        sidecar = SteeringSidecarV2.load(
+            path, device, hidden_size=hidden_size, read_size=read_size, layer_count=layer_count,
+            label="GLM-5.3", allow_legacy_keys=False,
         )
-        if not any_effective:
-            raise ValueError(
-                "GLM-5.3 steering sidecar must contain at least one positive-strength layer with a unit basis"
-            )
-        return cls(layers, digest)
+        layers = {
+            index: LayerSteering(layer.strength, layer.basis, layer.read_basis, layer.read_site)
+            for index, layer in sidecar.layers.items()
+        }
+        return cls(MappingProxyType(layers), sidecar.sha256)
+
+
+def require_projection_scale(hook: PreAllReduceSteeringHook | None, token_scale) -> None:
+    if hook is not None and token_scale is None:
+        hook.clear_token_scale()
+        raise ValueError("steering-enabled GLM layer requires per-token scale metadata")
+
+
+def project_attention_output(projection, source, hook: PreAllReduceSteeringHook | None, token_scale, **kwargs):
+    """Bind scales only for this projection, not across microbatches or graph boundaries."""
+    if hook is None:
+        return projection(source, **kwargs)
+    require_projection_scale(hook, token_scale)
+    # Block-FP8 projections have no inline hook. Their BF16 input is still live before reduction.
+    if isinstance(projection, BlockFP8Projection):
+        return hook(source, projection(source, **kwargs), token_scale)
+    hook.set_token_scale(token_scale)
+    try:
+        return projection(source, **kwargs)
+    finally:
+        hook.clear_token_scale()
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor | SteeringTokenMetadata,
+    *, read_input: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply scaled rank-1 or rank-2 orthonormal subspace removal to GLM-5.3 attention output."""
-    return project_subspace_steering(output, steering.basis, steering.strength, token_scale)
+    """Read the reduced output for oblique hidden-space steering or the supplied projection input."""
+    bank = isinstance(steering.basis, BasisBank)
+    read = steering.basis.read_basis if bank else steering.read_basis
+    if read is not None and steering.read_site == "post_o_proj" and read_input is None:
+        read_input = output
+    return project_subspace_steering(
+        output, steering.basis, steering.strength, token_scale,
+        read_input=read_input, read_basis=steering.read_basis, inplace=output.is_cuda or bank,
+    )

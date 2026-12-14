@@ -138,8 +138,14 @@ def test_compiled_stage_rebinds_layer_alpha(tmp_path):
 
 class _CudaSteeringStage(_SteeringStage):
     def __call__(self, x, scale):
-        attention, shared = super().__call__(x, scale)
-        scalar = project_subspace_steering(x, self.layer.steering.direction, 1.75, scale)
+        attention = project_subspace_steering(
+            x, self.layer.steering.direction, self.layer.steering.alpha_tensor, scale,
+            gain_delta=self.layer.steering.attention_gain_delta, inplace=False,
+        )
+        shared = project_subspace_steering(
+            x, self.layer.steering.direction, self.layer.steering.alpha_tensor, scale, inplace=False,
+        )
+        scalar = project_subspace_steering(x, self.layer.steering.direction, 1.75, scale, inplace=False)
         return attention, shared, scalar
 
 
@@ -186,8 +192,8 @@ def test_tensor_strength_preserves_bf16_bits(gain):
     x = torch.tensor([[0x8000, 0x7FC1], [0x7FA5, 0], [0x4000, 0xBF80]], dtype=torch.uint16).view(torch.bfloat16)
     scales = torch.tensor([[0.0], [-0.0], [0.5]])
     basis = torch.tensor([1.0, 0.0])
-    scalar = project_subspace_steering(x, basis, 3.26, scales, gain_delta=gain)
-    bound = project_subspace_steering(x, basis, torch.tensor([3.26]), scales, gain_delta=gain)
+    scalar = project_subspace_steering(x, basis, 3.26, scales, gain_delta=gain, inplace=False)
+    bound = project_subspace_steering(x, basis, torch.tensor([3.26]), scales, gain_delta=gain, inplace=False)
     assert torch.equal(bound[:2].view(torch.uint16), x[:2].view(torch.uint16))
     assert torch.equal(bound.view(torch.uint16), scalar.view(torch.uint16))
     assert project_subspace_steering(x, basis, 0.0, scales) is x

@@ -26,6 +26,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.mhc import MHCScratch, MHCWeights, PreparedMHC, PreparedMHCPost
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+from hyperflare_recipes.components.parallel import TensorParallelShard
 
 from .kda import KDAScratch, PreparedGlmKDA
 from .mla import MLAScratch, PreparedGlmMLA
@@ -133,6 +134,9 @@ def _collect_plans(*operators):
 class PreparedGlmLayer:
     """One GLM decoder layer with fused mHC pre/post mixing and TP reductions."""
 
+    steering_shard = None
+    scale_gather = None
+
     def __init__(self, module, attention_weights, mlp_weights, residual_weights, source, output,
                  scratch: LayerScratch, state, metadata, *, mode, runtime, coordinator, session, name, workspace,
                  carry: MHCScratch | None = None, defer_post=False, gathered_input=None, max_cache_pages=None,
@@ -152,6 +156,10 @@ class PreparedGlmLayer:
         self.contiguous_shards = bool(contiguous_shards)
         self.mlp_quarters = bool(mlp_quarters)
         self.steering = steering
+        self.steering_shard = None
+        self.scale_gather = None
+        if steering is not None and steering.is_pre_o_proj and runtime is not None:
+            self.steering_shard = TensorParallelShard(runtime.rank, runtime.world_size)
         attention_mhc = _install_mhc(module.attn_hc, module.input_layernorm, residual_weights,
                                      "hc_attn", "input_layernorm")
         mlp_mhc = _install_mhc(module.ffn_hc, module.post_attention_layernorm, residual_weights,
@@ -177,6 +185,8 @@ class PreparedGlmLayer:
                               kda_segment_pool=kda_segment_pool, kda_local_conv=kda_local_conv,
                               row_shard_buffers=row_shard_buffers, num_valid_tokens=num_valid_tokens,
                               next_row_shard_attention=next_row_shard_attention)
+            if self.attention_gather is not None:
+                self._prepare_scale_gather(scratch.attention_hc.normalized, collective, name)
             return
 
         if gathered_input is None:
@@ -231,7 +241,7 @@ class PreparedGlmLayer:
             self.attention = PreparedGlmKDA(module.self_attn, attention_weights, gathered_input,
                 scratch.attention, state, metadata, mode=mode, session=session, name=f"{name}.kda",
                 workspace=workspace, checkpoint_export=mode == "prefill", records=kda_records,
-                overlap_gate=False)
+                overlap_gate=False, steering=steering, shard=self.steering_shard)
             self.attention_reduce_a = PreparedReduceScatter(scratch.attention.output, scratch.attention_output,
                 name=f"{name}.attention_scatter.0", **collective)
             self.attention_reduce_b = PreparedReduceScatter(scratch.attention.output, scratch.attention_output,
@@ -253,12 +263,15 @@ class PreparedGlmLayer:
                 name=f"{name}.attention_gather.1", **collective)
             self.attention = PreparedGlmMLA(module.self_attn, attention_weights, full_attention_input,
                 scratch.attention, state, metadata, mode=mode, session=session, name=f"{name}.mla",
-                workspace=workspace, max_cache_pages=max_cache_pages, context=context)
+                workspace=workspace, max_cache_pages=max_cache_pages, context=context,
+                steering=steering, shard=self.steering_shard)
             self.attention_reduce_a = PreparedReduceScatter(scratch.attention.output[:self.half_tokens],
                 scratch.attention_output, name=f"{name}.attention_scatter.0", **collective)
             self.attention_reduce_b = PreparedReduceScatter(scratch.attention.output[self.half_tokens:],
                 scratch.attention_output, name=f"{name}.attention_scatter.1", **collective)
 
+        if self.attention_gather_a is not None:
+            self._prepare_scale_gather(attn_norm_source, collective, name)
         mlp_buf = gathered_mlp if self.mlp_quarters else gathered_input
         if self.mlp_quarters and mlp_buf is None:
             raise ValueError("quarter-microbatch MLP requires a quarter-chunk gathered_mlp buffer")
@@ -380,6 +393,7 @@ class PreparedGlmLayer:
             half_tokens=half_tokens, segment_pool=kda_segment_pool, local_conv=kda_local_conv,
             seg_qkv=row_shard_buffers.kda_seg_qkv[:seg_rows], seg_beta=row_shard_buffers.kda_seg_beta[:seg_rows],
             output_tokens=output_tokens, runtime_weights=runtime_weights,
+            steering=self.steering, shard=self.steering_shard,
         )
 
     def _init_row_shard_mla(self, module, attention_weights, replicated_attention, attn_norm_source,
@@ -406,7 +420,7 @@ class PreparedGlmLayer:
             scratch.attention, state, metadata, mode=mode, session=session, name=f"{name}.mla",
             workspace=workspace, max_cache_pages=max_cache_pages, context=context,
             row_shard_rows=shard_rows, replicated_weights=replicated_attention,
-            runtime_weights=runtime_weights,
+            runtime_weights=runtime_weights, steering=self.steering, shard=self.steering_shard,
         )
 
     def _init_serial(self, module, attention_weights, mlp_weights, scratch, state, metadata, *,
@@ -466,11 +480,11 @@ class PreparedGlmLayer:
             if module.block_type == "linear_attention":
                 self.attention = PreparedGlmKDA(*attention_args, mode=mode, session=session, name=f"{name}.kda",
                                                 workspace=workspace, checkpoint_export=mode == "prefill",
-                                                records=kda_records)
+                                                records=kda_records, steering=self.steering, shard=self.steering_shard)
             else:
                 self.attention = PreparedGlmMLA(*attention_args, mode=mode, session=session, name=f"{name}.mla",
                                                 workspace=workspace, max_cache_pages=max_cache_pages,
-                                                context=context)
+                                                context=context, steering=self.steering, shard=self.steering_shard)
             self.attention_reduce = reduce(scratch.attention.output, scratch.attention_output,
                 name=f"{name}.attention_{suffix}", **collective)
         self.mlp_hc = PreparedMHC((scratch.attention_output, scratch.attention_hc.residual,
@@ -511,6 +525,27 @@ class PreparedGlmLayer:
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
 
+    def _prepare_scale_gather(self, local, collective, name):
+        if self.steering_shard is None:
+            return
+        # Row-sharded residuals carry only local scales, but head-sharded attention projects
+        # every gathered row. Transport the FP32 bits in the same copy-only BF16 channel.
+        width = local.shape[0] * (4 if self.pipelined else 2)
+        world = self.steering_shard.world_size
+        self.scale_gather = PreparedGatherShards(
+            local.view(-1)[:width].view(1, width), local.new_empty((world, width)),
+            name=f"{name}.steering_gather", **collective)
+
+    def _gather_scales(self, scale, channel_token, dependency):
+        packed = scale.contiguous().view(1, -1).view(torch.bfloat16)
+        gathered = self._sync_gather(self.scale_gather, packed, channel_token, dependencies=(dependency,))
+        return gathered.view(torch.float32).view(-1, 1)
+
+    def _projection_kwargs(self, scale):
+        if self.steering is not None and self.steering.is_pre_o_proj:
+            return {"token_scale": scale}
+        return {}
+
     @staticmethod
     def _op_layout(op):
         if getattr(op, "output", None) is not None:
@@ -548,6 +583,8 @@ class PreparedGlmLayer:
 
     def release_outputs(self, *, session):
         self.attention_hc.functional()
+        if self.scale_gather is not None:
+            self.scale_gather.functional(session=session)
         if self.pipelined:
             for attr in ("cr_attention_gather_a", "cr_attention_gather_b", "cr_attention_reduce_a",
                          "cr_attention_reduce_b", "cr_cache_gather_a", "cr_cache_gather_b",
@@ -589,6 +626,8 @@ class PreparedGlmLayer:
             return attention
         if token_scale is None:
             raise ValueError("steering-enabled GLM layer requires per-token scale metadata")
+        if self.steering.is_pre_o_proj:
+            return attention
         return steer_attention(attention, self.steering, token_scale)
 
     def _split_quarter_scales(
@@ -604,6 +643,8 @@ class PreparedGlmLayer:
     def __call__(self, source, metadata, carry=None, *, records=None, pos_sh=None, attn_weights=None,
                  weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None,
                  num_valid_tokens=None, token_scale=None):
+        if self.steering is not None and token_scale is None:
+            raise ValueError("steering-enabled GLM layer requires per-token scale metadata")
         if self.has_carry:
             if carry is None:
                 raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
@@ -638,7 +679,8 @@ class PreparedGlmLayer:
             z_sh = self.attention.project_gate_shard(attention_input, weights=attn_weights)
             rec_sh, live_sh, s4, conv_all = self.attention.finalize_segment(
                 summary, s_init_full, scan_full, metadata, weights=attn_weights)
-            attention = self.attention.output_shard(rec_sh, z_sh, live_sh, weights=attn_weights)
+            attention = self.attention.output_shard(
+                rec_sh, z_sh, live_sh, weights=attn_weights, **self._projection_kwargs(token_scale))
             self.attention.commit_state(s4, conv_all, metadata)
         elif self.row_shard_mla:
             query_res, idx_query, weight_in, cache_sh = self.attention.project_shard(attention_input)
@@ -661,14 +703,19 @@ class PreparedGlmLayer:
                 if p_cur_o is not None else None
             )
             attention = self.attention.attend_selected_shard(
-                query_res, physical, selected_lengths, pos_sh, slab, weights=attn_weights, attach_o=attach_o)
+                query_res, physical, selected_lengths, pos_sh, slab, weights=attn_weights, attach_o=attach_o,
+                **self._projection_kwargs(token_scale))
         else:
+            projection_scale = token_scale
             if self.attention_gather is not None:
                 attention_input = self._sync_gather(self.attention_gather, attention_input, channel_token)
+                if self.scale_gather is not None:
+                    projection_scale = self._gather_scales(token_scale, channel_token, attention_input)
+            kwargs = self._projection_kwargs(projection_scale)
             if self.module.block_type == "indexed_attention":
-                attended = self.attention(attention_input, metadata)
+                attended = self.attention(attention_input, metadata, **kwargs)
             else:
-                attended = self.attention(attention_input, metadata, records=records)
+                attended = self.attention(attention_input, metadata, records=records, **kwargs)
             attention = self._sync_reduce(self.attention_reduce, attended, channel_token)
         attention = self._apply_attention_steering(attention, token_scale)
         mlp_residual, mlp_post, mlp_comb, mlp_input = self.mlp_hc(
@@ -703,6 +750,8 @@ class PreparedGlmLayer:
                           attn_weights=None, weight_gather=None, next_layer_index=None,
                           pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None):
         """Execute one layer over row-sharded microbatches with a single ordered DMA channel."""
+        if self.steering is not None and (scale_a is None or scale_b is None):
+            raise ValueError("steering-enabled GLM layer requires per-token scale metadata")
         if channel_token is None:
             channel_token = torch.empty(1, dtype=torch.int32, device=incoming[0].device)
         if self.row_shard_kda:
@@ -731,12 +780,21 @@ class PreparedGlmLayer:
             res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
         norm_a = self.cr_attention_gather_a.finish(p_ag_a, norm_b_sh)
 
-        if self.module.block_type == "linear_attention":
+        linear = self.module.block_type == "linear_attention"
+        full_scale = None
+        if self.steering is not None and self.steering.is_pre_o_proj:
+            full_scale = self._gather_scales(torch.cat((scale_a, scale_b)), channel_token, norm_a)
+            # The copy yields [rank, half, row]. KDA projects separate halves; MLA either
+            # interleaves halves per rank below or concatenates the two gathered halves.
+            if linear or not self.contiguous_shards:
+                full_scale = full_scale.view(-1, 2, self.shard_tokens).transpose(0, 1).reshape(-1, 1)
+        if linear:
             p_ag_b = self.cr_attention_gather_b.start(norm_b_sh, channel_token, dependencies=(norm_a,))
-            out_a = self.attention(norm_a, meta_a, records=records)
+            proj_a, proj_b = (None, None) if full_scale is None else full_scale.split(self.half_tokens)
+            out_a = self.attention(norm_a, meta_a, records=records, **self._projection_kwargs(proj_a))
             norm_b = self.cr_attention_gather_b.finish(p_ag_b, out_a)
             p_rs_a = self.cr_attention_reduce_a.start(out_a, channel_token, dependencies=(norm_b,))
-            out_b = self.attention(norm_b, meta_b, records=records)
+            out_b = self.attention(norm_b, meta_b, records=records, **self._projection_kwargs(proj_b))
             att_a = self.cr_attention_reduce_a.finish(p_rs_a, out_b)
         else:
             norm_b = self._sync_gather(self.attention_gather_b, norm_b_sh, channel_token, dependencies=(norm_a,))
@@ -747,7 +805,7 @@ class PreparedGlmLayer:
                 ).reshape(self.half_tokens * 2, -1)
             else:
                 full_norm = torch.cat((norm_a, norm_b), dim=0)
-            full_out = self.attention(full_norm, metadata)
+            full_out = self.attention(full_norm, metadata, **self._projection_kwargs(full_scale))
             if self.contiguous_shards:
                 w = self.half_tokens // self.shard_tokens
                 paired = full_out.view(w, 2, self.shard_tokens, -1)
@@ -900,7 +958,8 @@ class PreparedGlmLayer:
             first_deps = [scan_full, *p_w2a.buffers, *p_w2a.o_buffers] if p_w2a is not None else [scan_full]
             q_scales = self._split_quarter_scales(scale_a, scale_b, q)
             for idx in range(4):
-                att_i = self.attention.output_shard(recs[idx], zs[idx], lives[idx], weights=attn_weights)
+                att_i = self.attention.output_shard(
+                    recs[idx], zs[idx], lives[idx], weights=attn_weights, **self._projection_kwargs(q_scales[idx]))
                 if idx == 3:
                     self.attention.commit_state(s4, conv_all, metadata)
                 att_i = self._apply_attention_steering(att_i, q_scales[idx])
@@ -916,12 +975,14 @@ class PreparedGlmLayer:
                 weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
             )
         else:
-            att_a = self.attention.output_shard(rec_a, z_a, live_a, weights=attn_weights)
+            att_a = self.attention.output_shard(
+                rec_a, z_a, live_a, weights=attn_weights, **self._projection_kwargs(scale_a))
             att_a = self._apply_attention_steering(att_a, scale_a)
             mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
             ffn_deps = (scan_full, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (scan_full,)
             p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
-            att_b = self.attention.output_shard(rec_b, z_b, live_b, weights=attn_weights)
+            att_b = self.attention.output_shard(
+                rec_b, z_b, live_b, weights=attn_weights, **self._projection_kwargs(scale_b))
             self.attention.commit_state(s4, conv_all, metadata)
             att_b = self._apply_attention_steering(att_b, scale_b)
             mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
@@ -1025,7 +1086,8 @@ class PreparedGlmLayer:
             g_shape, g_stride, g_dtype = self._op_layout(self.mlp_gather_q[0])
             ffns = tuple(torch.empty_strided(g_shape, g_stride, dtype=g_dtype, device=device) for _ in range(4))
             q_scales = self._split_quarter_scales(scale_a, scale_b, q)
-            att_a = self.attention.attend_prepared_shard(absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights)
+            att_a = self.attention.attend_prepared_shard(
+                absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights, **self._projection_kwargs(scale_a))
             att_0, att_1 = att_a.split(q, dim=0)
             first_deps = ([phys_b, absorbed_b, *p_w2a.buffers, *p_w2a.o_buffers]
                           if p_w2a is not None else [phys_b, absorbed_b])
@@ -1039,7 +1101,8 @@ class PreparedGlmLayer:
             dma_gather_enqueue(ffn_1_sh, ffns[1], channel_token, [ffns[0], ffn_1_sh], 0, -1,
                                self.mlp_gather_q[1].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[1].handle, 0)
-            att_b = self.attention.attend_prepared_shard(absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights)
+            att_b = self.attention.attend_prepared_shard(
+                absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights, **self._projection_kwargs(scale_b))
             att_2, att_3 = att_b.split(q, dim=0)
             att_2 = self._apply_attention_steering(att_2, q_scales[2])
             mr2, mp2, mk2, ffn_2_sh = self.mlp_hc(att_2, *q_carries[2])
@@ -1057,12 +1120,14 @@ class PreparedGlmLayer:
                 weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
             )
         else:
-            att_a = self.attention.attend_prepared_shard(absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights)
+            att_a = self.attention.attend_prepared_shard(
+                absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights, **self._projection_kwargs(scale_a))
             att_a = self._apply_attention_steering(att_a, scale_a)
             mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
             ffn_deps = (ffn_a_sh, absorbed_b, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (ffn_a_sh, absorbed_b)
             p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
-            att_b = self.attention.attend_prepared_shard(absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights)
+            att_b = self.attention.attend_prepared_shard(
+                absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights, **self._projection_kwargs(scale_b))
             att_b = self._apply_attention_steering(att_b, scale_b)
             mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
             ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)

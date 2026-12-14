@@ -13,7 +13,9 @@ import re
 
 import torch
 
-from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
+from hyperflare_recipes.components.steering import (
+    BasisBank, SteeringTokenMetadata, load_sidecar_layers, project_subspace_steering,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -25,7 +27,7 @@ _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
 @dataclass(frozen=True)
 class LayerSteering:
     alpha_tensor: torch.Tensor
-    direction: torch.Tensor
+    direction: torch.Tensor | BasisBank
     attention_gain_delta: torch.Tensor
 
 
@@ -94,7 +96,7 @@ class SteeringSidecar:
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor | SteeringTokenMetadata
 ) -> torch.Tensor:
     """Apply scaled directional removal and row-gain rescaling to attention outputs or zero-bias TP partials."""
     return project_subspace_steering(
@@ -103,11 +105,12 @@ def steer_attention(
         steering.alpha_tensor,
         token_scale,
         gain_delta=steering.attention_gain_delta,
+        inplace=output.is_cuda or isinstance(steering.direction, BasisBank),
     )
 
 
 def steer_shared_expert(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor | SteeringTokenMetadata
 ) -> torch.Tensor:
     """Apply scaled directional removal to one rank's shared-expert partial before all-reduce."""
     return project_subspace_steering(
@@ -115,4 +118,5 @@ def steer_shared_expert(
         steering.direction,
         steering.alpha_tensor,
         token_scale,
+        inplace=output.is_cuda or isinstance(steering.direction, BasisBank),
     )

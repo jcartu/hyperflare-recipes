@@ -13,7 +13,9 @@ import re
 
 import torch
 
-from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
+from hyperflare_recipes.components.steering import (
+    BasisBank, SteeringTokenMetadata, load_sidecar_layers, project_subspace_steering,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -24,7 +26,7 @@ _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(strength|basis)$")
 @dataclass(frozen=True)
 class LayerSteering:
     strength: float
-    basis: torch.Tensor
+    basis: torch.Tensor | BasisBank
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,10 @@ class SteeringSidecar:
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor | SteeringTokenMetadata
 ) -> torch.Tensor:
     """Apply scaled rank-2 subspace removal to replicated attention output."""
-    return project_subspace_steering(output, steering.basis, steering.strength, token_scale)
+    return project_subspace_steering(
+        output, steering.basis, steering.strength, token_scale,
+        inplace=output.is_cuda or isinstance(steering.basis, BasisBank),
+    )

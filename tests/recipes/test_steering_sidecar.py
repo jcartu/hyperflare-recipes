@@ -849,22 +849,27 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
             dtype=torch.float32,
         )
         basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
-        out_torch = ref_fn(x, basis_2d, strength, scales, gain_delta=gain)
+        x_orig = x.clone()
+        out_torch = ref_fn(x_orig, basis_2d, strength, scales, gain_delta=gain, inplace=False)
         with monkeypatch.context() as mp:
             mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
             out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
-            if rank == 1 and strength != 0.0:
-                alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
-                bound = project_subspace_steering(x, basis, alpha, scales, gain_delta=gain)
-                assert torch.equal(bound.view(torch.uint16), out_triton.view(torch.uint16))
+        assert out_triton is x
+        if rank == 1 and strength != 0.0:
+            alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
+            with monkeypatch.context() as mp:
+                mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
+                bound = project_subspace_steering(x_orig.clone(), basis, alpha, scales, gain_delta=gain)
+            assert torch.equal(bound.view(torch.uint16), out_triton.view(torch.uint16))
         zero_rows = (scales[:, 0] == 0.0)
         nz_rows = ~zero_rows
-        assert torch.equal(out_triton[zero_rows].view(torch.uint16), x[zero_rows].view(torch.uint16))
-        assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x[nz_rows].view(torch.uint16))
+        assert torch.equal(out_triton[zero_rows].view(torch.uint16), x_orig[zero_rows].view(torch.uint16))
+        assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x_orig[nz_rows].view(torch.uint16))
         assert torch.allclose(out_triton[nz_rows].float(), out_torch[nz_rows].float(), atol=1e-4, rtol=2 * (2**-7))
 
     # CUDA graph capture + replay toggling live scales in-place (0.0 <-> 1.0)
     x_g = torch.randn((4, 5120), generator=g, device=dev, dtype=torch.bfloat16)
+    x_g_orig = x_g.clone()
     b_g = torch.randn((1, 5120), generator=g, device=dev, dtype=torch.float32)
     b_g = b_g / b_g.norm()
     gd_g = torch.randn((5120,), generator=g, device=dev, dtype=torch.float32) * 0.05
@@ -872,19 +877,22 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     # Warmup before capture
     _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
     torch.cuda.synchronize()
+    x_g.copy_(x_g_orig)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    assert out_g is x_g
     s_g.fill_(0.0)
     graph.replay()
     torch.cuda.synchronize()
-    assert torch.equal(out_g.view(torch.uint16), x_g.view(torch.uint16))
+    assert torch.equal(out_g.view(torch.uint16), x_g_orig.view(torch.uint16))
+    x_g.copy_(x_g_orig)
     s_g.copy_(torch.tensor([[0.0], [1.0], [0.5], [1.0]], device=dev, dtype=torch.float32))
     graph.replay()
     torch.cuda.synchronize()
-    ref_g = ref_fn(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
-    assert torch.equal(out_g[0].view(torch.uint16), x_g[0].view(torch.uint16))
-    assert not torch.equal(out_g[1].view(torch.uint16), x_g[1].view(torch.uint16))
+    ref_g = ref_fn(x_g_orig, b_g, 1.2, s_g, gain_delta=gd_g, inplace=False)
+    assert torch.equal(out_g[0].view(torch.uint16), x_g_orig[0].view(torch.uint16))
+    assert not torch.equal(out_g[1].view(torch.uint16), x_g_orig[1].view(torch.uint16))
     assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))
 
 

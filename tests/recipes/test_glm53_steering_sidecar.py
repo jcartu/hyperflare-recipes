@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tests for GLM-5.3 per-request rank-1 and rank-2 subspace steering sidecars."""
+"""CPU tests for GLM-5.3 per-request attention steering and projection ownership."""
 
 from __future__ import annotations
 
@@ -16,17 +16,21 @@ import pytest
 from safetensors.torch import save_file
 import torch
 
+from hyperflare_recipes.components import linear
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.steering import STEERING_BUFFER, STEERING_PARAMETER
+from hyperflare_recipes.components.steering import STEERING_BUFFER, STEERING_PARAMETER, SteeringSidecarV2
 from hyperflare_recipes.recipes.glm53 import contract as glm_contract
 from hyperflare_recipes.recipes.glm53 import decoder as glm_decoder
 from hyperflare_recipes.recipes.glm53 import stack as glm_stack
 from hyperflare_recipes.recipes.glm53.batch import BatchInputs, PreparedBatch
+from hyperflare_recipes.recipes.glm53.kda import KDAScratch, PreparedGlmKDA
+from hyperflare_recipes.recipes.glm53.mla import PreparedGlmMLA
 from hyperflare_recipes.recipes.glm53.speculative import PreparedRound
 from hyperflare_recipes.recipes.glm53.steering import (
     MAX_SUBSPACE_RANK,
     LayerSteering,
     SteeringSidecar,
+    project_attention_output,
     steer_attention,
 )
 from ignition.components.sampling import DeviceRequestState
@@ -109,7 +113,7 @@ def test_glm53_parameters_validate_steering_sidecar(tmp_path: Path) -> None:
         Glm53Parameters(steering_sidecar="   ")
 
 
-@pytest.mark.parametrize("rank", [1, MAX_SUBSPACE_RANK])
+@pytest.mark.parametrize("rank", [1, 2, 3])
 @pytest.mark.parametrize("basis_dtype", [torch.float32, torch.bfloat16])
 def test_glm53_steering_sidecar_load_and_projection(
     tmp_path: Path,
@@ -176,7 +180,7 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="outside the GLM-5.3 decoder"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
-    # Rank > MAX_SUBSPACE_RANK.
+    assert MAX_SUBSPACE_RANK == 3
     p = _write_sidecar(
         tmp_path / "big_rank.safetensors",
         {
@@ -184,7 +188,7 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
             "layers.0.basis": _orthonormal_basis(MAX_SUBSPACE_RANK + 1, hidden, seed=2),
         },
     )
-    with pytest.raises(ValueError, match="1 <= rank <="):
+    with pytest.raises(ValueError, match="1 <= rank <= 3"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
     # Non-orthogonal rows.
@@ -222,15 +226,6 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="all-zero basis"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
-    # Rank > MAX_SUBSPACE_RANK (2) is rejected so every sidecar hits the fused Triton kernel.
-    assert MAX_SUBSPACE_RANK == 2
-    p = _write_sidecar(
-        tmp_path / "bad_rank3.safetensors",
-        {"layers.1.strength": torch.tensor(1.0), "layers.1.basis": _orthonormal_basis(3, hidden, seed=19)},
-    )
-    with pytest.raises(ValueError, match="1 <= rank <= 2"):
-        SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
-
     # Zero effective layers.
     p = _write_sidecar(
         tmp_path / "zero_strength.safetensors",
@@ -238,6 +233,186 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="at least one positive-strength layer"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+
+
+def test_glm53_hybrid_sidecar_preserves_folded_directions_and_declares_weights(tmp_path):
+    path = tmp_path / "hybrid.safetensors"
+    tensors = {}
+    for index, rank, width in ((0, 3, 8192), (3, 2, 16384), (7, 1, 16384)):
+        prefix = f"layers.{index}."
+        tensors[prefix + "basis"] = _orthonormal_basis(rank, 4096, seed=index).bfloat16()
+        tensors[prefix + "strength"] = torch.linspace(0.25, 2.0, rank)
+        # Deliberately parallel, non-unit read rows retain the folded projection magnitude.
+        tensors[prefix + "read_basis"] = torch.linspace(0.5, 1.5, width).repeat(rank, 1).bfloat16()
+    save_file(tensors, path, metadata={
+        "schema_version": "2", "format": "flare-runtime-steering-v2", "read_site": "pre_o_proj",
+        "strength_semantics": "per_direction_vector", "read_basis_norm_convention": "unnormalized_folded_wo_t",
+    })
+    sidecar = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=4096, layer_count=45)
+    assert sidecar.sha256 == hashlib.sha256(path.read_bytes()).digest()
+    assert set(sidecar.layers) == {0, 3, 7}
+    for omitted in (1, 44, 45):
+        assert sidecar.layers.get(omitted) is None
+    declaration = declare_weights({"steering": sidecar}, components={"steering": "steering"})
+    views = {name: tensor for name, _, tensor, _, _ in declared_views(declaration)}
+    assert len(views) == len(tensors)
+    for index, layer in sidecar.layers.items():
+        assert layer.is_pre_o_proj
+        for field in ("basis", "read_basis", "strength"):
+            tensor = views[f"steering.layers[{index}].{field}"]
+            assert tensor is getattr(layer, field) and tensor.is_contiguous()
+            torch.testing.assert_close(tensor, tensors[f"layers.{index}.{field}"].float(), atol=0, rtol=0)
+
+
+def test_glm53_post_projection_oblique_uses_reduced_rows_and_keeps_disabled_bits(tmp_path):
+    path = tmp_path / "oblique.safetensors"
+    basis = torch.eye(2, 4096)
+    read = torch.zeros_like(basis)
+    read[:, 1:4] = torch.tensor([[2., 3., 1.], [4., 1., 2.]])
+    strength = torch.tensor([0.25, 1.5])
+    save_file({"layers.3.basis": basis, "layers.3.strength": strength, "layers.3.read_basis": read},
+              path, metadata={"format": "flare-runtime-steering-v2", "schema_version": "2",
+                              "read_site": "post_o_proj", "read_basis_norm_convention": "unnormalized_oblique_proj"})
+    shard = TensorParallelShard(3, 4)
+    cpu = torch.device("cpu")
+    shared = SteeringSidecarV2.load(path, cpu, hidden_size=4096, shard=shard).layers[3]
+    layer = SteeringSidecar.load(path, cpu, hidden_size=4096).layers[3]
+    assert not shared.is_pre_o_proj and not layer.is_pre_o_proj
+    assert layer.projection_hook(shard, row_shard=False, expected_width=4096) is None
+    torch.testing.assert_close(shared.read_basis, read, atol=0, rtol=0)
+    decoder = object.__new__(glm_decoder.PreparedGlmLayer)
+    decoder.steering = layer
+    x = torch.arange(4 * 4096, dtype=torch.float32).reshape(4, 4096) / 1024
+    x[0, 1] = -0.0
+    x[1, 2].view(torch.int32).fill_(0x7FC01234)
+    scales = torch.tensor([[0.0], [-0.0], [0.5], [1.0]])
+    expected = x.clone()
+    expected[2:] -= ((x[2:] @ read.T) * scales[2:] * strength) @ basis
+    result = decoder._apply_attention_steering(x, scales)
+    assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
+    assert result is not x
+
+
+def test_glm53_kda_mxfp8_prefill_materializes_gated_rows_only_for_input_steering(monkeypatch):
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.recipes.glm53.weight_gather import _mxfp8_from_parts
+
+    # Build the same MXFP8 views on CPU without the device-only address checks.
+    def cpu_rows(values, compact, physical):
+        rows, width = values.shape
+        return _mxfp8_from_parts(values, physical, in_features=width, padded_in_features=width,
+                                 out_features=rows, scale_rows=compact.view(torch.float8_e8m0fnu)).weight
+
+    monkeypatch.setattr(mxfp8, "dense_rows_from_bases", cpu_rows)
+    monkeypatch.setattr(mxfp8, "dense_scale_storage", lambda x: x.permute(5, 2, 4, 0, 1, 3).view(torch.uint8))
+    requests, finalizers = [], []
+    monkeypatch.setattr(linear, "declare", lambda session, batch: requests.extend(batch))
+    monkeypatch.setattr(linear, "register_finalizer", lambda session, fn, **kw: finalizers.append(fn))
+    cpu = torch.device("cpu")
+    scratch = KDAScratch.allocate(128, 16, cpu)
+    width = scratch.gated.shape[1]
+    values, compact, physical = mxfp8.dense_rows_storage_shapes(4096, width)
+    w = torch.zeros(values, dtype=torch.float8_e4m3fn)
+    w[:, 0].copy_(torch.ones(4096))
+    weight = _mxfp8_from_parts(w, torch.full(physical, 127, dtype=torch.uint8), in_features=width,
+                                padded_in_features=width, out_features=4096,
+                                scale_rows=torch.full(compact, 127, dtype=torch.uint8).view(torch.float8_e8m0fnu))
+    op = object.__new__(PreparedGlmKDA)
+    op.device, op.mode, op.row_shard, op.projections = cpu, "prefill", False, {}
+    shard = TensorParallelShard(2, 4)
+    basis = torch.eye(1, 4096)
+
+    def prepare(steering):
+        return op._prepare_output_projection(weight, scratch, steering, shard, session=None, name="kda.o_proj",
+                                             workspace=torch.empty(0, dtype=torch.uint8))
+
+    for steering in (None, LayerSteering(1., basis), LayerSteering(1., basis, 2 * basis)):
+        encoded = prepare(steering)
+        assert encoded is not None and op.projections["o_proj"].encoded.values.shape == (128, width)
+    read = torch.zeros(1, 8192)
+    read[0, 2 * width + 1] = 3.
+    assert prepare(LayerSteering(torch.tensor([0.5]), basis, read, "pre_o_proj")) is None
+    proj = op.projections["o_proj"]
+    assert proj.encoded is None and proj.steering_hook is op._pre_o_proj_steering
+
+    # Unit scales make the E4M3 payload the exact weight matrix.
+    def cpu_mm(source, packed, *, out, **kwargs):
+        return torch.mm(source, packed.weight.values.bfloat16().T, out=out)
+
+    monkeypatch.setattr(linear.blockscaled, "mm", cpu_mm)
+    scratch.gated[:, :2] = torch.tensor([1., 2.])
+    scales = torch.ones(128, 1)
+    scales[::2] = -0.
+    result = project_attention_output(proj, scratch.gated, op._pre_o_proj_steering, scales)
+    assert torch.equal(result[:, 0].float(), 1 - scales[:, 0] * 3)
+    assert result[:, 1:].eq(1).all()
+    assert proj.steering_hook.token_scale is None
+    with pytest.raises(ValueError, match="requires per-token scale metadata"):
+        project_attention_output(proj, scratch.gated, op._pre_o_proj_steering, None)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("step", [2, 4])
+def test_glm53_mla_slices_scale_with_expanded_rows(monkeypatch, selected, step):
+    requests = []
+    monkeypatch.setattr(linear, "declare", lambda session, batch: requests.extend(batch))
+    monkeypatch.setattr(linear.bf16_gemv, "mm", lambda x, w, *, out, **kw: torch.mm(x, w.T, out=out))
+    op = object.__new__(PreparedGlmMLA)
+    op.row_shard_slice = step
+    # Isolate the output projection from sparse attention and absorption kernels.
+    op.attention = lambda absorbed, *args, **kw: absorbed
+    op.value_expansion = lambda x, weight=None: x
+    op._prepare_query_slice = lambda x, weights=None: x
+    layer = LayerSteering(torch.tensor([0.5]), torch.eye(1, 4096), torch.full((1, 64), 0.25), "pre_o_proj")
+    hook = layer.projection_hook(None, row_shard=True, expected_width=64)
+    op._pre_o_proj_steering = hook
+    h = torch.arange(1, 5, dtype=torch.bfloat16)[:, None, None].expand(4, 2, 32).contiguous()
+    w = torch.eye(4096, 64, dtype=torch.bfloat16)
+    proj = linear.prepare_projection(h[:step].flatten(1), w, h.new_empty((step, 4096)),
+                                     session=None, name="mla.o_proj", workspace=None, steering_hook=hook)
+    op.projections = {"o_proj": proj.functional(session=None)}
+    attend = op.attend_selected_shard if selected else op.attend_prepared_shard
+    pos = torch.arange(4)
+    slab = torch.empty(64, 528, dtype=torch.uint8)
+
+    def run(x, scale):
+        return attend(x, pos, pos, pos, slab, token_scale=scale)
+
+    with pytest.raises(ValueError, match="requires per-token scale metadata"):
+        run(h, None)
+    scale = torch.tensor([[0.], [0.25], [-0.], [1.]])
+    if step == 2 and not selected:
+        with torch._subclasses.fake_tensor.FakeTensorMode(allow_non_fake_inputs=True) as mode:
+            assert run(mode.from_tensor(h), mode.from_tensor(scale)).shape == (4, 4096)
+        run = torch.compile(run, backend="eager", fullgraph=True)
+    for scales in (scale, scale.flip(0)):
+        expected = h.flatten(1) @ w.T
+        expected[:, 0] -= (h[:, 0, 0] * scales[:, 0] * 8).bfloat16()
+        assert torch.equal(run(h, scales), expected)
+        assert hook.token_scale is None
+
+
+def test_glm53_block_fp8_reads_bf16_before_reduction(monkeypatch):
+    from hyperflare_recipes.components import block_fp8
+
+    requests, finalizers = [], []
+    monkeypatch.setattr(block_fp8, "declare", lambda session, batch: requests.extend(batch))
+    monkeypatch.setattr(block_fp8, "register_finalizer", lambda session, fn: finalizers.append(fn))
+    monkeypatch.setattr(block_fp8, "_project", lambda x, values, *args, **kw: x @ values.bfloat16().T)
+    x = torch.ones(2, 128, dtype=torch.bfloat16)
+    weight = block_fp8.BlockFP8Weight(torch.eye(128).to(torch.float8_e4m3fn), torch.ones(1, 1))
+    op = object.__new__(PreparedGlmKDA)
+    op.mode, op.row_shard, op.projections = "prefill", False, {}
+    steering = LayerSteering(1., torch.eye(1, 128), torch.full((1, 128), 0.25), "pre_o_proj")
+    scratch = SimpleNamespace(gated=x, output=torch.empty_like(x))
+    op._prepare_output_projection(weight, scratch, steering, None, session=None, name="o_proj", workspace=None)
+    projection = op.projections["o_proj"]
+    projection.workspace_nbytes = 0
+    scales = torch.tensor([[0.5], [-0.]])
+    result = project_attention_output(projection, x, op._pre_o_proj_steering, scales, weight=weight)
+    expected = x.clone()
+    expected[0, 0] = -15
+    assert torch.equal(result, expected)
 
 
 def test_glm53_batch_inputs_speculative_metadata_and_contract_bindings() -> None:
@@ -501,18 +676,38 @@ class _MockAsyncCR:
         return pending
 
 
-@pytest.mark.parametrize("row_mode", ["standard_kda", "standard_mla", "row_shard_kda", "row_shard_mla"])
+def _dispatch_layer(basis, strength, pre):
+    if pre:
+        return LayerSteering(strength, basis, torch.tensor([[2.], [3.]]), "pre_o_proj")
+    return LayerSteering(strength, basis)
+
+
+def _partial(raw, steering, token_scale):
+    if steering is None or not steering.is_pre_o_proj:
+        return raw
+    hook = steering.projection_hook(None, row_shard=True, expected_width=1)
+    return hook(raw[:, :1], raw.clone(), token_scale)
+
+
+def _expected_attention(raw, steering, token_scale):
+    return steer_attention(raw, steering, token_scale, read_input=raw[:, :1] if steering.is_pre_o_proj else None)
+
+
+@pytest.mark.parametrize("row_mode", ["standard_kda", "standard_mla", "row_shard_kda", "row_shard_mla",
+                                     "gathered_kda", "gathered_mla"])
 @pytest.mark.parametrize("has_carry", [False, True])
+@pytest.mark.parametrize("pre", [False, True])
 def test_prepared_glm_layer_call_executes_real_attention_steering(
     row_mode: str,
     has_carry: bool,
+    pre: bool,
 ) -> None:
     """Directly invoke PreparedGlmLayer.__call__ across KDA/MLA and row-sharded serial paths."""
     hidden = 16
     tokens = 4
     gen = torch.Generator(device="cpu").manual_seed(101)
     basis = _orthonormal_basis(2, hidden, seed=21)
-    layer_steering = LayerSteering(strength=0.8, basis=basis)
+    layer_steering = _dispatch_layer(basis, 0.8, pre)
     raw_att = torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16)
     token_scale = torch.tensor([[0.0], [0.5], [1.0], [0.25]], dtype=torch.float32)
 
@@ -558,7 +753,7 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
             summarize_segment=lambda *a, **kw: (a[0], a[0]),
             project_gate_shard=lambda x, weights=None: x,
             finalize_segment=lambda *a, **kw: (a[0], a[0], a[0], a[0]),
-            output_shard=lambda *a, **kw: raw_att,
+            output_shard=lambda *a, **kw: _partial(raw_att, layer.steering, kw.get("token_scale")),
             commit_state=lambda *a, **kw: None,
         )
     elif row_mode == "row_shard_mla":
@@ -566,17 +761,37 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
             project_shard=lambda x: (x, x, x, x),
             write_and_gather_context=lambda x, _m: (x, x),
             select_shard=lambda *a, metadata=None: (a[0], a[0]),
-            attend_selected_shard=lambda *a, **kw: raw_att,
+            attend_selected_shard=lambda *a, **kw: _partial(raw_att, layer.steering, kw.get("token_scale")),
         )
+    elif row_mode.startswith("gathered"):
+        layer.attention_gather = object()
+        layer.scale_gather = object() if pre else None
+        peer = torch.tensor([[0.875], [1.], [0.1234567], [0.]])
+        full_raw = torch.cat((raw_att.flip(0), raw_att))
+
+        def gather(op, x, channel, **kw):
+            if op is layer.scale_gather:
+                return torch.cat((peer.view(1, -1).view(torch.bfloat16), x))
+            return torch.cat((x, x))
+
+        def attend(x, meta, **kwargs):
+            partial = _partial(full_raw, layer.steering, kwargs.get("token_scale"))
+            if layer.steering is not None and pre:
+                assert torch.equal(partial[:tokens], _expected_attention(full_raw[:tokens], layer.steering, peer))
+            return partial
+
+        layer._sync_gather = gather
+        layer._sync_reduce = lambda op, x, channel: x[-tokens:]
+        layer.attention = attend
     else:
-        layer.attention = lambda x, _m, **kw: raw_att
+        layer.attention = lambda x, _m, **kw: _partial(raw_att, layer.steering, kw.get("token_scale"))
 
     src = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
     carry = (src, src, src) if has_carry else None
     layer(src, SimpleNamespace(), carry=carry, token_scale=token_scale)
 
     assert len(seen_mlp_att) == 1
-    expected = steer_attention(raw_att, layer_steering, token_scale)
+    expected = _expected_attention(raw_att, layer_steering, token_scale)
     assert torch.equal(seen_mlp_att[0].view(torch.uint16), expected.view(torch.uint16))
     # Row 0 (scale=0.0) must remain bitwise identical to raw_att.
     assert torch.equal(seen_mlp_att[0][0].view(torch.uint16), raw_att[0].view(torch.uint16))
@@ -588,6 +803,7 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
     # Unsteered layer passes raw_att untouched even when token_scale is None.
     seen_mlp_att.clear()
     layer.steering = None
+    layer.scale_gather = None
     layer(src, SimpleNamespace(), carry=carry, token_scale=None)
     assert torch.equal(seen_mlp_att[0].view(torch.uint16), raw_att.view(torch.uint16))
 
@@ -595,8 +811,10 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
 @pytest.mark.parametrize("block_type", ["linear_attention", "indexed_attention"])
 @pytest.mark.parametrize("contiguous_shards", [False, True])
 @pytest.mark.parametrize("has_carry", [False, True])
+@pytest.mark.parametrize("pre", [False, True])
 def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     block_type: str,
+    pre: bool,
     contiguous_shards: bool,
     has_carry: bool,
 ) -> None:
@@ -608,7 +826,7 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     rank = 1
     gen = torch.Generator(device="cpu").manual_seed(202)
     basis = _orthonormal_basis(2, hidden, seed=22)
-    layer_steering = LayerSteering(strength=0.9, basis=basis)
+    layer_steering = _dispatch_layer(basis, 0.9, pre)
 
     full_raw = torch.randn((half_tokens * 2, hidden), generator=gen, dtype=torch.bfloat16)
     if contiguous_shards:
@@ -653,7 +871,16 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     layer.cr_attention_gather_a = _MockAsyncCR(_ag_expand)
     layer.cr_attention_gather_b = _MockAsyncCR(_ag_expand)
     layer.attention_gather_b = object()
-    layer._sync_gather = lambda _op, x, _tok, **_kw: _ag_expand(x)
+    layer.scale_gather = object() if pre else None
+
+    def _gather(op, x, _tok, **_kw):
+        if op is not layer.scale_gather:
+            return _ag_expand(x)
+        peer = full_scales[:half_tokens] if contiguous_shards else torch.cat((
+            full_scales[:shard_tokens], full_scales[half_tokens:half_tokens + shard_tokens]))
+        return torch.cat((peer.view(1, -1).view(torch.bfloat16), x))
+
+    layer._sync_gather = _gather
     layer.cr_attention_reduce_a = _MockAsyncCR(_rs_slice)
     layer.cr_attention_reduce_b = _MockAsyncCR(_rs_slice)
     layer.cr_mlp_gather_a = _MockAsyncCR()
@@ -665,9 +892,10 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
         half_a_out[rank * shard_tokens : (rank + 1) * shard_tokens] = full_raw.index_select(0, rows_a)
         half_b_out[rank * shard_tokens : (rank + 1) * shard_tokens] = full_raw.index_select(0, rows_b)
         calls = iter([half_a_out, half_b_out])
-        layer.attention = lambda _norm, _meta, records=None: next(calls)
+        layer.attention = lambda _norm, _meta, records=None, token_scale=None: _partial(
+            next(calls), layer_steering, token_scale)
     else:
-        layer.attention = lambda _full_norm, _meta: full_raw
+        layer.attention = lambda _full_norm, _meta, token_scale=None: _partial(full_raw, layer_steering, token_scale)
 
     a_t = torch.zeros((shard_tokens, 4, hidden), dtype=torch.bfloat16)
     b_t = torch.zeros((shard_tokens, 4, hidden), dtype=torch.bfloat16)
@@ -689,16 +917,18 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     )
 
     assert len(seen_mlp_att) == 2
-    exp_a = steer_attention(full_raw.index_select(0, rows_a), layer_steering, scale_a)
-    exp_b = steer_attention(full_raw.index_select(0, rows_b), layer_steering, scale_b)
+    exp_a = _expected_attention(full_raw.index_select(0, rows_a), layer_steering, scale_a)
+    exp_b = _expected_attention(full_raw.index_select(0, rows_b), layer_steering, scale_b)
     assert torch.equal(seen_mlp_att[0].view(torch.uint16), exp_a.view(torch.uint16))
     assert torch.equal(seen_mlp_att[1].view(torch.uint16), exp_b.view(torch.uint16))
 
 
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 @pytest.mark.parametrize("has_carry", [False, True])
+@pytest.mark.parametrize("pre", [False, True])
 def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
     monkeypatch: pytest.MonkeyPatch,
+    pre: bool,
     mlp_quarters: bool,
     has_carry: bool,
 ) -> None:
@@ -708,7 +938,7 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
     q = shard_tokens // 2
     gen = torch.Generator(device="cpu").manual_seed(303)
     basis = _orthonormal_basis(2, hidden, seed=23)
-    layer_steering = LayerSteering(strength=1.0, basis=basis)
+    layer_steering = _dispatch_layer(basis, 1.0, pre)
 
     raw_a = torch.randn((shard_tokens, hidden), generator=gen, dtype=torch.bfloat16)
     raw_b = torch.randn((shard_tokens, hidden), generator=gen, dtype=torch.bfloat16)
@@ -775,7 +1005,7 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
             torch.zeros(1),
             torch.zeros(1),
         ),
-        output_shard=lambda *a, **kw: next(chunk_iter),
+        output_shard=lambda *a, **kw: _partial(next(chunk_iter), layer_steering, kw.get("token_scale")),
         commit_state=lambda *a, **kw: None,
     )
 
@@ -812,14 +1042,16 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
     )
     assert len(seen_mlp_att) == len(raw_chunks)
     for got, raw, sc in zip(seen_mlp_att, raw_chunks, expected_scales):
-        exp = steer_attention(raw, layer_steering, sc)
+        exp = _expected_attention(raw, layer_steering, sc)
         assert torch.equal(got.view(torch.uint16), exp.view(torch.uint16))
 
 
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 @pytest.mark.parametrize("has_carry", [False, True])
+@pytest.mark.parametrize("pre", [False, True])
 def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     monkeypatch: pytest.MonkeyPatch,
+    pre: bool,
     mlp_quarters: bool,
     has_carry: bool,
 ) -> None:
@@ -829,7 +1061,7 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     q = shard_tokens // 2
     gen = torch.Generator(device="cpu").manual_seed(404)
     basis = _orthonormal_basis(2, hidden, seed=24)
-    layer_steering = LayerSteering(strength=0.75, basis=basis)
+    layer_steering = _dispatch_layer(basis, 0.75, pre)
 
     raw_a = torch.randn((shard_tokens, hidden), generator=gen, dtype=torch.bfloat16)
     raw_b = torch.randn((shard_tokens, hidden), generator=gen, dtype=torch.bfloat16)
@@ -885,7 +1117,7 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
         start_select_shards=lambda *a, **kw: None,
         gather_slab=lambda _m, _end: torch.zeros(1),
         finish_select_shards=lambda *a, metadata=None: ((a[1], a[1]), (a[4], a[4])),
-        attend_prepared_shard=lambda *a, **kw: next(attend_iter),
+        attend_prepared_shard=lambda *a, **kw: _partial(next(attend_iter), layer_steering, kw.get("token_scale")),
     )
 
     if mlp_quarters:
@@ -929,5 +1161,32 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     )
     assert len(seen_mlp_att) == len(raw_chunks)
     for got, raw, sc in zip(seen_mlp_att, raw_chunks, expected_scales):
-        exp = steer_attention(raw, layer_steering, sc)
+        exp = _expected_attention(raw, layer_steering, sc)
         assert torch.equal(got.view(torch.uint16), exp.view(torch.uint16))
+
+
+def test_glm53_sidecar_load_validates_hybrid_kda_mla_read_basis_widths(tmp_path: Path) -> None:
+    basis = _orthonormal_basis(2, 4096, seed=71).to(torch.bfloat16)
+    strength = torch.tensor([0.5, 0.25], dtype=torch.float32)
+    # Swapped width: KDA layer 0 requires 8192 (reject 16384), MLA layer 3 requires 16384 (reject 8192).
+    bad_kda = _write_sidecar(
+        tmp_path / "bad_kda_width.safetensors",
+        {
+            "layers.0.basis": basis,
+            "layers.0.strength": strength,
+            "layers.0.read_basis": torch.ones((2, 16384), dtype=torch.bfloat16),
+        },
+    )
+    with pytest.raises(ValueError, match="8192"):
+        SteeringSidecar.load(bad_kda, torch.device("cpu"), hidden_size=4096, layer_count=45)
+
+    bad_mla = _write_sidecar(
+        tmp_path / "bad_mla_width.safetensors",
+        {
+            "layers.3.basis": basis,
+            "layers.3.strength": strength,
+            "layers.3.read_basis": torch.ones((2, 8192), dtype=torch.bfloat16),
+        },
+    )
+    with pytest.raises(ValueError, match="16384"):
+        SteeringSidecar.load(bad_mla, torch.device("cpu"), hidden_size=4096, layer_count=45)

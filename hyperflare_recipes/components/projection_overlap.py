@@ -239,6 +239,8 @@ class ConcurrentProjectionChain:
             projection = self.encoded_projection
             if projection.bias is not None:
                 raise ValueError("overlapped MXFP8 projection cannot add bias")
+            if getattr(projection, "lora_hook", None) is not None or getattr(projection, "steering_hook", None) is not None:
+                raise ValueError("projection overlap bypasses local LoRA or steering hooks")
             for main in self.parallel_plans:
                 if projection.quantizer_plan is not None:
                     workspace.register_parallel(main, projection.quantizer_plan)
@@ -253,6 +255,8 @@ class ConcurrentProjectionChain:
                 self.projections, self.input_indices, self.slice_starts, strict=True)):
             if not isinstance(projection, (QuantizedProjection, UnquantizedProjection)) or projection.bias is not None:
                 raise ValueError("projection overlap requires unbiased BF16 or blockscaled projections")
+            if getattr(projection, "lora_hook", None) is not None or getattr(projection, "steering_hook", None) is not None:
+                raise ValueError("projection overlap bypasses local LoRA or steering hooks")
             if input_idx < -1 or input_idx >= idx or slice_start < 0:
                 raise ValueError("projection overlap input index must refer to source or an earlier step")
             if input_idx < 0 and slice_start != 0:
