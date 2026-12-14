@@ -81,24 +81,14 @@ def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
 
 
 def supports_hc_mxfp8(tokens, hidden_size, lowrank, device, *, runtime=None):
-    """Require full-width HC and a complete local block after any TP reduction."""
+    """Fuse MXFP8 output only for full-width, single-rank prefill."""
     from hyperflare_recipes.components.hyperconnection_gate import _is_sm120, _is_sm121
 
-    if lowrank not in NO_NORM_RANKS or hidden_size <= 0 or hidden_size % 128 or tokens % 128:
+    if runtime is not None or lowrank not in NO_NORM_RANKS or hidden_size <= 0 or tokens % 128:
         return False
     if _is_sm121(device):
-        return runtime is None and tokens >= SM121_TILED_MIN_TOKENS
-    if not _is_sm120(device) or tokens < SM120_TILED_MIN_TOKENS or hidden_size % 512:
-        return False
-    if runtime is None:
-        return True
-    # A PCIe reduction publishes a complete BF16 block before local mixing.
-    # No Qwen gate may read a peer's uncommitted partial activation.
-    world = getattr(runtime, "world_size", None)
-    rank = getattr(runtime, "rank", None)
-    return (type(world) is int and world in (2, 4) and type(rank) is int and 0 <= rank < world
-            and getattr(runtime, "algorithm", None) == "oneshot"
-            and getattr(runtime, "single_channel", False) and getattr(runtime, "device", None) == device)
+        return tokens >= SM121_TILED_MIN_TOKENS and hidden_size % 128 == 0
+    return _is_sm120(device) and tokens >= SM120_TILED_MIN_TOKENS and hidden_size % 512 == 0
 
 
 def supports_hc_mxfp8_layer01(

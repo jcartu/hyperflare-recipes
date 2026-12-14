@@ -13,7 +13,7 @@ import torch
 import triton
 from b12x.attention import paged_kv_write, qsa
 from b12x.gemm.blockscaled import MXFP8LinearWeight
-from b12x.preparation import CompileJob, PreparationSession, PreparedCall, load_programs, plan_compile_jobs
+from b12x.preparation import CompileJob, FrozenMapping, PreparationSession, PreparedCall, load_programs
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.head_norm_rope import (
@@ -387,15 +387,25 @@ def _unsharded_score_workspace_bytes(
     return None
 
 
+def _draft_selection_kernel():
+    try:
+        from b12x.attention.qsa._draft_selection import _prepare_kernel
+    except ImportError:
+        return None
+    return _prepare_kernel
+
+
 def _warmup_draft_selection(rows, width, tail, interleave, *, source_rows=torch.int64,
                             request_ids=torch.int64, query_positions=torch.int64):
     """Compile the local QSA reuse launch, with dtype-only operands in compiler workers."""
-    from b12x.attention.qsa._draft_selection import _prepare_kernel
+    kernel = _draft_selection_kernel()
+    if kernel is None:
+        raise RuntimeError("QSA draft selection was declared but its b12x kernel is unavailable")
 
     # b12x launches the raw JIT function, not a Torch-wrapped Config. Omit
     # implicit stage and CTA options so the runtime hits the same Triton key.
     return warmup_triton(
-        _prepare_kernel,
+        kernel,
         (torch.int64, torch.int32, source_rows, torch.int32, request_ids, query_positions,
          torch.int32, rows, rows, rows),
         (rows,), WIDTH=width, TAIL=tail, DCP_SIZE=1, DCP_RANK=0, CP_INTERLEAVE=interleave,
@@ -574,17 +584,22 @@ class PreparedAttention:
         self.draft_reuse = None
         if (draft_reuse and not cache_only and not use_sharded and not use_sparse
                 and self.tokens == batch and draft_tokens > 0 and caps.dcp_size == 1
-                and callable(getattr(qsa, "draft_selection_plan", None))):
-            # The inactive int64 slot vector has the request map ABI. Each
-            # forward supplies its own first-step packed rows instead.
-            self.draft_reuse = qsa.DraftSelectionReuse(metadata.raw_state_slot_ids)
-            geometry = (batch, caps.selection_width, caps.max_speculative_tokens, caps.cp_kv_cache_interleave_size)
-            # Materialization cannot compile missing programs. Distinguish the
-            # extended catalog from QSA plans with only int32 reuse request IDs.
-            plan = self.plan
-            job = CompileJob.create(f"{__name__}:_warmup_draft_selection", *geometry)
-            self.plan = replace(plan, invocation={**plan.invocation, "draft_reuse": True},
-                                _compile_jobs=lambda config, device: (*plan_compile_jobs(plan, config, device), job))
+                and callable(getattr(qsa, "draft_selection_plan", None))
+                and callable(getattr(qsa, "DraftSelectionReuse", None))
+                and _draft_selection_kernel() is not None):
+            from b12x import preparation
+
+            plan_compile_jobs = getattr(preparation, "plan_compile_jobs", None)
+            if callable(plan_compile_jobs):
+                # The inactive int64 slot vector has the request map ABI. Each
+                # forward supplies its own first-step packed rows instead.
+                self.draft_reuse = qsa.DraftSelectionReuse(metadata.raw_state_slot_ids)
+                geometry = (batch, caps.selection_width, caps.max_speculative_tokens, caps.cp_kv_cache_interleave_size)
+                # A distinct declaration key keeps the int64 launch in the compile catalog.
+                plan = self.plan
+                job = CompileJob.create(f"{__name__}:_warmup_draft_selection", *geometry)
+                self.plan = replace(plan, invocation=FrozenMapping({**plan.invocation, "draft_reuse": True}),
+                                    _compile_jobs=lambda config, device: (*plan_compile_jobs(plan, config, device), job))
 
         def load_reuse():
             if self.draft_reuse is not None:

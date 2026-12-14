@@ -351,142 +351,37 @@ def test_prepared_model_retains_persistent_storage_until_confirmed_drain(monkeyp
     assert events.count("persistent storage") == 1
 
 
-def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
-    """PreparedDecoder keeps PLE's 16-byte readiness barrier on barrier_runtime when layer reductions use DMA."""
-    import hyperflare_recipes.components.embedding as embedding_mod
-    import hyperflare_recipes.components.gated_delta as gdn_mod
-    import hyperflare_recipes.components.vocabulary as vocab_mod
-    import hyperflare_recipes.recipes.qwen38.attention as attention_mod
-    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
-    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
-    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
-    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
-    import hyperflare_recipes.components.collectives as collectives_mod
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("tokens", [512, 2048])
+def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch, world_size, tokens):
+    """Large resident prefill uses DMA for layers but keeps PLE readiness on the small-message channel."""
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _decoder_collectives
 
-    seen = {"hc": [], "reduce": [], "ple": [], "attn": []}
-
-    class DummyOp:
-        def __init__(self, *args, **kwargs):
-            self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
-            self.output = torch.zeros((1, 1))
-            self.all_inputs_encoded = False
-            self.accepts_input_encoded = False
-            self.experts = SimpleNamespace(reduces_into_shared=False)
-
-        def prepare_combine_norm(self, *args, **kwargs):
-            pass
-
-    def fake_hc(*args, **kwargs):
-        seen["hc"].append(kwargs.get("runtime"))
-        return DummyOp()
-
-    def fake_reduce(*args, **kwargs):
-        seen["reduce"].append(kwargs.get("runtime"))
-        return DummyOp()
-
-    def fake_ple(*args, **kwargs):
-        seen["ple"].append(kwargs.get("runtime"))
-        return DummyOp()
-
-    def fake_attn(*args, **kwargs):
-        seen["attn"].append((kwargs.get("qsa_gather_runtime"), kwargs.get("qsa_shard_mode")))
-        return DummyOp()
-
-    monkeypatch.setattr(embedding_mod, "PreparedEmbedding", DummyOp)
-    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", fake_hc)
-    monkeypatch.setattr(attention_mod, "PreparedAttention", fake_attn)
-    monkeypatch.setattr(gdn_mod, "PreparedGDN", DummyOp)
-    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", DummyOp)
-    monkeypatch.setattr(ple_mod, "PreparedPLE", fake_ple)
-    monkeypatch.setattr(collectives_mod, "PreparedAllReduce", fake_reduce)
-    monkeypatch.setattr(vocab_mod, "PreparedVocabularyProjection", DummyOp)
-
-    def make_layer():
-        ple = SimpleNamespace(
-            key_proj=SimpleNamespace(weight=None),
-            value_proj=SimpleNamespace(weight=None),
-        )
-        return SimpleNamespace(
-            attn_hyper_connection=SimpleNamespace(
-                input_mix_weight_down=SimpleNamespace(weight=torch.empty((320, 10240)))
-            ),
-            mlp_hyper_connection=object(),
-            self_attn=object(),
-            linear_attn=object(),
-            ple=ple,
-        )
-
-    layers = [make_layer() for _ in range(48)]
-    language = SimpleNamespace(
-        embed_tokens=SimpleNamespace(weight=None),
-        layers=layers,
-        hyper_connection_mixer=object(),
+    decoder_mod, weights, scratch, state, qsa_states, _ = _build_stub_decoder_env(
+        monkeypatch, tokens=tokens, world_size=world_size,
     )
-    weights = SimpleNamespace(
-        tree=SimpleNamespace(model=SimpleNamespace(language_model=language), lm_head=SimpleNamespace(weight=None)),
-        layers=[SimpleNamespace(attention={}, moe=None) for _ in range(48)],
-    )
-    from dataclasses import dataclass
-
-    @dataclass(frozen=True)
-    class DummyHCScratch:
-        block_input: torch.Tensor
-
-    scratch = SimpleNamespace(
-        embedding=torch.zeros((4, 2560)),
-        residual=torch.zeros((4, 10240)),
-        hidden=torch.zeros((4, 2560)),
-        sample_hidden=torch.zeros((1, 2560)),
-        logits=torch.zeros((1, 16)),
-        local_logits=torch.zeros((1, 8)),
-        hyperconnection=DummyHCScratch(block_input=torch.zeros((4, 2560))),
-        gdn=object(),
-        qsa=object(),
-        ple=object(),
-        moe=object(),
-    )
-    state = SimpleNamespace(
-        tokens=4,
-        rows=1,
-        mode="prefill",
-        ple=SimpleNamespace(token_ids=None),
-        gdn=SimpleNamespace(num_tokens=None),
-        qsa=None,
-        pool=SimpleNamespace(
-            layout=SimpleNamespace(speculative_tokens=0),
-            gdn={i: None for i in range(48) if i % 4 != 3},
-            ple_convolution=None,
-        ),
-        prepare_hidden=lambda *args: None,
-        prepare_residual=lambda *args: None,
-    )
-    qsa_states = {i: None for i in range(3, 48, 4)}
-    dma_rt = object()
-    pcie_rt = object()
-    vocab_rt = object()
-    qsa_gather_rt = object()
-
-    decoder_mod.PreparedDecoder(
+    dma, oneshot = object(), object()
+    large = tokens >= 1024
+    layer_runtime = dma if large else oneshot
+    gather = object() if large else None
+    mode = "row" if large else None
+    collectives = _decoder_collectives({"runtime": oneshot}, mode="prefill", capacity=tokens,
+                                       collective=oneshot, prefill_collective=dma)
+    decoder = decoder_mod.PreparedDecoder(
         weights, scratch, state, qsa_states, None, None, None,
-        None, None, None, session=None, name="prefill1024", verification=True,
-        runtime=dma_rt, barrier_runtime=pcie_rt, vocabulary_runtime=vocab_rt,
-        qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row",
+        None, None, None, session=None, name=f"prefill{tokens}", verification=True,
+        vocabulary_runtime=object(), qsa_gather_runtime=gather, qsa_shard_mode=mode, **collectives,
     )
-    assert seen["ple"] == [pcie_rt]
-    assert len(seen["reduce"]) == 96 and all(rt is dma_rt for rt in seen["reduce"])
-    assert len(seen["hc"]) == 97 and all(rt is dma_rt for rt in seen["hc"])
-    assert seen["attn"] == [(qsa_gather_rt, "row")] * 12
-
-    for bucket in seen.values():
-        bucket.clear()
-    decoder_mod.PreparedDecoder(
-        weights, scratch, state, qsa_states, None, None, None,
-        None, None, None, session=None, name="prefill512", verification=True,
-        runtime=pcie_rt, vocabulary_runtime=vocab_rt,
-    )
-    assert seen["ple"] == [pcie_rt]
-    assert len(seen["reduce"]) == 96 and all(rt is pcie_rt for rt in seen["reduce"])
-    assert seen["attn"] == [(None, None)] * 12
+    assert decoder.ple.runtime is oneshot
+    assert len(decoder.reductions) == len(weights.layers)
+    for attention_reduce, moe_reduce in decoder.reductions:
+        assert attention_reduce.runtime is moe_reduce.runtime is layer_runtime
+    assert decoder.final_mixer.runtime is layer_runtime
+    for index, (attn_hc, attention, mlp_hc, _) in enumerate(decoder.layers):
+        assert attn_hc.runtime is mlp_hc.runtime is layer_runtime
+        assert not attn_hc.gate.outputs_mxfp8 and not mlp_hc.gate.outputs_mxfp8
+        if index % 4 == 3:
+            assert attention.qsa_gather_runtime is gather and attention.qsa_shard_mode == mode
 
 
 def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill", hc_lowrank=320,
@@ -508,6 +403,9 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
 
     class DummyOp:
         def __init__(self, *args, **kwargs):
+            self.runtime = kwargs.get("runtime")
+            self.qsa_gather_runtime = kwargs.get("qsa_gather_runtime")
+            self.qsa_shard_mode = kwargs.get("qsa_shard_mode")
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
             self.all_inputs_encoded = False
@@ -557,15 +455,26 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
 
     monkeypatch.setattr(embedding_mod, "PreparedEmbedding", DummyOp)
     class RecordingHC(DummyOp):
+        prepare_embed_init = hc_mod.PreparedHyperconnection.prepare_embed_init
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
+            self.tokens, self.hidden_size, self.lowrank = tokens, 2560, hc_lowrank
+            self.norm_gain, self.eps = torch.ones(4 * self.hidden_size), 1e-6
+            self.gate.outputs_mxfp8 = kwargs.get("mxfp8_output_mode") is not None
             events["hc_triton_gate"][kwargs.get("name", "")] = kwargs.get("allow_triton_gate")
+
+    def bind_ple(self, module, weights, source, *args, **kwargs):
+        self.runtime = kwargs["runtime"]
+        self._fused_triton = ple_mod._supports_fused_ple_triton(
+            kwargs["mode"], source.device, rows, allow_fused_triton=kwargs["allow_fused_triton"], hidden_size=2560,
+        )
 
     monkeypatch.setattr(hc_mod, "PreparedHyperconnection", RecordingHC)
     monkeypatch.setattr(attention_mod, "PreparedAttention", DummyOp)
     monkeypatch.setattr(gdn_mod, "PreparedGDN", DummyOp)
     monkeypatch.setattr(moe_mod, "PreparedQwenMoe", DummyOp)
-    monkeypatch.setattr(ple_mod, "PreparedPLE", DummyOp)
+    monkeypatch.setattr(ple_mod.PreparedPLE, "__init__", bind_ple)
     monkeypatch.setattr(collectives_mod, "PreparedAllReduce", DummyOp)
     monkeypatch.setattr(collectives_mod, "PreparedBroadcast", DummyOp)
     monkeypatch.setattr(collectives_mod, "ConcurrentAllReduce", DummyOp)
@@ -966,6 +875,7 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
     assert errors.empty(), errors.get()
 
 
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
 @pytest.mark.parametrize(
     "mode,verification,tokens,expected_flag",
     [
@@ -976,23 +886,24 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
         ("prefill", False, 64, True),
     ],
 )
-def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
-    monkeypatch, mode, verification, tokens, expected_flag
+def test_qwen38_decoder_rank320_triton_gate_dispatch_boundary(
+    monkeypatch, capability, mode, verification, tokens, expected_flag
 ):
-    """PreparedDecoder forwards allow_triton_gate for unsharded rank=320 on SM121 at >=128 tokens for decode/verification."""
+    """Both SM120 and SM121 admit the full-width decode and verification gate from 128 rows."""
     import hyperflare_recipes.components.hyperconnection_gate as hc_gate_mod
 
     decoder_mod, weights, scratch, state, qsa_states, events = _build_stub_decoder_env(
         monkeypatch, tokens=tokens, rows=1, mode=mode, hc_lowrank=320, world_size=1
     )
-    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: True)
+    monkeypatch.setattr(hc_gate_mod, "_is_sm120", lambda _dev: capability == (12, 0))
+    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: capability == (12, 1))
     decoder_mod.PreparedDecoder(
         weights, scratch, state, qsa_states, None, None, None,
-        None, None, None, session=None, name="sm121_r320", verification=verification,
+        None, None, None, session=None, name="r320", verification=verification,
     )
-    assert events["hc_triton_gate"]["sm121_r320.layer0.attn_hc"] is expected_flag
-    assert events["hc_triton_gate"]["sm121_r320.layer0.mlp_hc"] is expected_flag
-    assert events["hc_triton_gate"]["sm121_r320.final_mixer"] is expected_flag
+    assert events["hc_triton_gate"]["r320.layer0.attn_hc"] is expected_flag
+    assert events["hc_triton_gate"]["r320.layer0.mlp_hc"] is expected_flag
+    assert events["hc_triton_gate"]["r320.final_mixer"] is expected_flag
 
 
 def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypatch):

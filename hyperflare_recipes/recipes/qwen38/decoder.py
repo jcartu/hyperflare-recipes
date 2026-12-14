@@ -879,7 +879,7 @@ class PreparedDecoder:
             and not any_sharded_hc
             and supports_hc_mxfp8(self.tokens, g.hidden_size, g.hc_lowrank, source.device, runtime=runtime)
         )
-        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and runtime is None and supports_hc_mxfp8_layer01(
+        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_hc_mxfp8_layer01(
             self.tokens, g.hidden_size, g.hc_lowrank, source.device
         )
         can_fuse_layer1_mxfp8 = can_fuse_layer0_mxfp8 and _supports_fused_ple_triton(

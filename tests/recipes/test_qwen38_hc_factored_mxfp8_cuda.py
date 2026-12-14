@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA parity and CPU validation tests for no-norm HC combine-down and SM121 from-combined MXFP8 gate."""
+"""CUDA parity and CPU validation for SM120 and SM121 hyperconnection prefill gates."""
 
 from __future__ import annotations
 
@@ -775,9 +775,9 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
         )
 
 
-def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch):
-    """SM121 rank=320 at tokens>=4096 enables HC-MXFP8 on TP=1 (including mixed-precision GDN)
-    while rejecting unsupported partial mixes and keeping TP>1 disabled."""
+@pytest.mark.parametrize("sm120,tokens", [(True, 2048), (False, 4096)])
+def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm120, tokens):
+    """Only single-rank prefill can send fused gate output to compatible GDN and QSA projections."""
     import b12x.gemm.blockscaled as blockscaled_mod
     import b12x.quantization.mxfp8 as b12x_mxfp8
     import hyperflare_recipes.components.collectives as coll_mod
@@ -797,8 +797,8 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
         pass
 
     monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
-    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: True)
-    monkeypatch.setattr(dec_mod, "_is_dma_runtime", lambda _rt: False)
+    monkeypatch.setattr(gate_mod, "_is_sm120", lambda _dev: sm120)
+    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: not sm120)
     monkeypatch.setattr(
         b12x_mxfp8,
         "dense_rows_storage_shapes",
@@ -893,7 +893,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
     def _build_decoder(runtime):
         records["hc"].clear()
         records["attn"].clear()
-        hidden, tokens, lowrank = 2560, 4096, 320
+        hidden, lowrank = 2560, 320
         geometry = SimpleNamespace(
             num_hidden_layers=6,
             hidden_size=hidden,
@@ -946,7 +946,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
             )
         weights = SimpleNamespace(
             geometry=geometry,
-            shard=None,
+            shard=None if runtime is None else SimpleNamespace(rank=runtime.rank, world_size=runtime.world_size),
             layers=fake_layer_weights,
             tree=SimpleNamespace(
                 model=SimpleNamespace(
@@ -1007,8 +1007,17 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
     assert hc_tp1["dec_r320.layer4.attn_hc"] is None
     assert hc_tp1["dec_r320.layer5.attn_hc"] == "mxfp8_only"
 
-    hc_tp2 = _build_decoder(runtime=SimpleNamespace(world_size=2, rank=0, supports_row_shard_dma=False))
-    assert all(mode is None for mode in hc_tp2.values())
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _decoder_collectives
+
+    for world in (2, 4):
+        oneshot = SimpleNamespace(world_size=world, rank=0, algorithm="oneshot", single_channel=True,
+                                  device=torch.device("cpu"))
+        dma = SimpleNamespace(world_size=world, rank=0)
+        for prefill in (dma, None):
+            bindings = _decoder_collectives({"runtime": oneshot}, mode="prefill", capacity=tokens,
+                                            collective=oneshot, prefill_collective=prefill)
+            modes = _build_decoder(runtime=bindings["runtime"])
+            assert all(mode is None for mode in modes.values())
 
 
 @pytest.mark.skipif(

@@ -504,7 +504,11 @@ class PreparedDraft:
         indices = metadata.sample_indices
         if self.logit_slice is not None:
             start, stop = self.logit_slice
-            indices = indices.view(batch, self.block)[:, start:stop].reshape(-1)
+            # Metadata.pack can supply just the prefix while attention still uses all seven positions.
+            if indices.numel() == batch * self.block:
+                indices = indices.view(batch, self.block)[:, start:stop].reshape(-1)
+            elif start != 0 or indices.numel() != batch * (stop - start):
+                raise ValueError("draft sample_indices must cover full blocks or match a zero-offset logit_slice")
         sampled = hidden[indices]
         normalized = self.norm(sampled)
         features = {"head_hidden": normalized.view(batch, -1, normalized.shape[-1])}

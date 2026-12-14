@@ -443,6 +443,17 @@ def test_sentinel_storage_requires_disjoint_byte_ranges(monkeypatch, world):
     assert state.eager_slot == 0
 
 
+@pytest.mark.parametrize("name", ["_POINTER_TABLE_BYTES", "_SIGNAL_BYTES"])
+def test_fits_rejects_unknown_oneshot_storage_layout(monkeypatch, name):
+    from b12x.comm.pcie import pcie_oneshot
+
+    _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
+    runtime = _MockPCIeAllReduceRuntime()
+    monkeypatch.delattr(pcie_oneshot, name)
+    assert not supports_fused_mhc_allreduce(runtime, 8, 5120, torch.bfloat16)
+    assert runtime.channel._state.eager_slot == 0
+
+
 def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
     from b12x.norm import mhc as _split_lagged
 

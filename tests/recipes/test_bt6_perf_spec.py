@@ -164,9 +164,10 @@ def _check_markov_prefixes():
 
 def test_mtp_prepares_int64_draft_selection_before_capture(monkeypatch):
     import triton
+    from b12x import preparation as b12x_preparation
     from b12x.attention import qsa
     from b12x.attention.qsa import _contract, _draft_selection
-    from b12x.preparation import plan_compile_jobs
+    from b12x.preparation import coalesce_requests, plan_compile_jobs
     from ignition.preparation.tuning import RecordedPreparationSession
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
@@ -183,7 +184,6 @@ def test_mtp_prepares_int64_draft_selection_before_capture(monkeypatch):
         q_norm=torch.nn.RMSNorm(256, eps=1e-6), k_norm=torch.nn.RMSNorm(256, eps=1e-6),
         indexer=SimpleNamespace(q_layernorm=torch.nn.RMSNorm(128), k_layernorm=torch.nn.RMSNorm(128)))
     weights = {key: object() for key in ("qkv_proj", "indexer.index_qk_proj", "o_proj")}
-    session = Mock(spec=RecordedPreparationSession)
 
     def cpu_caps(**kwargs):
         # Validate the actual QSA geometry, then bind its tensor views on CPU.
@@ -198,26 +198,43 @@ def test_mtp_prepares_int64_draft_selection_before_capture(monkeypatch):
     monkeypatch.setattr(kernel, "warmup", warmed)
     loaded = Mock()
     monkeypatch.setattr(attention, "load_programs", loaded)
-    op = attention.PreparedAttention(module, weights, torch.zeros_like(scratch.output), scratch, state, metadata,
-        rotary, session=session, name="mtp", draft_tokens=tail, draft_reuse=True)
-    assert isinstance(op.draft_reuse, qsa.DraftSelectionReuse)
-    assert op.draft_reuse.source_rows.dtype == torch.int64
-    assert op.draft_reuse.source_rows.shape == (batch,)
-    warmed.assert_not_called()
-    request, = session.declare.call_args_list[0].args[0]
-    config = op.plan.contract.default_config(op.plan.query, None)
-    caps = cpu_caps(**vars(_contract._caps_from_query(op.plan.query, ordinal=0)))
-    request.prepare_call(_contract._materialize(caps, op.plan.query.abi, config))
-    loaded.assert_called_once_with(warmed.return_value)
-    args, options = warmed.call_args
-    assert args[2] is op.draft_reuse.source_rows
-    assert args[4] is metadata.request_ids and args[4].dtype == torch.int64
-    assert args[5] is metadata.query_positions and args[7:] == (batch, batch, batch)
-    constants = dict(WIDTH=2051, TAIL=tail, DCP_SIZE=1, DCP_RANK=0, CP_INTERLEAVE=1, BLOCK=4096)
-    assert options == dict(constants, grid=(batch,), num_warps=4)
-    # Compiler-worker and materialization keys must match the raw b12x launch.
-    job = plan_compile_jobs(op.plan, config, None)[-1]
-    job.invoke()
+
+    def build(name, reuse):
+        return attention.PreparedAttention(module, weights, torch.zeros_like(scratch.output), scratch, state, metadata,
+            rotary, session=session, name=name, draft_tokens=tail, draft_reuse=reuse)
+
+    with RecordedPreparationSession(device=device, checkpoint="qwen-mtp", workload_schema="qsa-selection",
+                                    numerical_policy="default") as session:
+        build("target", False)
+        op = build("mtp", True)
+        target = session._recorded_requests["target.qsa"]
+        request = session._recorded_requests["mtp.qsa"]
+        assert coalesce_requests((target, request)) == ((target,), (request,))
+        for owner, symbol in ((b12x_preparation, "plan_compile_jobs"), (qsa, "DraftSelectionReuse"),
+                              (qsa, "draft_selection_plan"), (_draft_selection, "_prepare_kernel")):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, symbol, None)
+                ordinary = build(symbol, True)
+                assert ordinary.draft_reuse is None
+                fallback = session._recorded_requests[f"{symbol}.qsa"]
+                assert coalesce_requests((target, fallback)) == ((target, fallback),)
+        assert isinstance(op.draft_reuse, qsa.DraftSelectionReuse)
+        assert op.draft_reuse.source_rows.dtype == torch.int64
+        assert op.draft_reuse.source_rows.shape == (batch,)
+        warmed.assert_not_called()
+        config = op.plan.contract.default_config(op.plan.query, None)
+        caps = cpu_caps(**vars(_contract._caps_from_query(op.plan.query, ordinal=0)))
+        request.prepare_call(_contract._materialize(caps, op.plan.query.abi, config))
+        loaded.assert_called_once_with(warmed.return_value)
+        args, options = warmed.call_args
+        assert args[2] is op.draft_reuse.source_rows
+        assert args[4] is metadata.request_ids and args[4].dtype == torch.int64
+        assert args[5] is metadata.query_positions and args[7:] == (batch, batch, batch)
+        constants = dict(WIDTH=2051, TAIL=tail, DCP_SIZE=1, DCP_RANK=0, CP_INTERLEAVE=1, BLOCK=4096)
+        assert options == dict(constants, grid=(batch,), num_warps=4)
+        # Compiler-worker and materialization keys must match the raw b12x launch.
+        job = plan_compile_jobs(op.plan, config, session.device)[-1]
+        job.invoke()
     assert warmed.call_args.kwargs == options
     types = {torch.int32: "*i32", torch.int64: "*i64"}
     signature = [types[getattr(arg, "dtype", arg)] for arg in args[:7]] + ["i32"] * 3
@@ -379,7 +396,7 @@ def test_decode_group_limits(monkeypatch, cap, limit):
 
 @pytest.mark.parametrize("tokens", [2048, 4096])
 @pytest.mark.parametrize("hidden, rank", [(2048, 256), (2560, 320)])
-def test_prefill_uses_full_width_gate_and_local_reduction(monkeypatch, tokens, hidden, rank):
+def test_prefill_mxfp8_requires_full_width_single_rank_gate(monkeypatch, tokens, hidden, rank):
     from hyperflare_recipes.components.hyperconnection_combine import supports_tiled_combine_down
     from hyperflare_recipes.recipes.qwen38.hyperconnection import supports_hc_mxfp8
 
@@ -395,10 +412,6 @@ def test_prefill_uses_full_width_gate_and_local_reduction(monkeypatch, tokens, h
     for world in (2, 4):
         runtime = SimpleNamespace(algorithm="oneshot", single_channel=True, device=device,
                                   world_size=world, rank=world - 1)
-        assert supports_hc_mxfp8(tokens, hidden, rank, device, runtime=runtime)
-        runtime.rank = world
-        assert not supports_hc_mxfp8(tokens, hidden, rank, device, runtime=runtime)
-        runtime.rank, runtime.single_channel = 0, False
         assert not supports_hc_mxfp8(tokens, hidden, rank, device, runtime=runtime)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
     assert supports_hc_mxfp8(tokens, hidden, rank, device) == (tokens >= 4096)

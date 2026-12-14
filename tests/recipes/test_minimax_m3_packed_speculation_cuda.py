@@ -257,7 +257,12 @@ def test_minimax_m3_presliced_draft_backbone_and_confidence_cuda_graph_parity(ef
 
         def fwd_narrow():
             bias = markov(markov_tokens)
-            nl, _, nfeat = narrow_draft(meta_narrow)
+            packed = Metadata.pack(
+                meta_narrow.starts, meta_narrow.lengths, meta_narrow.state_rows, meta_narrow.page_table,
+                meta_narrow.token_ids.view(batch, block), meta_narrow.live_counts[1:],
+                token_capacity=tokens, sample_count=batch * eff_drafts,
+            )
+            nl, _, nfeat = narrow_draft(packed)
             nl3 = nl.view(batch, eff_drafts, vocab)
             for i in range(eff_drafts):
                 out_narrow_logits[:, i].copy_(

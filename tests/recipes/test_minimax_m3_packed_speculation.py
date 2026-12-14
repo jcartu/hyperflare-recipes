@@ -4,6 +4,7 @@
 """CPU tests for MiniMax M3 selector-aware pre-sliced draft logits and narrowed packed widths."""
 
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -347,7 +348,7 @@ def _build_mock_minimax_draft(monkeypatch, *, batch=2, block=7, hidden=16, vocab
 
     monkeypatch.setattr(minimax_draft, "canonical_norm", fake_canonical_norm)
 
-    draft_cfg = SimpleNamespace(block_size=block, text={"rms_norm_eps": 1e-6})
+    draft_cfg = SimpleNamespace(block_size=block, noise_token=0, text={"rms_norm_eps": 1e-6})
     draft_weights = SimpleNamespace(
         embedding=torch.randn((vocab, hidden), dtype=torch.bfloat16) * 0.2,
         head=torch.randn((vocab, hidden), dtype=torch.bfloat16) * 0.2,
@@ -507,6 +508,11 @@ def test_prepared_draft_validation_rejects_bad_slice_and_backbone(monkeypatch):
     with pytest.raises(ValueError, match="sample_indices"):
         PreparedDraft(weights, scratch, bad_samples, pool=None, name="draft.bad_samples", logit_slice=(0, 3), **common)
 
+    for logit_slice in ((0, 4), (1, 4)):
+        draft = PreparedDraft(weights, scratch, metadata, pool=None, name="draft.slice", logit_slice=logit_slice, **common)
+        with pytest.raises(ValueError, match="sample_indices"):
+            draft(bad_samples)
+
     # Backbone bound to a different pool or session must be rejected even with identical weights and shapes.
     other_pool = SimpleNamespace(tag="other-pool")
     with pytest.raises(ValueError, match="draft backbone geometry"):
@@ -533,7 +539,8 @@ def _patch_cpu_prepare_batch(monkeypatch, batch):
     )
 
 
-def _make_parallel_draft_owner(batch, block, vocab, *, logit_offset=0):
+def _make_parallel_draft_owner(batch, width, weights, scratch, *, logit_offset):
+    block, vocab = weights.config.draft.block_size, weights.config.vocabulary
     requests = DeviceRequestState.allocate(torch.device("cpu"), vocab_size=vocab, capacity=batch)
     requests.status[:] = 1
     requests.generation[:] = 1
@@ -544,25 +551,12 @@ def _make_parallel_draft_owner(batch, block, vocab, *, logit_offset=0):
         row_generations=torch.ones(batch, dtype=torch.int32),
         live_rows=torch.tensor([batch], dtype=torch.int32),
         request_state_rows=torch.zeros((batch, block + 1), dtype=torch.int64),
-        query_lengths=torch.full((batch,), block + 1, dtype=torch.int32),
+        query_lengths=torch.full((batch,), width, dtype=torch.int32),
     )
     pool = SimpleNamespace(
         backing=torch.zeros((batch, 16), dtype=torch.uint8),
         reserved_region=lambda name: torch.zeros((batch, 16), dtype=torch.int32),
         layout=SimpleNamespace(has=lambda name: False),
-    )
-    scratch = SimpleNamespace(
-        rows=lambda *args: SimpleNamespace(
-            local_logits=torch.zeros((batch * block, vocab), dtype=torch.bfloat16),
-            logits=torch.zeros((batch * block, vocab), dtype=torch.bfloat16),
-        ),
-        local_logits=torch.zeros((batch * block, vocab), dtype=torch.bfloat16),
-        logits=torch.zeros((batch * block, vocab), dtype=torch.bfloat16),
-    )
-    weights = SimpleNamespace(
-        config=SimpleNamespace(draft=SimpleNamespace(noise_token=0, block_size=block), vocabulary=vocab),
-        draft=SimpleNamespace(confidence_head=None),
-        shard=SimpleNamespace(rank=0, world_size=1),
     )
     return SimpleNamespace(
         weights=weights,
@@ -571,13 +565,13 @@ def _make_parallel_draft_owner(batch, block, vocab, *, logit_offset=0):
         requests=requests,
         inputs=inputs,
         scratch=scratch,
-        draft_scratch=scratch,
+        draft_scratch=SimpleNamespace(rows=lambda tokens, samples: scratch),
         completion=None,
         frame=torch.zeros(1, dtype=torch.int32),
         sequence=torch.zeros(1, dtype=torch.int64),
         session=SimpleNamespace(),
         workspace=None,
-        collectives={"runtime": None, "vocabulary_runtime": None, "coordinator": None},
+        collectives={"runtime": None, "vocabulary_runtime": None, "embedding_runtime": None, "coordinator": None},
         page_tokens=16,
         block_size=block,
         logit_offset=logit_offset,
@@ -590,56 +584,28 @@ def _make_parallel_draft_owner(batch, block, vocab, *, logit_offset=0):
     )
 
 
-@pytest.mark.parametrize("logit_offset", [0, 1])
+@pytest.mark.parametrize("batch,eff_drafts,logit_offset", [
+    (1, 1, 0), (1, 2, 0), (2, 3, 0), (2, 4, 0), (2, 5, 0), (2, 7, 0), (2, 3, 1),
+])
 def test_parallel_draft_selector_aware_pre_sliced_propose_matches_full_block(
-    monkeypatch, logit_offset
+    monkeypatch, batch, eff_drafts, logit_offset
 ):
-    batch, block, width, vocab = 2, 7, 4, 8
+    block, width, vocab = 7, eff_drafts + 1, 24
     _patch_cpu_prepare_batch(monkeypatch, batch)
-    monkeypatch.setattr(
-        Metadata,
-        "pack",
-        staticmethod(lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs)),
-    )
-
-    torch.manual_seed(91)
-    full_logits = (torch.randn((batch, block, vocab), dtype=torch.float32) * 0.7).to(torch.bfloat16)
+    weights, scratch, _, _ = _build_mock_minimax_draft(monkeypatch, batch=batch, block=block, vocab=vocab)
     markov_table = (torch.randn((vocab, vocab), dtype=torch.float32) * 0.3).to(torch.bfloat16)
 
-    def run_propose(*, pre_sliced, selector):
-        owner = _make_parallel_draft_owner(batch, block, vocab, logit_offset=logit_offset)
+    def run_propose(*, pre_sliced):
+        owner = _make_parallel_draft_owner(batch, width, weights, scratch, logit_offset=logit_offset)
         seen_proposal_logits = []
 
-        def make_draft(*args, logit_slice=None, **kwargs):
-            if pre_sliced:
-                assert logit_slice == (logit_offset, logit_offset + width - 1)
-                start, stop = logit_slice
-                out = full_logits[:, start:stop].reshape(-1, vocab)
-            else:
-                out = full_logits.reshape(-1, vocab)
-
-            class FakeDraft:
-                logit_pre_sliced = pre_sliced
-                selector_pre_sliced = pre_sliced
-                logit_shape = tuple(out.shape)
-                logit_dtype = out.dtype
-                local_logit_shape = tuple(out.shape)
-                local_logit_dtype = out.dtype
-
-                def __init__(self):
-                    self.selector = selector
-
-                def __call__(self, metadata):
-                    return out, None, {"head_hidden": torch.zeros((batch, width - 1 if pre_sliced else block, 4))}
-
-                def release_outputs(self):
-                    pass
-
-            return FakeDraft()
+        def full_draft(*args, **kwargs):
+            return PreparedDraft(*args, block=block, **kwargs)
 
         def make_markov(weights, tokens, **kwargs):
             return lambda tok: markov_table[tok.clamp(0, vocab - 1)]
 
+        make_draft = partial(PreparedDraft, block=block) if pre_sliced else full_draft
         owner.forwards = SimpleNamespace(decoder=None, context=None, draft=make_draft, markov=make_markov)
         rnd = PreparedParallelDraftRound(owner, batch, width, "proposal", proposal_only=True)
 
@@ -659,9 +625,15 @@ def test_parallel_draft_selector_aware_pre_sliced_propose_matches_full_block(
         proposal = rnd.propose(advance_rng=False, probabilities=probabilities)
         return proposal, probabilities, seen_proposal_logits
 
-    prop_full, probs_full, logits_full = run_propose(pre_sliced=False, selector=round_combined_logits)
-    prop_sliced, probs_sliced, logits_sliced = run_propose(pre_sliced=True, selector=round_combined_logits)
+    prop_full, probs_full, logits_full = run_propose(pre_sliced=False)
+    prop_sliced, probs_sliced, logits_sliced = run_propose(pre_sliced=True)
 
+    assert isinstance(prop_sliced.metadata, Metadata)
+    columns = eff_drafts if logit_offset == 0 else block
+    expected = torch.arange(batch * block).view(batch, block)[:, :columns].reshape(-1)
+    assert torch.equal(prop_sliced.metadata.sample_indices, expected)
+    assert torch.equal(prop_sliced.features["head_hidden"],
+                       prop_full.features["head_hidden"][:, logit_offset:logit_offset + eff_drafts])
     assert torch.equal(prop_sliced.drafts, prop_full.drafts)
     assert torch.equal(prop_sliced.valid, prop_full.valid)
     assert torch.equal(probs_sliced, probs_full)

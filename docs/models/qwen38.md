@@ -24,7 +24,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   with `flare run --embedding-table-storage ram`. Each vision feature slot holds
   16,384 BF16 vectors of width 2,560 (`80 MiB` per rank; `320 MiB` for 4 slots).
 - **Speculation:** Default MTP uses 5 drafts, a 128-token target capacity and a
-  budget of 64 packed graphs excluding width-one graphs. Offload-only export
+  budget of 64 packed graphs excluding width-one graphs. Classic recursive MTP
+  can reuse the first step's compressed-key selection in unsharded Qwen sparse
+  attention (QSA). Later steps use the first step's request map and add a
+  causal tail. The selection expires at the round boundary. Without the b12x
+  reuse and compilation APIs, each step selects independently. Target attention,
+  cache-only absorption and DFlash2 do not use these anchors. Offload-only export
   defaults to 4 requests and 8 target tokens. Without an explicit graph budget,
   offload uses rectangular verification at concurrency 4 or below and the
   canonical packed catalog above 4. `--speculative-method dflash2` selects
@@ -98,11 +103,18 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   export/serving re-verification and remaining targets (`qwen4-35b-a3b`, classic
   MTP, `--prompt-logprobs`, SM120/SM103) are tracked in
   [docs/TODO.txt](../TODO.txt).
-- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2
-  (including SM121 GB10 `M=33..64` PDL decode hyperconnections —
-  `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
-  DFlash2 exported cores; discrete SM120/SM103 non-regression remains open in
-  [docs/TODO.txt](../TODO.txt));
+- **Hyperconnections:** Eligible decode graphs use programmatic dependent
+  launch (PDL) for up to 256 rows on SM120 in groups of 64, and up to 64 rows
+  on SM121. Tiled prefill can feed the gate directly from the combined residual
+  (`from_combined`) starting at 2,048 rows on SM120 and 4,096 on SM121. Fused
+  MXFP8 gate output for compatible projections requires single-rank prefill
+  with full-width mixers. Resident PCIe TP2/TP4 prefill uses DMA reductions
+  from 1,024 rows. Neither DMA nor offloaded one-shot reductions enable this
+  fusion; row-sharded DMA packing is a separate path.
+- **Qualification:** `qwen3.8-flash` has TP1 and TP2 exported-core coverage,
+  including SM121 GB10 PDL decode at 48 and 64 rows with TP2 DFlash2. This
+  does not qualify SM120 PDL or fused prefill, classic MTP selection reuse,
+  or SM103 non-regression. See [docs/TODO.txt](../TODO.txt).
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
   exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,

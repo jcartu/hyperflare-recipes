@@ -85,7 +85,10 @@ def _channel_sentinel_capacity_bytes(channel) -> int | None:
         return None
     # The captured kernel selects the second table by adding one table stride
     # to the first address. Inspect both slots without advancing the channel.
-    from b12x.comm.pcie.pcie_oneshot import _POINTER_TABLE_BYTES, _SIGNAL_BYTES
+    try:
+        from b12x.comm.pcie.pcie_oneshot import _POINTER_TABLE_BYTES, _SIGNAL_BYTES
+    except ImportError:
+        return None
 
     world = getattr(channel, "world_size", None)
     rank = getattr(channel, "rank", None)
