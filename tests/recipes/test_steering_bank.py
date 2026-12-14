@@ -34,7 +34,7 @@ def _tokens(profiles, scales, profiles_2=None, scales_2=None):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rank", [1, 2])
-def test_single_profile_default_mutation_and_explicit_copy(dtype, rank):
+def test_single_profile_explicit_mutation_and_default_copy(dtype, rank):
     basis = torch.eye(5)[:rank]
     x = torch.arange(30, dtype=dtype).view(6, 5)[::2]
     x[0, 0] = -0.0
@@ -47,10 +47,10 @@ def test_single_profile_default_mutation_and_explicit_copy(dtype, rank):
     expected *= 1.0 + scales[1:] * gain
     if rank == 1:
         basis = basis[0]
-    copied = st.project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain, inplace=False)
+    copied = st.project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain)
     assert copied.data_ptr() != x.data_ptr()
     assert torch.equal(original.view(torch.int16), x.view(torch.int16))
-    out = st.project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain)
+    out = st.project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain, inplace=True)
     assert out is x and torch.equal(out.view(torch.int16), copied.view(torch.int16))
     assert torch.equal(out[0].view(torch.int16), original[0].view(torch.int16))
     torch.testing.assert_close(out[1:], expected.to(dtype), rtol=0, atol=0)
@@ -174,18 +174,18 @@ def test_asymmetric_operand_contract_and_aliases():
         st.project_subspace_steering(x, b, torch.ones(2, device="meta"), scales)
     for alias in (storage[:-1], x.view_as(x)):
         with pytest.raises(ValueError, match="overlap"):
-            st.project_subspace_steering(x, b, 1, scales, read_input=alias, read_basis=u)
+            st.project_subspace_steering(x, b, 1, scales, read_input=alias, read_basis=u, inplace=True)
     copied = st.project_subspace_steering(x, b, 1, scales, read_input=storage[:-1], read_basis=u, inplace=False)
     torch.testing.assert_close(copied, x - storage[:-1] @ u.T @ b)
     assert torch.equal(storage, original)
     expected = x - x @ u.T @ b
-    assert st.project_subspace_steering(x, b, 1, scales, read_input=x, read_basis=u) is x
+    assert st.project_subspace_steering(x, b, 1, scales, read_input=x, read_basis=u, inplace=True) is x
     torch.testing.assert_close(x, expected)
 
 
 def test_asymmetric_fake_and_fullgraph_preserve_dynamic_scales():
     def project(x, h, b, u, strength, scales):
-        return st.project_subspace_steering(x, b, strength, scales, read_input=h, read_basis=u)
+        return st.project_subspace_steering(x, b, strength, scales, read_input=h, read_basis=u, inplace=True)
 
     with FakeTensorMode():
         x = torch.empty(4, 7)
@@ -262,7 +262,7 @@ def test_named_layer_bank_composes_against_original_row_and_can_be_replaced(tmp_
     copied = bank.project(x, tokens, inplace=False)
     assert copied.data_ptr() != x.data_ptr() and x[0, 0] == 2
     assert torch.equal(copied, expected)
-    assert st.project_subspace_steering(x, bank, 1.0, tokens) is x
+    assert st.project_subspace_steering(x, bank, 1.0, tokens, inplace=True) is x
     assert torch.equal(x, expected)
 
     # Non-orthogonal profiles distinguish a sum of two projections from serial subtraction.
@@ -305,10 +305,10 @@ def test_single_layer_sidecar_and_recipe_bank_opt_in(tmp_path):
         src = torch.ones_like(expected)
         assert torch.equal(recipe.steer_attention(src, legacy, tokens.scale[:, None]), expected)
         assert src.eq(1).all()
-        layer = recipe.LayerSteering(legacy.strength, bank)
+        layer = recipe.LayerSteering(1.0, bank)
         assert recipe.steer_attention(src, layer, tokens) is src
         assert torch.equal(src, expected)
-    layer = ds.LayerSteering(torch.tensor([0.5]), bank, torch.ones(4))
+    layer = ds.LayerSteering(torch.tensor([1.0]), bank, torch.ones(4))
     assert torch.equal(ds.steer_shared_expert(torch.ones_like(expected), layer, tokens), expected)
     assert torch.equal(ds.steer_attention(torch.ones_like(expected), layer, tokens), expected * (1 + tokens.scale[:, None]))
 
@@ -644,7 +644,7 @@ def test_bank_sharded_load_replacement_and_atomic_validation(tmp_path):
     for bad_read, bad_strength in (
         (None, None), (local[:1], None), (local[:, :3], None), (local * float("inf"), None),
         (local, torch.ones(1)), (local, torch.tensor([1.0, float("nan")])), (local, float("inf")),
-        (local, bank.basis[0, 0, :2]),
+        (local, float("nan")), (local, bank.basis[0, 0, :2]),
     ):
         with pytest.raises(ValueError):
             bank.load_profile(0, replacement, read_basis=bad_read, strengths=bad_strength)
@@ -678,6 +678,21 @@ def test_bank_strength_broadcast(tmp_path, key, values, expected):
     bank.project(output, _tokens([0, 1], [1, 1]), strength=0.5)
     torch.testing.assert_close(output[:, :3], 1 - 0.5 * torch.tensor(expected))
     assert output[:, -1].eq(1).all()
+
+
+@pytest.mark.parametrize("key", ["strength", "alpha"])
+@pytest.mark.parametrize("value", [
+    torch.tensor(float("nan")),
+    torch.tensor(float("inf"), dtype=torch.bfloat16),
+    torch.tensor(float("-inf")),
+    torch.tensor(1.0, dtype=torch.float64),
+    torch.tensor(1, dtype=torch.int64),
+])
+def test_bank_rejects_invalid_scalar_strength(tmp_path, key, value):
+    path = tmp_path / "invalid_strength.safetensors"
+    save_file({"layers.0.basis": torch.eye(4)[:2], f"layers.0.{key}": value}, path)
+    with pytest.raises(ValueError, match="profile_strengths"):
+        st.BasisBank.load(path, CPU, layer=0)
 
 
 def test_bank_input_validation_and_no_disabled_writes():
@@ -874,13 +889,18 @@ def test_single_layer_v1_bank_keeps_profile_strengths_mutable(tmp_path):
     path = tmp_path / "v1_layer.safetensors"
     save_file({"layers.0.basis": basis, "layers.0.strength": torch.tensor(0.5)}, path)
     bank = st.BasisBank.load(path, CPU, layer=0)
-    assert torch.equal(bank.profile_strengths, torch.ones(1, 2))
+    assert torch.equal(bank.profile_strengths, torch.full((1, 2), 0.5))
     tokens = _tokens([0], [1.0])
-    # Default strength uses the loaded scalar 0.5; explicit strength=0.5 matches recipe LayerSteering.
-    torch.testing.assert_close(bank.project(torch.ones(1, 4), tokens), torch.tensor([[0.5, 0.5, 1.0, 1.0]]))
-    torch.testing.assert_close(bank.project(torch.ones(1, 4), tokens, strength=0.5), torch.tensor([[0.5, 0.5, 1.0, 1.0]]))
-    # Hot-swapping replacement strengths updates profile_strengths at the same address and takes effect with explicit strength.
+    expected = torch.tensor([[0.5, 0.5, 1.0, 1.0]])
+    torch.testing.assert_close(bank.project(torch.ones(1, 4), tokens), expected)
+    torch.testing.assert_close(bank.project(torch.ones(1, 4), tokens, strength=1.0), expected)
+
     ptr = bank.profile_strengths.data_ptr()
+    bank.load_profile(0, basis, strengths=0.25)
+    assert bank.profile_strengths.data_ptr() == ptr
+    assert torch.equal(bank.profile_strengths, torch.tensor([[0.25, 0.25]]))
+    torch.testing.assert_close(bank.project(torch.ones(1, 4), tokens), torch.tensor([[0.75, 0.75, 1.0, 1.0]]))
+
     bank.load_profile(0, basis, strengths=torch.tensor([0.2, 0.8]))
     assert bank.profile_strengths.data_ptr() == ptr
     torch.testing.assert_close(

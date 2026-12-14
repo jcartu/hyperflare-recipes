@@ -449,7 +449,6 @@ class BasisBank:
             record_numeric_tensor(self.read_basis)
         self.profile_strengths = persistent_zeros((profiles, rank), torch.float32, target)
         self._has_custom_strengths = profile_strengths is not None
-        self._default_strength = 1.0
         if profile_strengths is None:
             self.profile_strengths.fill_(1.0)
         else:
@@ -498,26 +497,19 @@ class BasisBank:
                         _validate_values(torch.isfinite(read).all(), "read_basis must be finite")
                     read = _read_shard(read, shard)
             strengths = None
-            default_strength = 1.0
             for key in (prefix + "profile_strengths", "profile_strengths", prefix + "strength", prefix + "alpha"):
                 if key not in keys:
                     continue
                 strengths = file.get_tensor(key)
                 if strengths.ndim == 0:
-                    if single and read is None and key in (prefix + "strength", prefix + "alpha"):
-                        default_strength = float(strengths)
-                        strengths = None
-                    else:
-                        strengths = strengths.expand(profiles, rank)
+                    strengths = strengths.expand(profiles, rank)
                 elif strengths.shape == (rank,) and (profiles != rank or not key.endswith("profile_strengths")):
                     # A layer vector indexes directions; a profile vector indexes slots when P == R.
                     strengths = strengths.expand(profiles, rank)
                 break
-            bank = cls(basis, file.get_tensor(rank_key) if rank_key in keys else None,
+            return cls(basis, file.get_tensor(rank_key) if rank_key in keys else None,
                        None if names is None else json.loads(names), device=device,
                        read_basis=read, profile_strengths=strengths, read_site=read_site)
-            bank._default_strength = default_strength
-            return bank
 
     def _check_profile(self, index: int) -> None:
         if type(index) is not int or not 0 <= index < self.basis.shape[0]:
@@ -562,7 +554,6 @@ class BasisBank:
             self.profile_strengths[index, :r].fill_(1.0 if strengths is None else strengths)
         self.profile_strengths[index, r:].zero_()
         self._has_custom_strengths |= strengths is not None
-        self._default_strength = 1.0
         self.profile_ranks[index] = r
 
     def clear_profile(self, index: int) -> None:
@@ -599,7 +590,7 @@ class BasisBank:
             weights = weights * strength_tensor
             strength_scalar = 1.0
         else:
-            strength_scalar = self._default_strength if strength is None else float(strength)
+            strength_scalar = 1.0 if strength is None else float(strength)
             if strength_scalar == 0.0 and gain_delta is None:
                 return output if inplace else output.clone()
         pairs = ((tokens.profile, tokens.scale),)
@@ -935,7 +926,7 @@ def project_subspace_steering(
     gain_delta: torch.Tensor | None = None,
     read_input: torch.Tensor | None = None,
     read_basis: torch.Tensor | None = None,
-    inplace: bool = True,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Remove scaled projections from disposable activation rows, then apply optional gain.
 

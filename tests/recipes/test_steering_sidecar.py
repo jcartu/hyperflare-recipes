@@ -853,13 +853,13 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         out_torch = ref_fn(x_orig, basis_2d, strength, scales, gain_delta=gain, inplace=False)
         with monkeypatch.context() as mp:
             mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
-            out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+            out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, inplace=True)
         assert out_triton is x
         if rank == 1 and strength != 0.0:
             alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
             with monkeypatch.context() as mp:
                 mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
-                bound = project_subspace_steering(x_orig.clone(), basis, alpha, scales, gain_delta=gain)
+                bound = project_subspace_steering(x_orig.clone(), basis, alpha, scales, gain_delta=gain, inplace=True)
             assert torch.equal(bound.view(torch.uint16), out_triton.view(torch.uint16))
         zero_rows = (scales[:, 0] == 0.0)
         nz_rows = ~zero_rows
@@ -875,12 +875,12 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     gd_g = torch.randn((5120,), generator=g, device=dev, dtype=torch.float32) * 0.05
     s_g = torch.zeros((4, 1), device=dev, dtype=torch.float32)
     # Warmup before capture
-    _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g, inplace=True)
     torch.cuda.synchronize()
     x_g.copy_(x_g_orig)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+        out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g, inplace=True)
     assert out_g is x_g
     s_g.fill_(0.0)
     graph.replay()

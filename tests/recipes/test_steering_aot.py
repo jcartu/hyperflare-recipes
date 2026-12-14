@@ -196,7 +196,7 @@ def test_tensor_strength_preserves_bf16_bits(gain):
     bound = project_subspace_steering(x, basis, torch.tensor([3.26]), scales, gain_delta=gain, inplace=False)
     assert torch.equal(bound[:2].view(torch.uint16), x[:2].view(torch.uint16))
     assert torch.equal(bound.view(torch.uint16), scalar.view(torch.uint16))
-    assert project_subspace_steering(x, basis, 0.0, scales) is x
+    assert project_subspace_steering(x, basis, 0.0, scales, inplace=True) is x
 
 
 @pytest.mark.parametrize("strength", [torch.tensor(1.0), torch.ones(2), torch.ones(1, dtype=torch.float64)])
