@@ -253,6 +253,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def decode_tokens(self):
+        """Physical target rows in the selected graphs, which can be fewer than the draft block width."""
         if self.benchmark_selection is not None and self.benchmark_selection.speculation_study:
             return self.benchmark_selection.width
         return max((p for _, _, p in self.speculative_round_shapes), default=request_capacity(self.max_active))
@@ -423,7 +424,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             draft_head_quantization=config.draft_head_quantization,
             vision=config.image_concurrency > 0, config=model_config, solospec=solo)
     release_unused()
-    verification_width = max((config.verification_width, *study_widths))
+    draft_block_size = config.verification_width
+    verification_width = max((draft_block_size, *study_widths))
     bytes_per_page = page_bytes(weights.config, mtp=config.mtp)
     patches = PATCH_CAPACITIES if config.image_concurrency else ()
     layout = continuation_layout(weights.config, mtp=config.mtp,
@@ -462,7 +464,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             headers=[s.header_sha256 for s in manifest.shards],
             draft=None if weights.config.draft is None else weights.config.draft.text,
             draft_headers=draft_headers,
-            draft_block_size=config.verification_width if config.mtp else None,
+            draft_block_size=draft_block_size if config.mtp else None,
             study_widths=study_widths, online_mxfp8=config.online_mxfp8,
             kv_cache_dtype=config.kv_cache_dtype,
             draft_head_quantization=config.draft_head_quantization,
@@ -506,9 +508,9 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                 from .solospec import SoloSpecPreparation
 
                 preparation = SoloSpecPreparation
-            speculation = preparation(weights, pool, requests, inputs, decode_storage,
+            speculation = preparation(weights, pool, requests, inputs, scratch=decode_storage,
                 completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
-                verification_width=config.verification_width)
+                verification_width=draft_block_size)
         study_owners = {}
         for study_width in study_widths:
             study_owners[study_width] = SpeculativePreparation(weights, pool, requests, inputs, decode_storage,

@@ -37,8 +37,8 @@ class Projection:
         return torch.stack([self.weight.mv(row) for row in x])
 
 
-@pytest.fixture(scope="module")
-def owner():
+def _preparation(decode_tokens):
+    """Bind the masked-block owner to decode storage sized for ``decode_tokens`` tokens and rows."""
     rng = torch.Generator().manual_seed(138)
 
     def matrix(*shape):
@@ -61,10 +61,26 @@ def owner():
                            draft=SoloSpecWeights(factors, head))
     return SoloSpecPreparation(weights, ContinuationPool.for_model(config, 3, 2, "cpu", mtp=True, verification_width=WIDTH),
                                DeviceRequestState.allocate("cpu", vocab_size=VOCAB, capacity=1),
-                               BatchInputs.allocate(WIDTH, 2, "cpu", capacity=1), Scratch.allocate(WIDTH, WIDTH, config, "cpu"),
+                               BatchInputs.allocate(WIDTH, 2, "cpu", capacity=1),
+                               Scratch.allocate(decode_tokens, decode_tokens, config, "cpu"),
                                completion=CompletionOutputs.allocate((2, 1, 16 + WIDTH), device="cpu"),
                                frame=torch.zeros(1, dtype=torch.int32), sequence=torch.ones(1, dtype=torch.int64),
                                session=None, workspace=None, verification_width=WIDTH)
+
+
+@pytest.fixture(scope="module")
+def owner():
+    return _preparation(WIDTH)
+
+
+def test_draft_scratch_holds_a_verification_block_wider_than_decode_storage():
+    # A one-request round prepares the masked draft over block_size tokens and sampled rows
+    # even when the decode graph catalog needs fewer tokens than the verification width.
+    owner = _preparation(decode_tokens=1)
+    assert owner.scratch.activations.shape[0] == owner.scratch.logits.shape[0] == 1
+    block = owner.draft_scratch.rows(owner.block_size, owner.block_size)
+    assert block.activations.shape[0] == WIDTH
+    assert block.hidden.shape[0] == block.logits.shape[0] == WIDTH
 
 
 def test_frozen_target_and_draft_only_output_deltas(owner):

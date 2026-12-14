@@ -14,7 +14,7 @@ from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRo
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 
 from .config import PAGE_TOKENS
-from .decoder import PreparedDecoder
+from .decoder import PreparedDecoder, Scratch
 from .solospec_config import ALPHA, DEPTH, RANK, TOP_K
 
 
@@ -172,12 +172,17 @@ class SoloSpecPreparation:
             raise ValueError("SoloSpec requires one request and a verification width in [2,16]")
         self.weights = replace(weights, draft=None)
         self.pool, self.requests, self.inputs = pool, requests, inputs
-        self.scratch = self.draft_scratch = scratch
+        self.scratch = scratch
         self.block_size = verification_width
         self.session, self.workspace = session, workspace
         self.collectives = dict(runtime=None, vocabulary_runtime=None, coordinator=None)
         self.completion, self.frame, self.sequence = completion, frame, sequence
         device = pool.backing.device
+        # The masked pass needs a token and a logit row at every position, even for packed targets.
+        if min(scratch.activations.shape[0], scratch.logits.shape[0]) < verification_width:
+            self.draft_scratch = Scratch.allocate(verification_width, verification_width, weights.config, device)
+        else:
+            self.draft_scratch = scratch
         self.rng = SpeculativeRngState.allocate(device, capacity=1)
         self.generation = torch.zeros_like(requests.generation)
         self.offset = torch.zeros_like(requests.generation)
