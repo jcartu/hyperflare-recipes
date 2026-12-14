@@ -49,7 +49,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 - **Precision, scales, and MLA:** Target vocabulary head stays BF16 weights with
   FP32 logits. Each rank loads a 64-aligned hidden-column shard of the token
   embedding (zero-filling the last TP3/TP6 rank's tail) and gathers columns
-  after lookup. `--expert-scale-compression` defaults to `csf` (shared expansion
+  after lookup. The offload predictor's early expert prefetch from draft tokens
+  (`prefetch_early_from_draft`) reads complete 5120-column embedding rows before
+  any TP gather, so it runs only at TP1; at TP > 1 the column-sharded embedding
+  disables it. `--expert-scale-compression` defaults to `csf` (shared expansion
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).

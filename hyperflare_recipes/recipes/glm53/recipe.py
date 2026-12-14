@@ -197,7 +197,9 @@ class Glm53Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None:
-            if self.tiered_moe_offload.uses_shared_extents or any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if self.tiered_moe_offload.uses_shared_extents or any(
+                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+            ):
                 raise UsageError("--expert-scale-compression csf requires resident SM120/121 experts")
         if self.draft_projection_quantization is not None:
             if self.speculation is None or self.speculation.draft_tokens < 1:

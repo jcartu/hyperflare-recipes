@@ -346,10 +346,12 @@ class Qwen38Parameters(RecipeParameters):
             and min(gpu.total_bytes for gpu in context.gpus) <= (36 << 30)
         ):
             headroom_bytes = min(headroom_bytes, 384 << 20)
-        # Recipe.weights_bytes has no GPU context. Reserve the native scale delta on SM103.
+        # Recipe.weights_bytes has no GPU context. Reserve the native scale delta outside SM120/121.
         scales = self.expert_scale_compression
         if (scales.encoding and scales.is_implicit_default(context) and context.world_size
-                and any(gpu.capability == (10, 3) for gpu in context.gpus)):
+                and context.checkpoint is not None
+                and not self.tiered_moe_offload.uses_shared_extents
+                and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus)):
             checkpoint = context.checkpoint
             compressed = checkpoint.scale_compressed_device_bytes.get(scales.encoding, checkpoint.device_bytes)
             headroom_bytes += -(-(checkpoint.device_bytes - compressed) // context.world_size)

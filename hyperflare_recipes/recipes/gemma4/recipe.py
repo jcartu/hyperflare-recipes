@@ -15,7 +15,6 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
-from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,

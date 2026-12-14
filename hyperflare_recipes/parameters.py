@@ -277,7 +277,9 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         if self.encoding is None:
             return None
         if self.is_implicit_default(context):
-            if not _has_scale_compression(self, context) or any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if not _has_scale_compression(self, context) or any(
+                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+            ):
                 return None
             offload = getattr(context.root, "tiered_moe_offload", None)
             if offload is not None and getattr(offload, "uses_shared_extents", False):

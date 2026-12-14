@@ -647,6 +647,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+    scales = plan.parameters.expert_scale_compression.for_preparation(plan.parameter_context)
+    prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], expert_scale_compression=scales)
     extra_config = (
         {
             "trellismx_sidecar_sha256": tmx_source.manifest_sha256,

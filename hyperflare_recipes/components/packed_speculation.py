@@ -21,6 +21,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllGather,
     PreparedAllReduce,
     PreparedBroadcast,
+    SerialGather,
     _roce,
     packed_broadcast_layout,
 )
@@ -378,14 +379,15 @@ class PreparedPackedSpeculativeRound:
                     ((b,), torch.bool),
                 )
             )
+            channel = runtime.channel if isinstance(runtime, SerialGather) else runtime
             columns = (
                 (size + 15) // 16 * 8
-                if _roce(runtime)
-                else runtime.heads_per_rank * runtime.query_head_dim
+                if _roce(channel)
+                else channel.heads_per_rank * channel.query_head_dim
             )
             row_bytes = columns * 2
             rows = (size + row_bytes - 1) // row_bytes
-            fits = (rows * row_bytes <= runtime.max_gather_bytes) if _roce(runtime) else (rows <= runtime.max_batch_size)
+            fits = (rows * row_bytes <= channel.max_gather_bytes) if _roce(channel) else (rows <= channel.max_batch_size)
             if fits and row_bytes % 8 == 0:
                 self.fused_gather = True
                 self.send_shape = (rows, row_bytes)
