@@ -447,12 +447,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         """Load equal-width column shards, including the 64-column TP3 alignment tail."""
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+        self._require_open()
         source = self._sources["embed.weight"]
         rows, hidden = source.shape
         first, last = self.shard.padded_partition(hidden, alignment=64)
         if last <= hidden:
             return self.load_tensor("embed.weight", extent=(slice(None), slice(first, last)))
-        target = persistent_zeros((rows, last - first), dtype=source.dtype, device=self.device)
+        # Every rank must hold the same table dtype; EXL3 FP16 embeddings load as BF16 on full ranks.
+        dtype = self._exl3_fp16_promoted_dtype("embed.weight") or source.dtype
+        target = persistent_zeros((rows, last - first), dtype=dtype, device=self.device)
         self._copy(target[:, :hidden - first], source[:, first:], numeric=False)
         self._session.flush()
         record_numeric_tensor(target)

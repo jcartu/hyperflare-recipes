@@ -70,7 +70,7 @@ def test_minimax_preparation_resolves_expert_scales(monkeypatch, tmp_path, capab
 
 
 @pytest.mark.parametrize("capability,world,expand", [
-    ((12, 0), 4, False), ((12, 1), 4, False), ((10, 3), 4, True), ((10, 3), 2, True),
+    ((12, 0), 2, False), ((12, 0), 4, True), ((12, 1), 4, False), ((10, 3), 4, True), ((10, 3), 2, True),
 ])
 def test_glm_scale_storage(capability, world, expand):
     params, context = _parameters("glm-5.3-flash")
@@ -84,6 +84,14 @@ def test_glm_scale_storage(capability, world, expand):
     shared_context = replace(context, root=shared)
     assert scales.for_preparation(shared_context).encoding is None
     assert scales.reproduction_args(shared_context) == ["--expert-scale-compression", "native"]
+
+
+def test_glm_explicit_csf_keeps_inline_scales_at_sm120_tp4():
+    params, context = _parameters("glm-5.3-flash", "--expert-scale-compression", "csf")
+    context = replace(context, world_size=4, gpus=_gpus((12, 0), 4))
+    params.validate(context)
+    assert params.expand_expert_scales(context) is False
+    assert params.expert_scale_compression.reproduction_args(context) == ["--expert-scale-compression", "csf"]
 
 
 @pytest.mark.parametrize("algo,encoding,expected", [

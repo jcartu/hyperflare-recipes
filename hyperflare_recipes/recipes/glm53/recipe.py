@@ -64,13 +64,35 @@ def _costs(state_row_bytes, graph_bytes, *, ranks, speculating):
 
 
 @dataclass(frozen=True)
+class _Glm53ScaleCompressionParameters(ExpertScaleCompressionParameters):
+    """Keep expanded scales by default at TP4 and above unless an SM121 GPU is selected.
+
+    Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks, about
+    4.9 GB per rank at TP4. On SM121 (GB10), inline CSF scales avoid that footprint and speed up
+    decode at concurrency 8 and above, trading about 1 ms per step at 1x4/2x4 and 1-2% of prefill
+    throughput. SM120 and SM103 have no equivalent measurement, so their implicit default stays
+    expanded at TP4; an explicit ``--expert-scale-compression csf`` still selects inline scales.
+    """
+
+    def effective_encoding(self, context: ParameterContext) -> str | None:
+        if (
+            self.is_implicit_default(context)
+            and context.world_size is not None
+            and context.world_size >= 4
+            and not any(gpu.capability == (12, 1) for gpu in context.gpus)
+        ):
+            return None
+        return super().effective_encoding(context)
+
+
+@dataclass(frozen=True)
 class Glm53Parameters(RecipeParameters):
     """Preparation parameters for GLM-5.3 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+    expert_scale_compression: ExpertScaleCompressionParameters = _Glm53ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
@@ -160,8 +182,7 @@ class Glm53Parameters(RecipeParameters):
     def expand_expert_scales(self, context: ParameterContext) -> bool:
         """Shared slabs and native storage require expanded scales at load time."""
         return (
-            (context.world_size >= 4 and not any(gpu.capability in ((12, 0), (12, 1)) for gpu in context.gpus))
-            or self.tiered_moe_offload.uses_shared_extents
+            self.tiered_moe_offload.uses_shared_extents
             or self.expert_scale_compression.effective_encoding(replace(context, root=self)) is None
         )
 
@@ -215,11 +236,8 @@ class Glm53Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        # The base estimate divides the BF16 token embedding across ranks, matching its exact column shards.
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        if context.world_size is not None and context.world_size > 1:
-            # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
-            embedding_bytes = _VOCAB_SIZE * _HIDDEN_SIZE * 2
-            weights_bytes += embedding_bytes - embedding_bytes // context.world_size
         if (
             self.draft_quantization.draft_head_quantization == "nvfp4"
             and self.speculation is not None

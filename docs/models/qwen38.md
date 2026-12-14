@@ -55,8 +55,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
     decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
     and rank-local intermediate width divisible by 64 (TP1/2).
-  - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
-    scales on SM120/SM121 with shared per-rank scratch. Works alongside
+  - `--expert-scale-compression csf|native`: defaults to `csf`, which
+    losslessly compresses NVFP4 routed-expert scales on SM120/SM121 with shared
+    per-rank scratch; the implicit default keeps native scales on SM103 and with
+    shared offload extents, and `native` keeps them everywhere. Works alongside
     `--enable-offload` on W4A4 NVFP4 paths by keeping compressed CSF scales
     resident in VRAM and offloading 2-tensor FP4 expert slabs (using zero-copy
     direct-pool kernels when rank-local intermediate width is divisible by 128

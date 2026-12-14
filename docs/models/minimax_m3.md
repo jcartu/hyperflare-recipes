@@ -13,6 +13,8 @@
 - **Template:** Applies
   `hyperflare_recipes/recipes/minimax_m3/assets/chat_template.patch.json`,
   preserving upstream adaptive thinking and XML tool syntax.
-- **Flags:** `--expert-scale-compression csf` (shares expansion scratch across
-  routed layers; planning keeps native weight budget), `--no-stream-overlap`,
+- **Flags:** `--expert-scale-compression csf|native` (defaults to `csf` on
+  SM120/SM121, sharing expansion scratch across routed layers while planning
+  keeps the native weight budget; the implicit default keeps native scales on
+  SM103, where explicit `csf` is rejected), `--no-stream-overlap`,
   `--native-dense-activations`.

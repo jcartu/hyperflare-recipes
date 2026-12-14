@@ -99,10 +99,12 @@ class Exl3CheckpointBytes:
     """Resident device byte breakdown for a uniform EXL3 MUL1 DeepSeek V4.1 checkpoint.
 
     Separates tensors partitioned across tensor-parallel ranks (group-sharded attention,
-    vocabulary-sharded output head, intermediate-sharded shared and routed experts, and
-    head-sharded Engram projection) from tensors replicated on every rank (embeddings,
-    norms, ``qkv_a``, routers, hyper-connection tables, KV compressors, indexers, vision
-    encoder and aligner weights, and routed EXL3 Hadamard scale tables).
+    vocabulary-sharded output head, hidden-column-sharded token embedding,
+    intermediate-sharded shared and routed experts, and head-sharded Engram projection)
+    from tensors replicated on every rank (norms, ``qkv_a``, routers, hyper-connection
+    tables, KV compressors, indexers, vision encoder and aligner weights, and routed EXL3
+    Hadamard scale tables). The BF16 token embedding is derived from ``vocab_size`` and
+    ``hidden_size`` rather than stored as a field.
     """
 
     backbone_sharded_group_bytes: int
@@ -129,10 +131,16 @@ class Exl3CheckpointBytes:
     draft_confidence_head_bytes: int = 0
 
     @property
+    def embedding_bytes(self) -> int:
+        """Return the unsharded BF16 token embedding size."""
+        return self.vocab_size * self.hidden_size * 2
+
+    @property
     def backbone_non_moe_bytes(self) -> int:
         return (
             self.backbone_sharded_group_bytes
             + self.backbone_sharded_head_bytes
+            + self.embedding_bytes
             + (self.backbone_sharded_inter_bytes - self.backbone_routed_sharded_bytes)
             + self.backbone_sharded_engram_bytes
             + (self.backbone_replicated_bytes - self.backbone_routed_replicated_bytes)
@@ -162,6 +170,7 @@ class Exl3CheckpointBytes:
             + self.backbone_sharded_head_bytes
             + self.backbone_sharded_inter_bytes
             + self.backbone_sharded_engram_bytes
+            + self.embedding_bytes
             + self.backbone_replicated_bytes
             + self.vision_replicated_bytes
             + self.draft_bytes
@@ -184,6 +193,8 @@ class Exl3CheckpointBytes:
             raise ValueError(f"world_size must be positive, got {world_size}")
         local_groups = -(-self.o_groups // world_size)
         local_vocab = -(-self.vocab_size // (world_size * 64)) * 64
+        # Embedding columns use equal 64-aligned widths; the last rank zero-fills any tail.
+        local_hidden = -(-self.hidden_size // (world_size * 64)) * 64
         wo_a_tiled = _wo_a_tiled_layer_bytes(
             local_groups, self.o_lora_rank, self.group_width
         )
@@ -191,6 +202,7 @@ class Exl3CheckpointBytes:
         backbone = (
             self.backbone_sharded_group_bytes * local_groups // self.o_groups
             + self.backbone_sharded_head_bytes * local_vocab // self.vocab_size
+            + self.vocab_size * local_hidden * 2
             + -(-self.backbone_sharded_inter_bytes // world_size)
             + -(-self.backbone_sharded_engram_bytes // world_size)
             + (
@@ -1389,8 +1401,7 @@ def estimate_exl3_checkpoint_bytes(
         num_layers * per_layer_shared_inter + backbone_routed_sharded
     )
     backbone_replicated_bytes = (
-        vocab * hidden * 2
-        + hidden * 2
+        hidden * 2
         + num_layers * _per_layer_replicated_non_moe(num_experts)
         + routed_replicated_bytes
         + engram_replicated_bytes

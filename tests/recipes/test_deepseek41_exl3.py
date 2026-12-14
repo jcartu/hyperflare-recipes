@@ -1099,7 +1099,8 @@ def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
     assert ckpt.exl3_replicated_bytes == est.backbone_replicated_bytes
     assert ckpt.exl3_draft_replicated_bytes == est.draft_replicated_bytes
     assert est.draft_routed_replicated_bytes == 3 * (128 * 3 * 5120 * 2 + 128 * 4 + 8)
-    assert ckpt.exl3_replicated_bytes > (129280 * 5120 * 2 + 40 * 384 * 3 * 5120 * 2)
+    assert est.embedding_bytes == 129280 * 5120 * 2
+    assert ckpt.exl3_replicated_bytes > 40 * 384 * 3 * 5120 * 2
 
     gpus_2 = tuple(
         planning.Gpu(i, "NVIDIA GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1), integrated=True)
@@ -1605,7 +1606,8 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
 ) -> None:
     """Verify planned weights_bytes matches every resident tensor allocated by DeepSeekWeightLoader.
 
-    Covers TP=1, TP=2, and TP=3 across plain and DSpark configurations with full DeepSeek V4.1
+    Covers every rank of TP=1, TP=2, and TP=3 (including the zero-filled TP3 embedding tail)
+    across plain and DSpark configurations with full DeepSeek V4.1
     dimensions, Engram projections, vision/aligner/image tensors, MXFP8 34/32 scale storage,
     replicated non-MoE tensors, and TP=2 retained tiled WO-A storage (640 MiB backbone, 688 MiB
     with DSpark), using meta-device tensors so the full 40-layer model audit runs on CPU.
@@ -1787,7 +1789,7 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         del manifest, progress, prefixes, progress_label
         self.device = device
         self._sources = {
-            k: SimpleNamespace(shape=sh, dtype=dt) for k, (sh, dt) in source_shapes.items()
+            k: torch.empty(sh, dtype=dt, device="meta") for k, (sh, dt) in source_shapes.items()
         }
         self._session = SimpleNamespace(flush=lambda: None)
 
@@ -1799,8 +1801,10 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         return False
 
     def _fake_load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
-        del extent, temporary
+        del temporary
         sh, dt = source_shapes[name]
+        if extent is not None:
+            sh = torch.empty(sh, device="meta")[extent].shape
         return torch.empty(sh, dtype=dt if dtype is None else dtype, device="meta")
 
     def _fake_load_tensors(self, names, *, extents=None, temporary=False):
@@ -1893,6 +1897,7 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
     monkeypatch.setattr(ds_weights, "allocated_tensor_bytes", lambda _dev: 0)
     monkeypatch.setattr(ds_weights, "persistent_copy", lambda t: t)
     monkeypatch.setattr(ds_weights, "should_pack_unpadded_k64", lambda *_a, **_kw: False)
+    monkeypatch.setattr(DeepSeekWeightLoader, "_copy", lambda self, destination, source, **_kw: None)
 
     def _sum_resident_bytes(root) -> int:
         seen_objs: set[int] = set()
@@ -1932,6 +1937,7 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         return total
 
     fake_manifest = SimpleNamespace(metadata_path=meta_dir, snapshot=meta_dir)
+    # TP3 ranks hold 1,728 embedding columns; the last rank zero-fills 64 columns past hidden 5,120.
     for world_size in (1, 2, 3):
         for include_dspark in (False, True):
             params = replace(
@@ -1939,29 +1945,29 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
                 speculation=recipe.RECIPE.parameters.speculation if include_dspark else None,
             )
             planned = recipe.RECIPE.weights_bytes(ckpt, world_size, params)
-            loaded = ModelWeights.load(
-                fake_manifest,
-                torch.device("meta"),
-                shard=TensorParallelShard(0, world_size),
-                dspark=include_dspark,
-                confidence=include_dspark,
-                vocabulary_parallel_sampling=False,
-                engram_full_projection=(world_size > 1),
-            )
-            actual = _sum_resident_bytes(loaded)
-            assert planned >= actual, (
-                f"TP={world_size} dspark={include_dspark}: planned {planned:,} undercharged actual {actual:,}"
-            )
-            assert planned == actual, (
-                f"TP={world_size} dspark={include_dspark}: planned {planned:,} != actual {actual:,} "
-                f"(delta={planned - actual:+,})"
-            )
+            for rank in range(world_size):
+                loaded = ModelWeights.load(
+                    fake_manifest,
+                    torch.device("meta"),
+                    shard=TensorParallelShard(rank, world_size),
+                    dspark=include_dspark,
+                    confidence=include_dspark,
+                    vocabulary_parallel_sampling=False,
+                    engram_full_projection=(world_size > 1),
+                )
+                local_hidden = -(-hidden // (world_size * 64)) * 64
+                assert loaded.embedding.shape == (vocab, local_hidden)
+                actual = _sum_resident_bytes(loaded)
+                assert planned == actual, (
+                    f"TP={world_size} rank={rank} dspark={include_dspark}: planned {planned:,} != actual "
+                    f"{actual:,} (delta={planned - actual:+,})"
+                )
 
-    # Confirm TP=2 explicitly charges the 640 MiB backbone / 688 MiB total tiled WO-A copy
-    # and does not divide replicated embed.weight (1,262.5 MiB) across ranks.
-    tp1_plain = recipe.RECIPE.weights_bytes(ckpt, 1, replace(recipe.RECIPE.parameters, speculation=None))
-    tp2_plain = recipe.RECIPE.weights_bytes(ckpt, 2, replace(recipe.RECIPE.parameters, speculation=None))
-    assert tp2_plain > tp1_plain // 2 + (129280 * 5120 * 2 // 2) + (640 << 20)
+    # TP=2 charges the 640 MiB backbone tiled WO-A copy while each rank holds half of embed.weight.
+    plain = replace(recipe.RECIPE.parameters, speculation=None)
+    tp1_plain = recipe.RECIPE.weights_bytes(ckpt, 1, plain)
+    tp2_plain = recipe.RECIPE.weights_bytes(ckpt, 2, plain)
+    assert tp2_plain > tp1_plain // 2 + (640 << 20)
 
 
 def test_exl3_bf16_head_and_markov_global_shape_validation(tmp_path: Path) -> None:
@@ -2117,10 +2123,18 @@ def test_exl3_rank_weights_bytes_markov_quant_confidence_and_vision() -> None:
         + est.backbone_sharded_head_bytes
         + est.backbone_sharded_inter_bytes
         + est.backbone_sharded_engram_bytes
+        + est.embedding_bytes
         + est.backbone_replicated_bytes
         + est.vision_replicated_bytes
         + est.draft_bytes
     )
+    # Embedding columns are charged at the padded local width: 1,728 at TP3 and 896 at TP6.
+    # Without drafts, hidden_size only sets that width; a 64-column table leaves one aligned column block.
+    narrow = replace(est, hidden_size=64)
+    for world_size, width in ((1, 5120), (2, 2560), (3, 1728), (6, 896)):
+        assert est.rank_weights_bytes(world_size, include_dspark=False) - narrow.rank_weights_bytes(
+            world_size, include_dspark=False
+        ) == vocab * (width - 64) * 2
     # NVFP4 Markov head includes the 4-byte FP32 global gain; TP6 draft head includes 128-row scale padding + 4-byte gain.
     nvfp4_markov = est.rank_weights_bytes(2, include_dspark=True, markov_head_quantization="nvfp4")
     assert (bf16 - nvfp4_markov) == vocab * markov_rank * 2 - (vocab * markov_rank * 9 // 16 + 4)
@@ -2167,17 +2181,17 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     assert all(gpu.capability == (12, 1) for gpu in plan_rs.gpus)
 
 
-    # 3x SM120 at 108 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
+    # 3x SM120 at 107 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
     # TP2 cannot fit with live state, min KV pages, and configured reserve, so planning.fit must select TP3.
-    mixed_108 = (
-        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 112 << 30, 108 << 30, (12, 0)),
-        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 112 << 30, 108 << 30, (12, 0)),
-        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 112 << 30, 108 << 30, (12, 0)),
+    mixed_107 = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 111 << 30, 107 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 111 << 30, 107 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 111 << 30, 107 << 30, (12, 0)),
         planning.Gpu(3, "B300", "GPU-3", 288 << 30, 280 << 30, (10, 3)),
     )
-    plan_108 = planning.plan(recipe.RECIPE, ckpt, mixed_108, reserve_bytes=0)
-    assert len(plan_108.gpus) == 3
-    assert all(gpu.capability == (12, 0) for gpu in plan_108.gpus)
+    plan_107 = planning.plan(recipe.RECIPE, ckpt, mixed_107, reserve_bytes=0)
+    assert len(plan_107.gpus) == 3
+    assert all(gpu.capability == (12, 0) for gpu in plan_107.gpus)
 
     mixed_110 = (
         planning.Gpu(0, "RTX PRO 6000", "GPU-0", 114 << 30, 110 << 30, (12, 0)),
@@ -2274,41 +2288,41 @@ def test_exl3_expert_scale_compression_clears_implicit_csf_and_rejects_explicit_
     assert adjusted_native.expert_scale_compression.encoding == "csf"
 
 
+class _FakeSource:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._t = tensor
+        self.shape = tuple(tensor.shape)
+        self.dtype = tensor.dtype
+
+    def __getitem__(self, item):
+        return self._t[item]
+
+
+class _CpuExl3Loader(DeepSeekWeightLoader):
+    """Open EXL3 loader over in-memory CPU sources that converts dtypes on copy."""
+
+    def __init__(self, tensors: dict[str, torch.Tensor], shard: TensorParallelShard | None = None) -> None:
+        self.config = SimpleNamespace(
+            is_exl3=True,
+            text={
+                "vocab_size": 129280,
+                "hidden_size": 5120,
+                "num_attention_heads": 64,
+            },
+        )
+        self._sources = {k: _FakeSource(v) for k, v in tensors.items()}
+        self.device = torch.device("cpu")
+        self.progress = None
+        self.shard = TensorParallelShard(0, 1) if shard is None else shard
+        self._session = SimpleNamespace(flush=lambda: None)
+
+    def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+        raw = src._t if isinstance(src, _FakeSource) else src
+        dst.copy_(raw.to(dst.dtype))
+
+
 def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_sink_cpu() -> None:
     """EXL3 FP16 promotion covers load_tensors (embed/norm -> BF16), keeps vision/aligner biases BF16, and promotes router biases and attn_sink to FP32."""
-    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
-
-    class _FakeSource:
-        def __init__(self, tensor: torch.Tensor) -> None:
-            self._t = tensor
-            self.shape = tuple(tensor.shape)
-            self.dtype = tensor.dtype
-
-        def __getitem__(self, item):
-            return self._t[item]
-
-    class _CpuExl3Loader(DeepSeekWeightLoader):
-        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-            self.config = SimpleNamespace(
-                is_exl3=True,
-                text={
-                    "vocab_size": 129280,
-                    "hidden_size": 5120,
-                    "num_attention_heads": 64,
-                },
-            )
-            self._sources = {k: _FakeSource(v) for k, v in tensors.items()}
-            self.device = torch.device("cpu")
-            self.progress = None
-            self._session = SimpleNamespace(flush=lambda: None)
-
-        def _require_open(self) -> None:
-            return None
-
-        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
-            raw = src._t if isinstance(src, _FakeSource) else src
-            dst.copy_(raw.to(dst.dtype))
-
     tensors = {
         "embed.weight": torch.ones((4, 8), dtype=torch.float16),
         "norm.weight": torch.ones((8,), dtype=torch.float16),
@@ -2329,3 +2343,21 @@ def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_si
     sink = loader.load_padded_tensor("layers.0.attn.attn_sink", rows=(0, 32), temporary=True)
     assert sink.dtype == torch.float32
     assert sink.shape == (32,)
+
+
+@pytest.mark.parametrize("world_size", [3, 6])
+def test_exl3_fp16_embedding_column_shards_share_bf16_dtype_cpu(world_size: int) -> None:
+    """Every rank, including the zero-filled last TP3/TP6 rank, loads FP16 embed.weight columns as BF16."""
+    source = torch.randn((4, 5120), dtype=torch.float16)
+    width = -(-5120 // (world_size * 64)) * 64
+    shards = []
+    for rank in range(world_size):
+        loader = _CpuExl3Loader({"embed.weight": source}, TensorParallelShard(rank, world_size))
+        shard = loader.load_embedding()
+        assert shard.dtype == torch.bfloat16
+        assert shard.shape == (4, width)
+        shards.append(shard)
+    assert world_size * width > 5120
+    joined = torch.cat(shards, dim=1)
+    assert torch.equal(joined[:, :5120], source.to(torch.bfloat16))
+    assert not joined[:, 5120:].any()

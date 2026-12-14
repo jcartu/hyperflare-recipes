@@ -222,17 +222,12 @@ def fitted(model, gpus, *, concurrency=4, reserve_bytes=0, prefill_chunk=None,
 
 @pytest.mark.parametrize("alias", ["glm-5.3-flash", "glm-5.3-flash-nvfp4"])
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_glm_plans_one_full_token_embedding_per_rank(alias, world_size):
+def test_glm_plans_one_token_embedding_column_shard_per_rank(alias, world_size):
     model = resolve(alias)
     plan = fitted(model, world_size)
-    # The checkpoint stores one BF16 embedding, shared by target and draft on each rank.
-    embedding = 154_880 * 4096 * 2
+    # Each rank holds 4,096 / world_size columns of the one BF16 embedding shared by target and draft.
     loaded = model.checkpoint.device_bytes + model.checkpoint.expansion_bytes
-    assert world_size * plan.weights_bytes == loaded + (world_size - 1) * embedding
-
-
-def test_glm_tp2_rejects_a_budget_that_only_fits_sharded_embeddings():
-    assert not fitted(GLM, 2, reserve_bytes=4 << 30).fits
+    assert world_size * plan.weights_bytes == loaded
 
 
 @pytest.mark.parametrize("compile_forwards", [False, True])

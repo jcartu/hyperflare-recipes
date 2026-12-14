@@ -556,8 +556,9 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
-        if context.world_size:
-            # The base estimate already divides the checkpoint embedding across ranks.
+        elif context.world_size:
+            # The base estimate divides the checkpoint embedding across ranks but omits the
+            # zero-filled alignment tail; the EXL3 estimate charges padded columns directly.
             alignment = context.world_size * 64
             padding = -5120 % alignment
             weights_bytes += -(-(129280 * padding * 2) // context.world_size)
