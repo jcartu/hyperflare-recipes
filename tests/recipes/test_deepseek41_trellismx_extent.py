@@ -65,6 +65,8 @@ def _write_boundary_sidecars(tmp_path, layout, width=1152):
         (2, 1, "vectors", 2304),
         (2, 1, "atoms", 2304),
         (3, 1, "flat", 2304),
+        (3, 1, "vectors", 2304),
+        (1, 0, "vectors", 2304),
         # Expert preparation requires complete 128-channel post-Hadamard blocks.
         (4, 3, "atoms", 2048),
         (6, 5, "channels", 2304),
