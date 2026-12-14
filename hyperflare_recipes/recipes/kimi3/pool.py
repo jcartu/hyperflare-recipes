@@ -24,8 +24,9 @@ def page_specs(config):
             if kind == "dsa":
                 yield f"layer{index}.indexer", (PAGE_TOKENS * (config.dsa.head_dim + 4),)
     if config.draft is not None and config.draft.window is None:
+        element_bytes = {"fp8": 1, "bf16": 2}[config.draft.kv_dtype]
         for index in range(config.draft.layers):
-            yield f"draft{index}.latent", (PAGE_TOKENS * RECORD_BYTES * 2,)
+            yield f"draft{index}.latent", (PAGE_TOKENS * RECORD_BYTES * element_bytes,)
 
 
 def page_bytes(config):
@@ -78,7 +79,10 @@ class ContinuationPool(PagedStateStorage):
         return self.pages[f"layer{layer}.indexer"].view(-1, 64, 132)
 
     def draft_attention(self, layer):
-        return self.pages[f"draft{layer}.latent"].view(torch.bfloat16).view(-1, PAGE_TOKENS, RECORD_BYTES)
+        page = self.pages[f"draft{layer}.latent"]
+        dtype = {PAGE_TOKENS * RECORD_BYTES: torch.float8_e4m3fn,
+                 PAGE_TOKENS * RECORD_BYTES * 2: torch.bfloat16}[page.shape[1]]
+        return page.view(dtype).view(page.shape[0], PAGE_TOKENS, RECORD_BYTES)
 
     def share_pages(self, storage, group):
         """Every rank's address of each MLA layer's page pool, {layer: [world] int64}, mapped through CUDA IPC.

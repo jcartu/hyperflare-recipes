@@ -14,7 +14,7 @@ output its consumers read.
 
 import inspect
 import itertools
-from math import prod
+from math import gcd, prod
 import weakref
 from dataclasses import dataclass
 
@@ -167,6 +167,45 @@ def create_all_reduce_runtime(
         hierarchical_deferred_consumption=hierarchical_deferred_consumption,
         hierarchical_threads=hierarchical_threads,
     )
+
+
+def serial_gather_shape(*shapes):
+    """One fixed-width DCP channel for serial (rows, global BF16 columns) transfers."""
+    columns = gcd(*(width for _, width in shapes))
+    return max(rows * (width // columns) for rows, width in shapes), columns
+
+
+@dataclass(frozen=True, eq=False)
+class SerialGather:
+    """One channel owns both staging banks, signals and exchange counters for every call."""
+
+    channel: object
+
+    @property
+    def world_size(self):
+        return self.channel.world_size
+
+    @property
+    def local_width(self):
+        return self.channel.heads_per_rank * self.channel.query_head_dim
+
+    def rows_per_call(self, source):
+        columns = _gather_transport_view(source).shape[1]
+        if not columns or columns % self.local_width:
+            raise ValueError("serial gather rows must divide into whole transport fragments")
+        return self.channel.max_batch_size // (columns // self.local_width)
+
+    def close(self):
+        self.channel.close()
+
+
+def _restore_gather_rows(fragments, output, world):
+    """DCP interleaves ranks per fragment. Restore rank order inside each logical row."""
+    rows = output.shape[0]
+    target = _gather_transport_view(output).view(rows, world, -1)
+    width = fragments.shape[1] // world
+    target.view(rows, world, -1, width).copy_(fragments.view(rows, -1, world, width).transpose(1, 2))
+    return output
 
 
 def create_all_gather_runtime(
@@ -1715,7 +1754,10 @@ class PreparedChunkedAllGather:
 
     def __init__(self, source, output, *, runtime, session, coordinator, name):
         rows = source.shape[0]
-        step = rows if runtime is None or _roce(runtime) else max(1, min(rows, runtime.max_batch_size))
+        if isinstance(runtime, SerialGather):
+            step = runtime.rows_per_call(source)
+        else:
+            step = rows if runtime is None or _roce(runtime) else max(1, min(rows, runtime.max_batch_size))
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         self.parts = [PreparedAllGather(source[begin:end], output[begin:end], runtime=runtime, session=session,
                                         coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
@@ -2099,6 +2141,8 @@ class ConcurrentAllGather:
         plans = tuple(parallel_plans)
         if gather.single or gather.roce:
             raise ValueError("concurrent column gather requires a prepared PCIe channel")
+        if gather.fragment_width:
+            raise ValueError("concurrent column gather cannot restore fragmented rows")
         if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
             raise ValueError("concurrent column gather requires an overlap arena and local plans")
         self.gather = gather
@@ -2205,8 +2249,12 @@ class PreparedBroadcast:
                               for tensor in tensors):
             raise ValueError("broadcast requires contiguous tensors on one device")
         offsets, size = packed_broadcast_layout((tuple(tensor.shape), tensor.dtype) for tensor in tensors)
-        columns = ((size + 15) // 16 * 8 if _roce(runtime)
-                   else runtime.heads_per_rank * runtime.query_head_dim)
+        if isinstance(runtime, SerialGather):
+            columns = runtime.local_width
+        elif _roce(runtime):
+            columns = (size + 15) // 16 * 8
+        else:
+            columns = runtime.heads_per_rank * runtime.query_head_dim
         rows = (size + 2 * columns - 1) // (2 * columns)
 
         def allocate(shape):
@@ -2299,6 +2347,15 @@ class PreparedAllGather:
         import torch.distributed as dist
         from b12x.comm import pcie
 
+        self.fragment_width = 0
+        if isinstance(runtime, SerialGather):
+            if (has_gate or source.shape[0] > runtime.rows_per_call(source)
+                    or output.shape != (source.shape[0], source.shape[1] * runtime.world_size)):
+                raise ValueError("serial gathers require ungated rows within the shared channel capacity")
+            if _gather_transport_view(source).shape[1] != runtime.local_width:
+                self.fragment_width = runtime.local_width
+                self.fragment_world = runtime.world_size
+            runtime = runtime.channel
         self.runtime, self.output = runtime, output
         self.dependencies = list(dependencies)
         self.gated = False
@@ -2338,6 +2395,9 @@ class PreparedAllGather:
             raise ValueError("column gathers require contiguous matching BF16, FP32 or E4M3 matrices")
         transport_source = _gather_transport_view(source)
         transport_output = _gather_transport_view(output)
+        if self.fragment_width:
+            transport_source = transport_source.view(-1, self.fragment_width)
+            transport_output = transport_output.view(-1, self.fragment_width * self.fragment_world)
         self.roce = _roce(runtime)
         if self.roce:
             if (transport_source.dtype != torch.bfloat16
@@ -2373,18 +2433,15 @@ class PreparedAllGather:
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
             return
-        if (runtime.world_size < 2 or source.ndim != 2
-                or source.dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn) or output.dtype != source.dtype
-                or source.device != runtime.device or output.device != source.device
-                or not source.is_contiguous() or not output.is_contiguous()
-                or not 0 < source.shape[0] <= runtime.max_batch_size
+        transport_rows = transport_source.shape[0]
+        if (runtime.world_size < 2 or source.device != runtime.device or output.device != source.device
+                or not 0 < transport_rows <= runtime.max_batch_size
                 or transport_source.shape[1] != runtime.heads_per_rank * runtime.query_head_dim
                 or output.shape != (source.shape[0], source.shape[1] * runtime.world_size)):
             raise ValueError("all-gather requires contiguous BF16, FP32 or E4M3 column partitions matching its collective "
                              "channel")
-        self.runtime, self.output = runtime, output
-        call = {"local_input": transport_source.view(source.shape[0], runtime.heads_per_rank, runtime.query_head_dim),
-                "out": transport_output.view(output.shape[0], runtime.total_heads, runtime.query_head_dim)}
+        call = {"local_input": transport_source.view(transport_rows, runtime.heads_per_rank, runtime.query_head_dim),
+                "out": transport_output.view(transport_rows, runtime.total_heads, runtime.query_head_dim)}
         if has_gate:
             call["has_gate"] = True
             self.gated = True
@@ -2395,7 +2452,7 @@ class PreparedAllGather:
         run_call = {k: v for k, v in call.items() if k != "has_gate"}
         prepare_call_kwargs = run_call if one_gate is None else {**run_call, "gate": one_gate}
         declare(session, (self.plan.request(name=name,
-            prepare_call=lambda state: PreparedCall(run=lambda: state.run(**prepare_call_kwargs), output=output,
+            prepare_call=lambda state: PreparedCall(run=lambda: state.run(**prepare_call_kwargs), output=transport_output,
                                                     owners=(runtime,) if one_gate is None else (runtime, one_gate)),
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
@@ -2415,6 +2472,11 @@ class PreparedAllGather:
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        if self.fragment_width:
+            packed = _gather_transport_view(source).view(-1, self.fragment_width)
+            fragments = packed.new_empty((packed.shape[0], self.fragment_width * self.fragment_world))
+            _all_gather(packed, fragments, [*self.dependencies, *dependencies], self.handle)
+            return _restore_gather_rows(fragments, output, self.fragment_world)
         if self.single:
             output.copy_(source)
         elif self.gated and gate is not None:
@@ -2430,6 +2492,8 @@ class PreparedAllGather:
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        if self.fragment_width:
+            return self(source, output)
         if self.single:
             output.copy_(source)
         else:

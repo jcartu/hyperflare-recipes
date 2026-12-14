@@ -86,7 +86,7 @@ class SpeculativePreparation:
     def __init__(self, weights, pool, requests, inputs, scratch, prefill_scratch, *, session,
                  workspace, completion, frame, sequence, runtime, vocabulary_runtime, coordinator, max_cache_pages=None,
                  prefill_tokens=None, decode_tokens=None, context=None, prefill_runtime=None,
-                 sampling_runtime=None, logprob_runtime=None):
+                 sampling_runtime=None, logprob_runtime=None, embedding_runtime=None):
         self.weights, self.pool, self.requests, self.inputs = weights, pool, requests, inputs
         self.max_cache_pages, self.context = max_cache_pages, context
         self.shards = ContextShards() if context is None else context.shards
@@ -100,7 +100,8 @@ class SpeculativePreparation:
                 "decode", device, context_ranks=self.shards.world, remote=context is not None and context.remote)
         self.scratch, self.session, self.workspace = scratch, session, workspace
         self.completion, self.frame, self.sequence = completion, frame, sequence
-        self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
+        self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
+                                embedding_runtime=embedding_runtime)
         self.prefill_runtime = prefill_runtime
         self.sampling_runtime, self.logprob_runtime = sampling_runtime, logprob_runtime
         self.vocabulary_parallel = sampling_runtime is not None
@@ -186,9 +187,7 @@ class PreparedPrefill:
             hidden_sh = torch.where(before[0] > 0, shifted_sh, norm_sh)
             hidden_sh = hidden_sh.masked_fill(~active_sh[:, None], 0)
             indices_sh = (g_rows + skip[0]).clamp_max(self.tokens - 1)
-            token_ids_sh = torch.index_select(target_metadata.token_ids, 0, indices_sh)
             positions_sh = torch.where(active_sh, start_pos[0] + g_rows, -1).to(torch.int32)
-            num_tokens_sh = (draft_length - base).clamp(0, s_rows).to(torch.int32)
 
             blocks = o.draft_tables.shape[1]
             indexed = IndexMetadata.allocate(self.tokens, 1, blocks, device)
@@ -203,7 +202,8 @@ class PreparedPrefill:
             indexed.block_table.copy_(o.draft_tables[slot])
             indexed.token_slots.copy_(torch.where(
                 active_all, o.shards.token_slots(pos_all, indexed.block_table.expand(self.tokens, -1)), -1).to(torch.int32))
-            self.absorb.absorb_sharded(indexed, token_ids_sh, positions_sh, hidden_sh, num_tokens_sh)
+            self.absorb.absorb_sharded(indexed, target_metadata.token_ids, positions_sh, hidden_sh,
+                                       target_metadata.recurrent.num_tokens, indices_sh)
             return
         rows = torch.arange(self.tokens, device=slot.device)
         indices = (rows + skip[0]).clamp_max(self.tokens - 1)

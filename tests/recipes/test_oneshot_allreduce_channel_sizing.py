@@ -563,8 +563,8 @@ def test_qwen38_non_mixed_single_host_sizes_oneshot_from_actual_callers(
     else:
         assert runtimes.prefill is None
         assert dma_calls == []
-    # Vocabulary gather remains untouched.
-    assert any(call["columns"] == geometry.vocab_size for call in gather_calls)
+    assert runtimes.vocabulary is runtimes.hidden_gather
+    assert max(call["columns"] * call["max_rows"] for call in gather_calls) >= 4 * geometry.vocab_size
 
 
 def test_qwen38_dflash2_draft_rows_mixed_and_tiered_offload_bounds(monkeypatch):
@@ -610,7 +610,7 @@ def test_qwen38_dflash2_draft_rows_mixed_and_tiered_offload_bounds(monkeypatch):
             speculation=replace(spec, method="dflash2", mtp_only=False),
         ),
     )
-    qwen38_bootstrap._collective_runtimes(
+    channels = qwen38_bootstrap._collective_runtimes(
         cfg_dflash,
         object(),
         None,
@@ -620,10 +620,10 @@ def test_qwen38_dflash2_draft_rows_mixed_and_tiered_offload_bounds(monkeypatch):
     )
     assert reductions[-1]["max_tokens"] == 1024
     assert dma_calls[-1]["max_tokens"] == 4096
-    assert any(
-        call["columns"] == qwen38_geometry.QWEN38_GEOMETRY.hidden_size and call["max_rows"] == 2048
-        for call in gather_calls
-    )
+    assert channels.hidden_gather is channels.shortlist_gather is channels.vocabulary
+    hidden = qwen38_geometry.QWEN38_GEOMETRY.hidden_size
+    assert any(hidden % call["columns"] == 0 and call["columns"] * call["max_rows"] >= 2048 * hidden
+               for call in gather_calls)
 
     # 2. Mixed prefill keeps one-shot sized for PreparedMixedRound tokens (>= prefill_chunk).
     cfg_mixed = qwen38_bootstrap.PreparationConfig(

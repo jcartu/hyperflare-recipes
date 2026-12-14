@@ -534,7 +534,7 @@ def test_annotate_deepseek41_weights_bit_exact_across_tp1_tp2_tp4():
         model = ModelWeights(
             config=cfg,
             shard=shard,
-            embedding=src["embedding"].clone(),
+            embedding=src["embedding"].chunk(world, dim=1)[shard.rank].contiguous(),
             norm=src["norm"].clone(),
             head=head_slice,
             layers=(make_layer(draft=False),),

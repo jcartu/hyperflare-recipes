@@ -191,7 +191,7 @@ def test_preparation_selects_the_inferact_draft(monkeypatch, tmp_path, embedded_
     assert downloaded == ([] if embedded_draft else [(DSPARK_REPOSITORY, DSPARK_REVISION)])
     assert config.draft_checkpoint == str(tmp_path / ("dspark" if embedded_draft else "external"))
     assert config.speculative_widths == tuple(range(1, 9))
-    assert config.snapshot_budget_bytes == plan.snapshots * 33_238_272
+    assert config.snapshot_budget_bytes == plan.snapshots * 32_869_632
 
 
 def test_preparation_rejects_unsharded_context_before_dispatch(tmp_path):

@@ -104,6 +104,7 @@ def _rank(rank, world, rendezvous, snapshot, capacity, generate=False, sockets=(
     coordinator = CollectivePreparation(group, timeout=timedelta(minutes=15))
     runtime = create_all_reduce_runtime(group, device, max_tokens=capacity, hidden_size=4096)
     vocabulary_runtime = create_all_gather_runtime(group, device, max_rows=1, columns=154880)
+    embedding_runtime = create_all_gather_runtime(group, device, max_rows=min(128, capacity), columns=4096)
     worker = None
     graphs = {mode: torch.cuda.CUDAGraph() for mode in ("prefill", "decode")}
     try:
@@ -129,7 +130,7 @@ def _rank(rank, world, rendezvous, snapshot, capacity, generate=False, sockets=(
                 scratch[mode] = DecoderScratch.allocate(tokens, 64, mode, device, shard=shard, sample_rows=1)
                 decoders[mode] = PreparedDecoder(weights, scratch[mode], state, metadata[mode], mode=mode,
                     runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                    session=session, name=mode, workspace=arena,
+                    embedding_runtime=embedding_runtime, session=session, name=mode, workspace=arena,
                     progress=progress)
                 if generate:
                     batch = PreparedBatch(inputs, requests, metadata[mode], mode=mode, shard=shard, pages=pool.memory_capacity[1:])
@@ -341,6 +342,7 @@ def _rank(rank, world, rendezvous, snapshot, capacity, generate=False, sockets=(
             worker.close()
         for graph in graphs.values():
             graph.reset()
+        embedding_runtime.close()
         vocabulary_runtime.close()
         runtime.close()
         dist.destroy_process_group()

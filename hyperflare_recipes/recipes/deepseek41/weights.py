@@ -16,9 +16,9 @@ from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
+from ignition.preparation.persistent import persistent_copy, persistent_zeros, allocated_tensor_bytes
 
-from .config import ModelConfig, row_shard_attention_encoder_layers
+from .config import ModelConfig, replicate_attention, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
     CONTAINER_FIELDS,
@@ -156,7 +156,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+             row_shard_attention=False, zero_rep_attention=True, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
@@ -169,7 +169,8 @@ class ModelWeights:
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
                                  trellismx_source=trellismx_source) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            embedding = loader.load_embedding()
+            norm = loader.load_tensor("norm.weight")
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
@@ -190,7 +191,8 @@ class ModelWeights:
             replicated_attention = (
                 {i: loader.load_replicated_attention(i)
                  for i in row_shard_attention_encoder_layers(config)}
-                if row_shard_attention and shard.world_size > 1 else None
+                if row_shard_attention and replicate_attention(shard.world_size, zero_rep_attention=zero_rep_attention)
+                else None
             )
         steering = (
             None
@@ -440,6 +442,21 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 and ".engram.embed." not in name
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
+
+    def load_embedding(self):
+        """Load equal-width column shards, including the 64-column TP3 alignment tail."""
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        source = self._sources["embed.weight"]
+        rows, hidden = source.shape
+        first, last = self.shard.padded_partition(hidden, alignment=64)
+        if last <= hidden:
+            return self.load_tensor("embed.weight", extent=(slice(None), slice(first, last)))
+        target = persistent_zeros((rows, last - first), dtype=source.dtype, device=self.device)
+        self._copy(target[:, :hidden - first], source[:, first:], numeric=False)
+        self._session.flush()
+        record_numeric_tensor(target)
+        return target
 
     def load_replicated_attention(self, layer):
         text = self.config.text
@@ -963,7 +980,11 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    annotate_partition(weights.embedding, replicated)
+    if weights.embedding.shape[1] * shard.world_size == text["hidden_size"] and text["hidden_size"] % lcm_shards == 0:
+        annotate_partition(weights.embedding, partition_dim1(weights.embedding, lcm_shards, my_shards))
+    else:
+        # A padded rank boundary does not correspond to a checkpoint column boundary.
+        annotate_partition(weights.embedding, opaque)
     annotate_partition(weights.norm, replicated)
     if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
         annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))

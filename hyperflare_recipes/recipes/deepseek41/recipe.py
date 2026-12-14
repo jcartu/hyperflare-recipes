@@ -182,9 +182,16 @@ class DeepSeek41Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
         default_label="off",
-        help="also run eligible prefill attention layers on each rank's row shard using"
-             " replicated attention projections and KV gathers; requires --row-shard-prefill",
+        help="use row-sharded prefill attention; TP3/4 gather input rows by default instead of"
+             " retaining full projections; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
+    )
+    zero_rep_attention: bool = param(
+        True,
+        negated_flag="--no-zero-rep-attention",
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="retain full encoder projections for TP3/4 row-sharded attention instead of gathering input rows",
     )
     steering_sidecar: str | None = param(
         None,
@@ -248,6 +255,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if type(self.zero_rep_attention) is not bool:
+            raise TypeError("zero_rep_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
         if self.vocabulary_parallel_sampling and (
@@ -547,11 +556,17 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+        if context.world_size:
+            # The base estimate already divides the checkpoint embedding across ranks.
+            alignment = context.world_size * 64
+            padding = -5120 % alignment
+            weights_bytes += -(-(129280 * padding * 2) // context.world_size)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
                 mtp_only=bool(self.speculation and self.speculation.mtp_only),
+                zero_rep_attention=self.zero_rep_attention,
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")

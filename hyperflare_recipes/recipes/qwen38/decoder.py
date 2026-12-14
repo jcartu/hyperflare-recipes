@@ -25,7 +25,7 @@ from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
 from hyperflare_recipes.components.steering import gather_token_steering_scale
-from .weights import QwenWeightLoader, allocate_expert_scale_scratch, excluded_weight_components
+from .weights import QwenWeightLoader, allocate_expert_scale_scratch, embedding_extent, excluded_weight_components
 from .steering import SteeringSidecar, steer_attention
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -90,6 +90,7 @@ class ModelWeights:
     geometry: QwenGeometry = QWEN38_GEOMETRY
     steering: SteeringSidecar | None = None
     lm_head: object | None = None
+    embedding_runtime: object | None = None
 
     @property
     def target_lm_head(self):
@@ -171,7 +172,7 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
-            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
+            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",), (embedding_extent(shard, g),))
             lm_head_is_quantized = "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
             head = loader.load_linear(
                 "lm_head",
@@ -552,7 +553,7 @@ class PreparedDecoder:
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
                  lookahead_inputs=None, vocabulary_parallel: bool = False):
-        from hyperflare_recipes.components.embedding import PreparedEmbedding
+        from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
 
@@ -847,7 +848,8 @@ class PreparedDecoder:
                 torch.zeros(row_shape, dtype=torch.uint8, device=source.device),
                 torch.zeros(mma_shape, dtype=torch.uint8, device=source.device),
             )
-        self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
+        table = bind_embedding(language.embed_tokens.weight, getattr(weights, "embedding_runtime", None), coordinator)
+        self.embedding = PreparedEmbedding(table, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         # A non-terminal chunk without classic MTP draft-residual retention never consumes the final
         # layer's residual stream. When the final layer is QSA and not a DFlash2 feature tap, only

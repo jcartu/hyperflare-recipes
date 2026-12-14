@@ -59,8 +59,8 @@ class MTPWeights:
 class ModelWeights:
     """One text rank's canonical modules and all packed decoder weights.
 
-    Embeddings and normalization are replicated. Vocabulary weights partition
-    their output rows. Routed layers either share one scale-expansion workspace
+    Embeddings partition hidden columns, and the vocabulary head partitions
+    output rows. Routed layers either share one scale-expansion workspace
     and execute serially, or hold their CSF block scales expanded once at load.
     Vision weights are replicated when image graphs are prepared.
     """
@@ -105,11 +105,11 @@ class ModelWeights:
                 from hyperflare_recipes.components.sm103 import is_sm103
 
                 require_draft_experts_supported(loader.quantization, sm103=is_sm103(device))
-            names = [f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight"]
-            for name in names:
-                path, attribute = name.rsplit(".", 1)
-                setattr(tree.get_submodule(path), attribute,
-                        torch.nn.Parameter(loader.load_tensor(name), requires_grad=False))
+            columns = shard.partition(4096, alignment=64)
+            embedding = loader.load_tensor(f"{TEXT_PREFIX}.embed_tokens.weight", extent=(slice(None), slice(*columns)))
+            language = tree.model.language_model
+            language.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
+            language.norm.weight = torch.nn.Parameter(loader.load_tensor(f"{TEXT_PREFIX}.norm.weight"), requires_grad=False)
             head = loader.load_linear("lm_head", rows=shard.partition(tree.lm_head.out_features, alignment=64))
             if isinstance(head, torch.Tensor):
                 tree.lm_head.weight = torch.nn.Parameter(head, requires_grad=False)

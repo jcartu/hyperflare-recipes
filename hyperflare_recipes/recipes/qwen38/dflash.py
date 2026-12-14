@@ -40,16 +40,12 @@ class CaptureMetadata:
     rotary_positions: torch.Tensor | None = None
 
 
-def draft_embedding(embedding, shard):
-    """Return this rank's draft embedding columns in storage that starts at offset zero.
-
-    Tensor-parallel ranks bind one compiled forward whose input bindings include storage
-    offsets. A column view of the replicated target table starts at a rank-dependent offset,
-    so tensor-parallel ranks receive a contiguous copy of their columns. One rank uses the
-    target table directly.
-    """
-    first, last = shard.partition(embedding.shape[1], alignment=64)
-    return embedding[:, first:last].contiguous()
+def draft_embedding(embedding, shard, *, hidden_size):
+    """Use the target's contiguous rank-local columns without a second allocation."""
+    first, last = shard.partition(hidden_size, alignment=64)
+    if embedding.shape[1] != last - first or not embedding.is_contiguous():
+        raise ValueError("DFlash2 requires this rank's contiguous target embedding shard")
+    return embedding
 
 
 class PreparedTargetState:

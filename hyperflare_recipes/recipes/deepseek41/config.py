@@ -105,10 +105,16 @@ def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     return q_b_bytes + wo_a_bytes + wo_b_bytes + sink_bytes
 
 
-def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=False, config=None) -> int:
+def replicate_attention(world_size: int, *, zero_rep_attention: bool) -> bool:
+    """TP3/4 can gather normalized rows and reduce-scatter head-sharded attention instead."""
+    return world_size > 1 and not (zero_rep_attention and world_size in (3, 4))
+
+
+def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=False, config=None,
+                               zero_rep_attention=True) -> int:
     """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention."""
     del prompt_logprobs, mtp_only
-    if world_size < 2:
+    if not replicate_attention(world_size, zero_rep_attention=zero_rep_attention):
         return 0
     if config is None:
         config = ModelConfig({**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}, {})

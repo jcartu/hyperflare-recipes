@@ -447,7 +447,7 @@ def test_model_weights_load_quantizes_only_draft_weights_and_fails_closed(monkey
         def __exit__(self, *exc):
             return False
 
-        def load_tensor(self, name):
+        def load_tensor(self, name, *, extent=None):
             return torch.zeros((4,), dtype=torch.bfloat16, device=device)
 
         def load_linear(self, name, rows=None):

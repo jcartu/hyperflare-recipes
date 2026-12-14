@@ -6,7 +6,7 @@
 
 import torch
 
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
@@ -20,7 +20,7 @@ class PreparedDraft:
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
-                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None):
+                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None, embedding_runtime=None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
@@ -34,7 +34,8 @@ class PreparedDraft:
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
         else:
-            self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.embedding,
+            self.embedding = PreparedEmbedding(bind_embedding(weights.embedding, embedding_runtime, coordinator),
+                metadata.token_ids, scratch.embedding,
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
             page_size = 128 + metadata.max_query_tokens

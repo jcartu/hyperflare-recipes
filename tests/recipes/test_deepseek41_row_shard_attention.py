@@ -112,9 +112,9 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     assert EXPECTED_TOTAL_BYTES == 2_495_616_000
     assert EXPECTED_TOTAL_BYTES - 17 * EXPECTED_LAYER_BYTES == 374_342_400
 
-    assert ds_config.replicated_attention_bytes(4) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, mtp_only=True) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(4, zero_rep_attention=False) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True, zero_rep_attention=False) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(4, mtp_only=True, zero_rep_attention=False) == EXPECTED_TOTAL_BYTES
 
     # Zero charge on single-rank, when no encoder boundary exists, or when candidate selection precedes boundary.
     assert ds_config.replicated_attention_bytes(1) == 0
@@ -126,14 +126,14 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     })
     assert no_encoder_cfg.decoder_start is None
     assert ds_config.row_shard_attention_encoder_layers(no_encoder_cfg) == ()
-    assert ds_config.replicated_attention_bytes(4, config=no_encoder_cfg) == 0
+    assert ds_config.replicated_attention_bytes(4, config=no_encoder_cfg, zero_rep_attention=False) == 0
 
     early_candidate_cfg = _qualified_model_config(overrides={
         "candidate_source_layer_id": 14,
         "index_source_layer_ids": [2, 8, 14],
     })
     assert ds_config.row_shard_attention_encoder_layers(early_candidate_cfg) == ()
-    assert ds_config.replicated_attention_bytes(4, config=early_candidate_cfg) == 0
+    assert ds_config.replicated_attention_bytes(4, config=early_candidate_cfg, zero_rep_attention=False) == 0
     with pytest.raises(ValueError, match="qualified encoder layer schedule"):
         early_candidate_cfg.require_planned_attention_schedule()
 
@@ -151,7 +151,7 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         "index_source_layer_ids": [2, 8, 14, 18, 24, 28, 32, 36],
         "candidate_source_layer_id": 18,
     })
-    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg) == 18 * EXPECTED_LAYER_BYTES
+    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg, zero_rep_attention=False) == 18 * EXPECTED_LAYER_BYTES
     with pytest.raises(ValueError, match="qualified encoder layer schedule"):
         shifted_boundary_cfg.require_planned_attention_schedule()
 
@@ -227,7 +227,9 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         )
     base_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, base_params)
     rsa_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, rsa_params)
-    assert rsa_wb - base_wb == EXPECTED_TOTAL_BYTES
+    assert rsa_wb == base_wb
+    replicated = replace(rsa_params, zero_rep_attention=False)
+    assert ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, replicated) - base_wb == EXPECTED_TOTAL_BYTES
 
 
 def test_model_weights_replicated_attention_loading_and_misc_component_routing(monkeypatch):
@@ -288,8 +290,11 @@ def test_model_weights_replicated_attention_loading_and_misc_component_routing(m
         def __exit__(self, *exc):
             return False
 
-        def load_tensors(self, names):
-            return (torch.ones((16, 64), dtype=torch.bfloat16), torch.ones(64, dtype=torch.bfloat16))
+        def load_embedding(self):
+            return torch.ones((16, 64), dtype=torch.bfloat16)
+
+        def load_tensor(self, name):
+            return torch.ones(64, dtype=torch.bfloat16)
 
         def load_padded_tensor(self, name, *, rows, temporary=False):
             count = rows[1] - rows[0]
@@ -350,9 +355,17 @@ def test_model_weights_replicated_attention_loading_and_misc_component_routing(m
     assert w_tp1.replicated_attention is None
     assert replicated_calls == []
 
-    # 3. row_shard_attention=True at TP4 -> loads all 20 encoder layers (0..19), keeping decode copies intact.
+    for world in (3, 4):
+        sharded = ds_weights.ModelWeights.load(
+            manifest, "cpu", shard=TensorParallelShard(1, world), row_shard_attention=True,
+        )
+        assert sharded.replicated_attention is None
+        assert replicated_calls == []
+
+    # The opt-out retains all encoder projections beside their decode partitions.
     w_on = ds_weights.ModelWeights.load(
-        manifest, "cpu", shard=TensorParallelShard(1, 4), dspark=False, row_shard_attention=True
+        manifest, "cpu", shard=TensorParallelShard(1, 4), dspark=False, row_shard_attention=True,
+        zero_rep_attention=False,
     )
     assert tuple(replicated_calls) == EXPECTED_ROW_SHARD_ENCODER_LAYERS
     assert w_on.replicated_attention is not None
@@ -1047,6 +1060,7 @@ def test_prepared_decoder_row_shard_attention_layer_routing_and_kv_runtime(monke
                 prefill_chunk=chunk_sz,
                 row_shard_prefill=True,
                 row_shard_attention=rsa,
+                zero_rep_attention=False,
                 speculation=None,
             ),
         )

@@ -21,7 +21,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
 from hyperflare_recipes.components.mhc import MHCScratch
 from hyperflare_recipes.components.mlp import MLPScratch
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -308,7 +308,7 @@ class PreparedDecoder:
                  vocabulary_parallel=False,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
                  kda_templates=None, mla_templates=None,
-                 boundary_runtime=None, sharded_feedback=False, sample=True):
+                 boundary_runtime=None, sharded_feedback=False, sample=True, embedding_runtime=None):
         if not sample and mode != "prefill":
             raise ValueError("GLM non-sampling decoder requires prefill mode")
         language = weights.tree.model.language_model
@@ -333,7 +333,8 @@ class PreparedDecoder:
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=154880, session=session, coordinator=coordinator, name=name + ".prompt")
         self.feedback = feedback
-        self.embedding = PreparedEmbedding(language.embed_tokens.weight, metadata.token_ids, scratch.embedding,
+        self.embedding = PreparedEmbedding(bind_embedding(language.embed_tokens.weight, embedding_runtime, coordinator),
+            metadata.token_ids, scratch.embedding,
             num_rows=metadata.recurrent.num_tokens, session=session, name=f"{name}.embedding")
 
         has_attn_weights = (

@@ -121,9 +121,9 @@ def test_roce_collective_runtimes_size_and_wire_sharded_qsa(
     expected_qsa_prefill = (prefill_chunk // world_size) * PREFILL_GATHER_COLUMNS * 2
     expected_qsa_decode = min(DECODE_MAX_ROWS, cfg.request_capacity) * DECODE_GATHER_COLUMNS * 2
     expected_vocab = cfg.request_capacity * (geometry.vocab_size // world_size) * 2
-    assert calls[0]["gather_bytes"] == max(expected_vocab, expected_qsa_prefill, expected_qsa_decode, 64)
-    if max_active == 2 and prefill_chunk == 8192:
-        assert calls[0]["gather_bytes"] == expected_qsa_prefill
+    expected_embedding = cfg.token_capacity * (geometry.hidden_size // world_size) * 2
+    assert calls[0]["gather_bytes"] == max(expected_vocab, expected_embedding, expected_qsa_prefill, expected_qsa_decode, 64)
+    assert runtimes.hidden_gather is fake_roce
 
     assert runtimes.collective is fake_roce
     assert runtimes.prefill is fake_roce
@@ -222,7 +222,9 @@ def test_single_host_pcie_collective_runtimes_preserve_qsa_channels(monkeypatch,
     )
 
     by_cols = {kwargs["columns"]: (kwargs, rt) for kwargs, rt in gather_calls}
-    assert geometry.vocab_size in by_cols
+    assert runtimes.vocabulary is runtimes.hidden_gather
+    shared = runtimes.vocabulary.channel
+    assert shared.max_rows * shared.columns >= cfg.request_capacity * geometry.vocab_size
     assert DECODE_GATHER_COLUMNS * 2 in by_cols
     assert PREFILL_GATHER_COLUMNS * 2 in by_cols
     decode_kwargs, decode_rt = by_cols[DECODE_GATHER_COLUMNS * 2]

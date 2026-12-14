@@ -42,6 +42,8 @@ from hyperflare_recipes.components.collectives import (
     create_prefill_dma_all_reduce_runtime,
     create_result_broadcast_runtime,
     one_shot_all_reduce_tokens,
+    SerialGather,
+    serial_gather_shape,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from ignition.components.sampling import AdmissionBuffers
@@ -573,8 +575,7 @@ def _collective_runtimes(
     )
     hidden_rows = (
         max(sample_rows, draft_rows, min(config.token_capacity, draft_config.attention.window))
-        if has_dflash
-        else 0
+        if has_dflash else min(config.token_capacity, 128)
     )
     reduction_width = g.residual_width if config.shard_hyperconnections else g.hidden_size
     slots_capacity = config.request_capacity
@@ -629,7 +630,7 @@ def _collective_runtimes(
             hidden_size=reduction_width,
             gather_bytes=max(
                 vocabulary_rows * (g.vocab_size // world_size) * 2,
-                hidden_rows * (g.hidden_size // world_size) * 2,
+                max(config.token_capacity, hidden_rows) * (g.hidden_size // world_size) * 2,
                 dflash_sparse_gather_bytes,
                 qsa_decode_max_rows * DECODE_GATHER_COLUMNS * 2,
                 qsa_prefill_max_rows * PREFILL_GATHER_COLUMNS * 2,
@@ -644,7 +645,7 @@ def _collective_runtimes(
             collective=collective,
             prefill=collective,
             vocabulary=collective,
-            hidden_gather=collective if has_dflash else None,
+            hidden_gather=collective,
             result=collective,
             shortlist_gather=collective if has_dflash else None,
             target_topk_gather=collective if has_sparse_dflash else None,
@@ -676,26 +677,27 @@ def _collective_runtimes(
     collective = create_all_reduce_runtime(
         group, device, max_tokens=one_shot_tokens, hidden_size=reduction_width, ipc=ipc
     )
-    vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
-    result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
-    hidden_gather = shortlist_gather = target_topk_gather = logprob_gather = None
+    # Embeddings, context projection, proposal selection and target logits run in sequence.
+    # Keep gated logprobs and asynchronous QSA exchanges off their shared epoch sequence.
+    serial = [(vocabulary_rows, g.vocab_size), (hidden_rows, g.hidden_size)]
+    sparse_dflash = has_dflash and dflash_vocabulary_top_k is not None
     if has_dflash:
-        hidden_gather = create_all_gather_runtime(group, device, max_rows=hidden_rows, columns=g.hidden_size, ipc=ipc)
         shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"]
         shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
-        shortlist_gather = create_all_gather_runtime(
-            group, device, max_rows=draft_rows, columns=shortlist_cols * world_size, ipc=ipc
-        )
-        if dflash_vocabulary_top_k is not None:
-            from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
+        serial.append((draft_rows, shortlist_cols * world_size))
+    if sparse_dflash:
+        from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
 
-            topk_cols = topk_packet_bf16_cols(dflash_vocabulary_top_k)
-            target_topk_gather = create_all_gather_runtime(
-                group, device, max_rows=sample_rows, columns=topk_cols * world_size, ipc=ipc
-            )
-            logprob_gather = create_all_gather_runtime(
-                group, device, max_rows=sample_rows, columns=_LOGPROB_GATHER_COLUMNS * world_size, ipc=ipc
-            )
+        serial.append((sample_rows, topk_packet_bf16_cols(dflash_vocabulary_top_k) * world_size))
+    rows, columns = serial_gather_shape(*serial)
+    vocabulary = hidden_gather = SerialGather(
+        create_all_gather_runtime(group, device, max_rows=rows, columns=columns, ipc=ipc))
+    shortlist_gather = vocabulary if has_dflash else None
+    target_topk_gather = vocabulary if sparse_dflash else None
+    logprob_gather = (create_all_gather_runtime(
+        group, device, max_rows=sample_rows, columns=_LOGPROB_GATHER_COLUMNS * world_size, ipc=ipc
+    ) if sparse_dflash else None)
+    result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
     qsa_decode_gather = (
         create_all_gather_runtime(
             group, device, max_rows=qsa_decode_max_rows, columns=DECODE_GATHER_COLUMNS * world_size, ipc=ipc
@@ -880,7 +882,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                               progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
 
-        draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
+        draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard,
+                                               hidden_size=g.hidden_size)
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
     active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
@@ -920,6 +923,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         draft_config=draft_config,
         dflash_vocabulary_top_k=dflash_vocabulary_top_k,
     )
+    if shard.world_size > 1:
+        weights = replace(weights, embedding_runtime=hidden_gather_collective)
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -1031,7 +1036,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                          logprob_runtime=logprob_gather_collective)
                 else:
                     from .speculative_model import SpeculativePreparation
-                    draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
+                    from hyperflare_recipes.components.embedding import bind_embedding
+
+                    # Bind the gather only to the executable view, not the exported weight declaration.
+                    mtp_view = replace(mtp_weights, embedding=bind_embedding(
+                        mtp_weights.embedding, hidden_gather_collective, coordinator))
+                    draft_options = dict(mtp_weights=mtp_view, result_runtime=result_collective,
                                          qsa_gather_runtime=qsa_decode_gather_collective,
                                          max_packed_tokens=max((p for _, _, p in config.speculative_round_shapes),
                                                                default=config.request_capacity))
@@ -1390,9 +1400,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             resources=resources, server_config=server_config, memory_report=memory, session=session,
             close_resources=(table, *((scoring,) if scoring is not None else ()),
                              *tiered.close_resources(),
-                             *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
-                                    if runtime is not None and runtime is not collective),
-                             *((vocabulary_collective, collective) if collective is not None else ())))
+                             *dict.fromkeys(runtime for runtime in (
+                                 prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective,
+                                 target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective,
+                                 qsa_prefill_gather_collective, vocabulary_collective, collective) if runtime is not None)))
     except BaseException:
         torch.cuda.synchronize(device)
         for graph in graphs.values():

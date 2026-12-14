@@ -114,11 +114,11 @@ def test_local_target_and_draft_channels_preserve_their_element_widths(monkeypat
     result = bootstrap._collective_runtimes(config, None, None,
         coordinator=SimpleNamespace(spans_hosts=False),
         core_storage=SimpleNamespace(peer_storage=object()), verification_samples=8)
-    assert result[2] is channels[0][0]
-    assert result[4] is channels[1][0]
-    assert channels[0][1]['columns'] == 2 * 129280
-    assert channels[1][1]['columns'] == 129280
-    assert channels[0][1]['max_rows'] == channels[1][1]['max_rows'] == 8
+    assert len(channels) == 1
+    assert result[2] is result[4]
+    assert result[2].channel is channels[0][0]
+    assert channels[0][1]['columns'] == 129280
+    assert channels[0][1]['max_rows'] == 16
 
 
 def test_draft_factory_uses_its_bf16_channel_without_changing_target(monkeypatch):

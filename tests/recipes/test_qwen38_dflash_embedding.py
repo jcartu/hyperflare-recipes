@@ -21,7 +21,9 @@ def test_every_rank_binds_one_draft_embedding_signature(world_size):
     table, columns = _table(), 2560 // world_size
     signatures = set()
     for rank in range(world_size):
-        embedding = draft_embedding(table, TensorParallelShard(rank, world_size))
+        local = table[:, rank * columns:(rank + 1) * columns].contiguous()
+        embedding = draft_embedding(local, TensorParallelShard(rank, world_size), hidden_size=table.shape[1])
+        assert embedding is local
         assert embedding.shape == (16, columns)
         assert embedding.storage_offset() == 0
         assert torch.equal(embedding, table[:, rank * columns:(rank + 1) * columns])
@@ -31,4 +33,6 @@ def test_every_rank_binds_one_draft_embedding_signature(world_size):
 
 def test_single_rank_uses_the_target_table():
     table = _table()
-    assert draft_embedding(table, TensorParallelShard(0, 1)).data_ptr() == table.data_ptr()
+    assert draft_embedding(table, TensorParallelShard(0, 1), hidden_size=table.shape[1]) is table
+    with pytest.raises(ValueError, match="target embedding shard"):
+        draft_embedding(table, TensorParallelShard(0, 2), hidden_size=table.shape[1])

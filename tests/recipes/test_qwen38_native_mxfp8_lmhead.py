@@ -541,7 +541,7 @@ def test_mtp_weights_load_accepts_mxfp8_without_nvfp4_conversion_and_rejects_bad
     # Need small split widths matching the fake q/k/v tensors in _FakeModule.
     tiny_geom = replace(mini_geometry, num_attention_heads=1, num_key_value_heads=1, head_dim=8)
     manifest = SimpleNamespace(geometry=tiny_geom, tensors={})
-    emb = torch.zeros((256, 128), dtype=torch.bfloat16)
+    emb = torch.zeros((256, 64), dtype=torch.bfloat16)
     shard = TensorParallelShard(0, 2)
 
     mxfp8_head = _fake_mxfp8_weight(128, 128, device=device)

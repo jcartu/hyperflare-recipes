@@ -4,12 +4,27 @@
 
 """Prepared b12x embedding lookup with fixed output and device live counts."""
 
+from dataclasses import dataclass
+
 import torch
 from b12x.preparation import PreparedCall
 from b12x.sequence import embedding
 
 from ignition.preparation.tuning import declare
 from hyperflare_recipes.components.collectives import PreparedChunkedAllGather
+
+
+@dataclass(frozen=True)
+class EmbeddingShard:
+    """Bind a rank's vocabulary columns to their gather during graph preparation."""
+
+    weight: torch.Tensor
+    runtime: object
+    coordinator: object
+
+
+def bind_embedding(weight, runtime, coordinator):
+    return weight if runtime is None else EmbeddingShard(weight, runtime, coordinator)
 
 
 class PreparedEmbedding:
@@ -20,6 +35,14 @@ class PreparedEmbedding:
     """
 
     def __init__(self, weight, ids, output, *, session, name, num_rows=None):
+        self.sharded = None
+        if isinstance(weight, EmbeddingShard):
+            local = output.new_empty((ids.numel(), weight.weight.shape[1]))
+            self.sharded = PreparedShardedEmbedding(
+                weight.weight, ids, local, output, runtime=weight.runtime, coordinator=weight.coordinator,
+                session=session, name=name, num_rows=num_rows,
+            )
+            return
         self.weight, self.ids, self.output, self.num_rows = weight, ids, output, num_rows
         self.arguments = {"out": output, "num_rows": num_rows}
         self.plan = embedding.plan(embedding.query_from_call(weight, ids, **self.arguments), device=weight.device)
@@ -32,6 +55,8 @@ class PreparedEmbedding:
 
     def functional(self, *, session, dynamic_inputs=False):
         """Allocate embedding rows inside the traced forward."""
+        if self.sharded is not None:
+            return self.sharded.functional(session=session, dynamic_inputs=dynamic_inputs)
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
@@ -41,6 +66,8 @@ class PreparedEmbedding:
         return self
 
     def __call__(self, ids=None, *, token_ids=None, num_rows=None):
+        if self.sharded is not None:
+            return self.sharded(ids, token_ids=token_ids, num_rows=num_rows)
         if token_ids is not None:
             if ids is not None:
                 raise ValueError("embedding token IDs must be supplied once")
@@ -62,6 +89,14 @@ class PreparedShardedEmbedding:
     def __init__(self, weight, ids, local_output, output, *, runtime, coordinator, session, name, num_rows=None):
         self.lookup = PreparedEmbedding(weight, ids, local_output, session=session, name=name + ".lookup",
                                         num_rows=num_rows)
+        self.width = output.shape[1]
+        self.padded = runtime is not None and local_output.shape[1] * runtime.world_size != self.width
+        if self.padded:
+            padded = local_output.shape[1] * runtime.world_size
+            if not self.width < padded < self.width + 64 * runtime.world_size:
+                raise ValueError("embedding shards must cover the hidden width with at most one alignment tail")
+            self.output = output
+            output = output.new_empty((output.shape[0], padded))
         self.gather = PreparedChunkedAllGather(local_output, output, runtime=runtime, coordinator=coordinator,
                                                session=session, name=name + ".gather")
 
@@ -69,7 +104,12 @@ class PreparedShardedEmbedding:
         """Allocate lookup and collective destinations inside the traced forward."""
         self.lookup.functional(session=session, dynamic_inputs=dynamic_inputs)
         self.gather.functional(session=session)
+        self.output = None
         return self
 
     def __call__(self, ids=None, *, token_ids=None, num_rows=None):
-        return self.gather(self.lookup(ids, token_ids=token_ids, num_rows=num_rows))
+        rows = self.gather(self.lookup(ids, token_ids=token_ids, num_rows=num_rows))
+        if not self.padded:
+            return rows
+        live = rows[:, :self.width]
+        return live.contiguous() if self.output is None else self.output.copy_(live)

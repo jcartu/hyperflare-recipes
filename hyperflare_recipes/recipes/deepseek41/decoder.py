@@ -20,7 +20,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, _roce_reserve_sms,
     row_shard_surfaces,
 )
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -2750,7 +2750,7 @@ class PreparedDecoder:
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
-                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
+                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False, embedding_runtime=None):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -2828,7 +2828,8 @@ class PreparedDecoder:
             self.auxiliary_dtype = torch.bfloat16
             self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
-        self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
+        self.embedding = PreparedEmbedding(bind_embedding(weights.embedding, embedding_runtime, coordinator),
+            self.safe_tokens, scratch.embedding,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
@@ -3362,7 +3363,8 @@ class PreparedDecoder:
             rt is not None
             and self.mode in ("decode", "verify")
             and getattr(rt, "supports_early_embed_prefetch", False)
-            and emb_weight is not None
+            # The early predictor reads complete rows directly, before any TP gather.
+            and emb_weight is not None and emb_weight.shape[1] == 5120
         )
 
     def prefetch_early_from_draft(
