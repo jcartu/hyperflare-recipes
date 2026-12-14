@@ -16,9 +16,11 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata
 from hyperflare_recipes.components.recurrent import DeltaMetadata
 from hyperflare_recipes.components.speculation import PreparedSpeculativeStateCommit, SpeculativeAcceptance
 from hyperflare_recipes.recipes.qwen38_dense.config import ModelConfig, PAGE_TOKENS
-from hyperflare_recipes.recipes.qwen38_dense.decoder import Scratch
+from hyperflare_recipes.recipes.qwen38_dense.decoder import PreparedDecoder, Scratch
 from hyperflare_recipes.recipes.qwen38_dense.pool import ContinuationPool
-from hyperflare_recipes.recipes.qwen38_dense.solospec import DraftPass, PreparedSoloSpecDraft, SoloSpecPreparation
+from hyperflare_recipes.recipes.qwen38_dense.solospec import (
+    DraftPass, LiteTree, PreparedSoloSpecDraft, SoloSpecPreparation,
+)
 from hyperflare_recipes.recipes.qwen38_dense.solospec_config import SoloSpecConfig
 from hyperflare_recipes.recipes.qwen38_dense.solospec_weights import HEAD_SHAPES, SoloSpecWeights
 from hyperflare_recipes.recipes.qwen38_dense.weights import ModelWeights
@@ -81,6 +83,21 @@ def test_draft_scratch_holds_a_verification_block_wider_than_decode_storage():
     block = owner.draft_scratch.rows(owner.block_size, owner.block_size)
     assert block.activations.shape[0] == WIDTH
     assert block.hidden.shape[0] == block.logits.shape[0] == WIDTH
+
+
+def test_shortlist_mask_does_not_mutate_fp32_logits():
+    logits = torch.randn(2, 3, VOCAB)
+    before = logits.clone()
+    _, ids = LiteTree({}, torch.empty(0), MASK).prepare_shortlists(logits)
+    assert torch.equal(logits, before)
+    assert not (ids == MASK).any()
+
+
+def test_masked_draft_commit_requires_causal_verification_state():
+    decoder = PreparedDecoder.__new__(PreparedDecoder)
+    decoder.replay = None
+    with pytest.raises(RuntimeError, match="causal verification"):
+        decoder.commit(torch.zeros(1, dtype=torch.int32), records=(), metadata=object())
 
 
 def test_frozen_target_and_draft_only_output_deltas(owner):

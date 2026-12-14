@@ -626,6 +626,8 @@ class PreparedDecoder:
         )
 
     def commit(self, counts, records, metadata=None):
+        if self.replay is None:
+            raise RuntimeError("dense decoder commit requires causal verification state")
         if metadata is None:
             raise ValueError("dense decoder commit requires metadata")
         counts = counts.to(torch.int32)
