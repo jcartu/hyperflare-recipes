@@ -2600,6 +2600,8 @@ class PreparedVocabularySoftmax:
         self.fused_summary = bool(fused_summary)
         if self.use_batched_markov and self.markov_batched_opt == 2 and b >= 8:
             self.fused_summary = False
+        if self.fused_summary and not sample and apply_filters:
+            raise ValueError("vocabulary filters need the separate summary launch; fused_summary is unsupported")
         self.arrival_counts = (
             persistent_zeros((summary_rows,), torch.int32, device) if self.fused_summary else None
         )
@@ -3107,7 +3109,7 @@ class PreparedVocabularySoftmax:
         active_gate = filter_scores(
             scores, indices, scratch["partials"], records, self.slots, self.state.parameters,
             self.state.top_k, self.filter_gather, width=self.width,
-            vocabulary=self.state.vocab_size, world=self.world,
+            vocabulary=self.state.vocab_size, world=self.world, score_block=self.score_block,
         )
         launch(summary)
         self.filter_gather(scratch["summary"], output=scratch["gathered"], gate=active_gate)

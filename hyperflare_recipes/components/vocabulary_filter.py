@@ -139,11 +139,15 @@ def _advance(Packet, Search, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD:
 @triton.jit
 def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.constexpr,
           WIDTH: tl.constexpr, CAPACITY: tl.constexpr, LOCAL: tl.constexpr,
-          BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
+          BLOCKS: tl.constexpr, SCORE_BLOCK: tl.constexpr, BLOCK: tl.constexpr,
+          HAS_CONFIDENCE: tl.constexpr):
+    # Tile ``tile`` owns the contiguous score slice [tile * SCORE_BLOCK, (tile + 1) * SCORE_BLOCK)
+    # written by the score kernel, so its stored origin is only valid for that slice.
+    PARTIAL_WORDS: tl.constexpr = 6 if HAS_CONFIDENCE else 5
     tile, row = tl.program_id(0), tl.program_id(1)
     state = Search + row * 10
     live = tl.load(state + 3)
-    base = Partials + row * 6 * BLOCKS + tile
+    base = Partials + row * PARTIAL_WORDS * BLOCKS + tile
     if live < 0:
         tl.store(base + 4 * BLOCKS, 1.0)
     if live <= 0:
@@ -156,23 +160,31 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
         return
     cutoff = tl.maximum(k_floor, tl.load(state + 5).to(tl.uint32))
     physical = tl.load(Indices + row).to(tl.int64) if HAS_INDICES else row.to(tl.int64)
-    col = tile * BLOCK + tl.arange(0, BLOCK)
-    ptr = Scores + physical * LOCAL + col
-    score = tl.load(ptr, col < LOCAL, other=-float("inf"))
-    key = f32_u32_to_ord(score.to(tl.uint32, bitcast=True)).to(tl.uint32)
     maximum = tl.load(state)
-    keep = key >= cutoff
-    if p == 0:
-        keep = score == maximum.to(tl.float32)
-    if minimum > 0:
-        keep &= tl.exp(score.to(tl.float64) - maximum) >= minimum
-    score = tl.where(keep, score, -float("inf"))
-    tl.store(ptr, score, col < LOCAL)
     # The winner cannot change. Empty tiles contribute zero at their original origin.
     origin = tl.load(base)
-    weights = tl.exp(score - tl.where(origin > -float("inf"), origin, 0.0))
-    tl.store(base + BLOCKS, tl.sum(weights, 0))
-    tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
+    shift = tl.where(origin > -float("inf"), origin, 0.0)
+    mass = tl.full((), 0.0, tl.float32)
+    mass2 = tl.full((), 0.0, tl.float32)
+    for sub in tl.static_range(0, SCORE_BLOCK, BLOCK):
+        col = tile * SCORE_BLOCK + sub + tl.arange(0, BLOCK)
+        ptr = Scores + physical * LOCAL + col
+        score = tl.load(ptr, col < LOCAL, other=-float("inf"))
+        key = f32_u32_to_ord(score.to(tl.uint32, bitcast=True)).to(tl.uint32)
+        keep = key >= cutoff
+        if p == 0:
+            keep = score == maximum.to(tl.float32)
+        if minimum > 0:
+            keep &= tl.exp(score.to(tl.float64) - maximum) >= minimum
+        score = tl.where(keep, score, -float("inf"))
+        tl.store(ptr, score, col < LOCAL)
+        weights = tl.exp(score - shift)
+        mass += tl.sum(weights, 0)
+        if HAS_CONFIDENCE:
+            mass2 += tl.sum(weights * weights, 0)
+    tl.store(base + BLOCKS, mass)
+    if HAS_CONFIDENCE:
+        tl.store(base + 5 * BLOCKS, mass2)
 
 
 def _launch(kernel, grid, *args, **options):
@@ -181,16 +193,29 @@ def _launch(kernel, grid, *args, **options):
     kernel[grid](*args, **options, enable_fp_fusion=False)
 
 
-def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world):
+def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world,
+                  score_block):
     """Mask local scores and refresh tile masses before the ordinary softmax reduction.
+
+    ``score_block`` is the column width of each ``partials`` tile written by the score kernel.
 
     Returns a one-element int32 device gate that is non-zero when at least one
     row requires post-filter summary reduction and all-gather (active top-k,
     top-p, min-p, or out-of-range filter invalidation).
     """
-    rows, _, blocks = partials.shape
+    rows, partial_words, blocks = partials.shape
+    if partial_words not in (5, 6):
+        raise ValueError(f"vocabulary filter expects 5 or 6 partial words, got {partial_words}")
+    has_confidence = partial_words == 6
     local = scores.shape[-1]
-    chunks = min(blocks, 64)
+    if type(score_block) is not int or score_block <= 0 or score_block % 256:
+        raise ValueError(f"vocabulary filter score_block must be a positive multiple of 256, got {score_block!r}")
+    if blocks != triton.cdiv(local, score_block):
+        raise ValueError(
+            f"vocabulary filter partials have {blocks} tiles but {local} local columns at score_block "
+            f"{score_block} need {triton.cdiv(local, score_block)}"
+        )
+    chunks = min(triton.cdiv(local, 256), 64)
     ranks = triton.next_power_of_2(world)
     capacity = params.shape[0]
     has_indices = indices is not None
@@ -212,5 +237,6 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
             _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
                     WORLD=world, RANK_PAD=ranks, num_warps=1)
     _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots,
-            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local, BLOCKS=blocks, BLOCK=256)
+            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local, BLOCKS=blocks,
+            SCORE_BLOCK=score_block, BLOCK=256, HAS_CONFIDENCE=has_confidence)
     return gates[2, :1]

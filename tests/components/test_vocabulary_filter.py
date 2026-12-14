@@ -228,7 +228,7 @@ def _rank(rank, world, pipe):
     top_k = torch.tensor([k for k, _, _, _ in reversed(policy)], dtype=torch.int32)
     grammar = torch.zeros(rows, dtype=torch.int32)
     scores = torch.empty_like(raw)
-    partials = torch.empty(rows, 6, 2)
+    partials = torch.empty(rows, 5, 2)
     summary = torch.empty(rows, 32)
     valid = torch.zeros(rows, dtype=torch.bool)
     masses = torch.empty(rows, 2)
@@ -238,18 +238,18 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, params, top_k, exchange,
-                                width=1, vocabulary=vocabulary, world=world)
+                                width=1, vocabulary=vocabulary, world=world, score_block=256)
     assert bool(active_gate[0]) is True
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     post_records = exchange(summary, output=records, gate=active_gate)
     v._finish_distribution[(2, rows)](
         offset, scores, post_records, valid, None, masses, None, None, slots, epochs,
-        live, epochs, status, params, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
+        live, epochs, status, params, None, None, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
         STEP=0, WORLD=world, CAPACITY=rows, BATCH=rows, RUNNING=1, SAMPLE=False, BLOCK=256,
         BLOCKS=2, RANK_PAD=world, HAS_MASSES=True)
     assert valid.tolist() == [True] * (rows - 2) + [False, False]
@@ -275,11 +275,11 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, unfiltered_params, unfiltered_top_k,
-                                exchange, width=1, vocabulary=vocabulary, world=world)
+                                exchange, width=1, vocabulary=vocabulary, world=world, score_block=256)
     assert bool(active_gate[0]) is False
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
     post_records = exchange(summary, output=records, gate=active_gate)
@@ -338,7 +338,7 @@ class _InterpreterLaunch:
         return partial(self.operation.kernel[grid], **self.operation.options)
 
 
-def _glm_target(width):
+def _glm_target(width, vocab=97):
     from ignition.components.completion import CompletionOutputs
     from ignition.components.sampling import DeviceRequestState, RUNNING
     from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -347,7 +347,7 @@ def _glm_target(width):
 
     # Exercise GLM's real target construction (with precomputed tile_masses) and functional rebinding
     # with one complete shard. The multi-process cases test the same kernels split across ranks.
-    b, vocab = 2, 97
+    b = 2
     state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=b)
     state.generation.fill_(5)
     state.status.fill_(RUNNING)
@@ -378,7 +378,8 @@ def _glm_target(width):
     logits = torch.linspace(-3, 6, vocab).bfloat16().repeat(b, width, 1)
     original = logits.clone()
     drafts = torch.full_like(op.drafts, vocab - 1)
-    tile_masses = torch.empty((b, width, 1), dtype=torch.float32)
+    mass_blocks = -(-vocab // 256)
+    tile_masses = torch.empty((b, width, mass_blocks), dtype=torch.float32)
     for k, p, minimum in ((-1, .95, 0.), (7, .9, .75), (-1, 1., 0.)):
         state.top_k.fill_(k)
         state.parameters[:, 1:3] = torch.tensor([p, minimum])
@@ -392,7 +393,111 @@ def _glm_target(width):
                 scores[-1] -= 1.25
             expected = _reference(scores, k, *state.parameters[0, 1:3].tolist())
             torch.testing.assert_close(probs[0, step].double(), expected, rtol=4e-6, atol=0.)
-            torch.testing.assert_close(tile_masses[0, step, 0].double(), expected.sum(), rtol=4e-6, atol=0.)
+            padded = torch.nn.functional.pad(expected, (0, mass_blocks * 256 - vocab))
+            torch.testing.assert_close(tile_masses[0, step].double(), padded.view(mass_blocks, 256).sum(1),
+                                       rtol=4e-6, atol=1e-12)
+
+
+def test_vocabulary_filter_rejects_mismatched_score_block():
+    from hyperflare_recipes.components.vocabulary_filter import filter_scores
+
+    rows, local = 2, 2600
+    scores = torch.zeros((rows, local), dtype=torch.float32)
+    records = torch.zeros((rows, 32), dtype=torch.float32)
+    slots = torch.arange(rows, dtype=torch.int32)
+    params = torch.tensor([[1., .9, 0., 1., 0., 0.]] * rows, dtype=torch.float32)
+    top_k = torch.full((rows,), -1, dtype=torch.int32)
+
+    def call(blocks, score_block):
+        partials = torch.empty((rows, 5, blocks), dtype=torch.float32)
+        filter_scores(scores, None, partials, records, slots, params, top_k,
+                      lambda packet, output=None, *, gate=None: packet,
+                      width=1, vocabulary=local, world=1, score_block=score_block)
+
+    # 2600 columns need 2 tiles at 2048 and 11 tiles at 256.
+    for blocks, score_block in ((11, 2048), (2, 256), (1, 2048)):
+        with pytest.raises(ValueError, match="tiles but"):
+            call(blocks, score_block)
+    for score_block in (0, 128, 300, 2048.0):
+        with pytest.raises(ValueError, match="positive multiple of 256"):
+            call(2, score_block)
+
+
+def test_vocabulary_filter_rejects_invalid_partial_words():
+    from hyperflare_recipes.components.vocabulary_filter import filter_scores
+
+    rows, local, blocks = 2, 16, 1
+    scores = torch.zeros((rows, local), dtype=torch.float32)
+    records = torch.zeros((rows, 32), dtype=torch.float32)
+    slots = torch.arange(rows, dtype=torch.int32)
+    params = torch.tensor([[1., .9, 0., 1., 0., 0.]] * rows, dtype=torch.float32)
+    top_k = torch.full((rows,), -1, dtype=torch.int32)
+    for bad_words in (4, 7):
+        partials = torch.empty((rows, bad_words, blocks), dtype=torch.float32)
+        with pytest.raises(ValueError, match="5 or 6 partial words"):
+            filter_scores(scores, None, partials, records, slots, params, top_k,
+                          lambda packet, output=None, *, gate=None: packet,
+                          width=1, vocabulary=local, world=1, score_block=256)
+
+
+def _confidence_partials_contract():
+    from hyperflare_recipes.components import vocabulary_sampling as v
+    from hyperflare_recipes.components.vocabulary_filter import filter_scores
+
+    def single_rank_gather(packet, output=None, *, gate=None):
+        if gate is not None and not bool(gate[0]):
+            assert output is not None
+            return output
+        if output is not None:
+            output.copy_(packet)
+            return output
+        return packet.clone()
+
+    local, vocabulary = 267, 267
+    policy = [(4, .85, .05, 1.0), (12, .92, 0.0, 1.0)]
+    rows = len(policy)
+    raw = torch.randn((rows, local), generator=torch.Generator().manual_seed(321))
+    slots = torch.arange(rows, dtype=torch.int32)
+    epochs = torch.zeros(rows, dtype=torch.int64)
+    live = torch.tensor([rows], dtype=torch.int32)
+    status = torch.ones(rows, dtype=torch.int32)
+    offset = torch.zeros(1, dtype=torch.int32)
+    params = torch.tensor([[t, p, m, 1., 0., 0.] for _, p, m, t in policy], dtype=torch.float32)
+    top_k = torch.tensor([k for k, _, _, _ in policy], dtype=torch.int32)
+    grammar = torch.zeros(rows, dtype=torch.int32)
+    scores = torch.empty_like(raw)
+    partials = torch.empty(rows, 6, 2, dtype=torch.float32)
+    summary = torch.empty(rows, 32, dtype=torch.float32)
+    valid = torch.zeros(rows, dtype=torch.bool)
+    confidence = torch.empty(rows, dtype=torch.float32)
+    v._score_tiles[(2, rows)](
+        offset, raw, scores, partials, None, None, None, None, None, None,
+        slots, epochs, live, epochs, status, params, None, None, grammar, None, None,
+        None, None, None, None, local, local, vocabulary, 1,
+        LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
+        BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256,
+        HAS_CONFIDENCE=True)
+    v._softmax_records[(rows,)](
+        partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2, HAS_CONFIDENCE=True)
+    records = single_rank_gather(summary)
+    active_gate = filter_scores(
+        scores, None, partials, records, slots, params, top_k, single_rank_gather,
+        width=1, vocabulary=vocabulary, world=1, score_block=256)
+    assert bool(active_gate[0]) is True
+    v._softmax_records[(rows,)](
+        partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2, HAS_CONFIDENCE=True)
+    post_records = single_rank_gather(summary, output=records, gate=active_gate)
+    v._finish_distribution[(2, rows)](
+        offset, scores, post_records, valid, None, None, confidence, None, slots, epochs,
+        live, epochs, status, params, None, None, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
+        STEP=0, WORLD=1, CAPACITY=rows, BATCH=rows, RUNNING=1, SAMPLE=False, BLOCK=256,
+        BLOCKS=2, RANK_PAD=1, HAS_CONFIDENCE=True)
+    assert valid.tolist() == [True, True]
+    for row, (k, p_val, minimum, temp) in enumerate(policy):
+        expected = _reference(raw[row], k, p_val, minimum, temp=temp)
+        torch.testing.assert_close(scores[row].double(), expected, rtol=3e-6, atol=1e-9)
+        expected_conf = (expected * expected).sum()
+        torch.testing.assert_close(confidence[row].double(), expected_conf, rtol=3e-6, atol=1e-9)
 
 
 if __name__ == "__main__":
@@ -400,3 +505,7 @@ if __name__ == "__main__":
     _distributed(4)
     _glm_target(1)
     _glm_target(3)
+    # Production verify tiles are score_block=2048 wide; the filter must mask every column of each tile.
+    _glm_target(1, vocab=2600)
+    _glm_target(3, vocab=2600)
+    _confidence_partials_contract()

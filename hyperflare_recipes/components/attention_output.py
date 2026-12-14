@@ -10,7 +10,7 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.fixtures.resources import restore_seed
+from hyperflare_recipes.fixtures.resources import candidate_inputs, restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
