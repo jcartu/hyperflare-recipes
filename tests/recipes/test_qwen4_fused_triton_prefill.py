@@ -291,7 +291,9 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         packed_rows = ((lowrank + 4 + 15) // 16) * 16
         w_inj = torch.empty((packed_rows, res_w), dtype=torch.bfloat16)
         w_plain = torch.empty((lowrank, res_w), dtype=torch.bfloat16)
-        assert supports_tiled_combine_down(4096, 4096, lowrank, w_inj, cuda_dev, has_next_injection=True) is False
+        assert not supports_tiled_combine_down(2047, 2047, lowrank, w_inj, cuda_dev, has_next_injection=True)
+        assert supports_tiled_combine_down(2048, 2048, lowrank, w_inj, cuda_dev, has_next_injection=True)
+        assert supports_tiled_combine_down(4096, 4096, lowrank, w_inj, cuda_dev, has_next_injection=True)
         assert supports_tiled_combine_down(4097, 4097, lowrank, w_inj, cuda_dev, has_next_injection=True) is True
         assert supports_tiled_combine_down(
             8192, 8192, lowrank, w_inj, cuda_dev, has_next_injection=True, hidden=hidden

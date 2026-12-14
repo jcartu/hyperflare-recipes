@@ -29,6 +29,10 @@ from hyperflare_recipes.recipes.deepseek41 import decoder
 
 @dataclass
 class _MockOneshotState:
+    rank: int
+    world_size: int
+    signal_ptrs: tuple[int, ...]
+    eager_ptrs: tuple[tuple[int, ...], tuple[int, ...]]
     eager_tables: tuple[int, int] | None
     eager_buffer_bytes: int | None
     signal_table_address: int = 0x510000
@@ -55,15 +59,25 @@ class _MockOneshotChannel:
         rank: int = 0,
         max_size: int = 4 * 1024 * 1024,
         eager_buffer_bytes: int | None = 4 * 1024 * 1024,
-        eager_tables: tuple[int, int] | None = (0x100000, 0x200000),
-        plain_payload_ready_region_packs: int = 64,
+        eager_tables: tuple[int, int] | None = (0x100000, 0x100080),
+        plain_payload_ready_region_packs: int | None = None,
         device: torch.device | str = "cpu",
     ):
         self.world_size = world_size
         self.rank = rank
         self.max_size = max_size
         self.device = torch.device(device)
+        from b12x.comm.pcie.pcie_oneshot import _SIGNAL_BYTES
+
+        shard_bytes = eager_buffer_bytes or 0
+        if plain_payload_ready_region_packs is None:
+            plain_payload_ready_region_packs = shard_bytes // 16
+        slot_bytes = 16 * plain_payload_ready_region_packs + world_size * shard_bytes
+        self._eager_ptrs = tuple(tuple(0x10000000 + (slot * world_size + i) * slot_bytes
+                                      for i in range(world_size)) for slot in range(2))
         self._state = _MockOneshotState(
+            rank=rank, world_size=world_size, eager_ptrs=self._eager_ptrs,
+            signal_ptrs=tuple(0x800000 + i * _SIGNAL_BYTES for i in range(world_size)),
             eager_tables=eager_tables,
             eager_buffer_bytes=eager_buffer_bytes,
             plain_payload_ready_region_packs=plain_payload_ready_region_packs,
@@ -82,8 +96,8 @@ class _MockPCIeAllReduceRuntime:
         rank: int = 0,
         max_size: int = 4 * 1024 * 1024,
         eager_buffer_bytes: int | None = 4 * 1024 * 1024,
-        eager_tables: tuple[int, int] | None = (0x100000, 0x200000),
-        plain_payload_ready_region_packs: int = 64,
+        eager_tables: tuple[int, int] | None = (0x100000, 0x100080),
+        plain_payload_ready_region_packs: int | None = None,
         device: torch.device | str = "cpu",
     ):
         self.algorithm = algorithm
@@ -396,6 +410,37 @@ def test_fits_accepts_supported_single_channel_oneshot_geometries(
     assert PreparedFusedMhcAllReducePostYNorm.fits(runtime, tokens, hidden, norm_dtype) is True
     # Direct channel object also accepted
     assert PreparedFusedMhcAllReducePostYNorm.fits(runtime.channel, tokens, hidden, norm_dtype) is True
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_sentinel_storage_requires_disjoint_byte_ranges(monkeypatch, world):
+    from b12x.comm.pcie.pcie_oneshot import _SIGNAL_BYTES
+
+    _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
+    runtime = _MockPCIeAllReduceRuntime(world_size=world, max_size=5120 * 2)
+    channel = runtime.channel
+    state = channel._state
+    first, second = state.eager_ptrs
+    slot_bytes = state.eager_buffer_bytes * (world + 1)
+    assert first[-1] + slot_bytes == second[0]
+
+    def fits():
+        return supports_fused_mhc_allreduce(runtime, 1, 5120, torch.bfloat16)
+
+    # Exactly adjacent slots and signal regions are valid in either address order.
+    signals = tuple(second[-1] + slot_bytes + i * _SIGNAL_BYTES for i in range(world))
+    state.signal_ptrs = signals
+    assert fits()
+    for ptr in (first[0] + 64, first[-1] + slot_bytes - 16, second[1] - 64, (1 << 64) - 16):
+        channel._eager_ptrs = state.eager_ptrs = (first, (ptr, *second[1:]))
+        assert not fits()
+    channel._eager_ptrs = state.eager_ptrs = (second, first)
+    assert fits()
+    for ptr in (first[0] - _SIGNAL_BYTES + 16, first[0] + 64, second[-1] + slot_bytes - 16,
+                signals[1] - 64, state.eager_tables[0] + 16, (1 << 64) - 16):
+        state.signal_ptrs = (ptr, *signals[1:])
+        assert not fits()
+    assert state.eager_slot == 0
 
 
 def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
@@ -1275,11 +1320,11 @@ def test_oversized_launch_rejected_before_advancing_eager_slot(monkeypatch):
         fused(peer_xs[0], res, pp, pc, pre_mix=pm)
     assert runtime.channel._state.eager_slot == 1
 
-    # Restoring capacity allows the next valid call to consume slot 1 (0x200000), aligned with peers.
+    # Restoring capacity allows the next valid call to consume slot 1, aligned with peers.
     runtime.channel._state.eager_buffer_bytes = shard_bytes
     fused(peer_xs[0], res, pp, pc, pre_mix=pm)
     assert runtime.channel._state.eager_slot == 2
-    assert peer_state["calls"][-1]["peer_table_address"] == 0x200000
+    assert peer_state["calls"][-1]["peer_table_address"] == runtime.channel._state.eager_tables[1]
 
 
 def test_runtime_operand_validation_rejects_bad_layout_dtype_and_alignment(monkeypatch):

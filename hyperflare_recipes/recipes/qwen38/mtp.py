@@ -155,6 +155,23 @@ class PreparedMTPFeedback:
         return output.flatten(1)
 
 
+def draft_step(draft, metadata, anchors):
+    """Keep the first MTP selection and its packed request map within one round."""
+    args = (metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
+    spec = getattr(getattr(draft, "attention", None), "draft_storage_spec", None)
+    if spec is None:
+        return draft(*args), None
+    if anchors is None:
+        storage = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        result = draft(*args, draft_storage=storage)
+        # Later steps can drop requests. Their packed row numbers need not
+        # match the first step, but their request IDs still name the same lanes.
+        rows = torch.where(metadata.qsa.raw_state_slot_ids >= 0, metadata.output_indices, -1)
+        return result, (storage, rows)
+    storage, rows = anchors
+    return draft(*args, draft_storage=storage, source_rows=rows), anchors
+
+
 class PreparedMTP:
     """Fixed storage for absorption and recursive proposal graphs.
 
@@ -170,7 +187,8 @@ class PreparedMTP:
     def __init__(self, weights: MTPWeights, scratch: MTPScratch, token_ids, target_hidden,
                  qsa_state, metadata, rotary, workspace: ScratchArena, *, output_indices,
                  session, name: str, draft_tokens: int = 7, max_cache_pages=None, cache_only: bool = False,
-                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None):
+                 allow_triton_gate: bool = False, draft_reuse: bool = False,
+                 runtime=None, vocabulary_runtime=None, coordinator=None):
         tokens, device = scratch.residual.shape[0], scratch.residual.device
         residual_width = scratch.residual.shape[1]
         if (target_hidden.shape != (tokens, residual_width) or target_hidden.dtype != torch.bfloat16
@@ -204,7 +222,7 @@ class PreparedMTP:
         self.attention = PreparedAttention(layer.self_attn, weights.attention, source, scratch.qsa,
             qsa_state, metadata, rotary, session=session, name=f"{name}.qsa", draft_tokens=draft_tokens,
             workspace=workspace, projection_workspace=workspace, max_cache_pages=max_cache_pages,
-            cache_only=cache_only)
+            cache_only=cache_only, draft_reuse=draft_reuse)
         if cache_only:
             return
         self.mlp_hc = PreparedHyperconnection(layer.mlp_hyper_connection, scratch.hyperconnection,
@@ -278,14 +296,17 @@ class PreparedMTP:
         self.scratch = self.output = self.token_ids = self.target_hidden = None
         self.metadata = self.output_indices = None
 
-    def __call__(self, token_ids, target_hidden, metadata, output_indices):
+    def __call__(self, token_ids, target_hidden, metadata, output_indices, *, draft_storage=None, source_rows=None):
         active = metadata.request_ids >= 0
         embedding_ids = torch.where(active, token_ids, 0)
         embedding = self.embedding(token_ids=embedding_ids)
         residual = self.feedback(embedding, target_hidden)
         residual.masked_fill_(~active[:, None], 0)
         mixed, injection = self.attn_hc.mix_runtime(residual)
-        block = self.attention(mixed, metadata)
+        if draft_storage is None:
+            block = self.attention(mixed, metadata)
+        else:
+            block = self.attention(mixed, metadata, draft_storage=draft_storage, source_rows=source_rows)
         if self.cache_only:
             return None
         if self.reductions:

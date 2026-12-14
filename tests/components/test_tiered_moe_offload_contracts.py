@@ -2486,7 +2486,7 @@ def test_parallel_draft_propose_early_embed_prefetch_overlap_and_guards(tmp_path
 
         rnd.draft = None if width == 1 else _fake_draft
 
-        def _full_proposal_run(base, markov_token, drafts, probabilities, valid, seed, base_offset):
+        def _full_proposal_run(base, markov_token, drafts, probabilities, valid, seed, base_offset, *, token_limits):
             for r in range(batch):
                 for k in range(width - 1):
                     drafts[r, k] = (r + 1) * 10 + k + 1

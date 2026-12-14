@@ -610,7 +610,7 @@ def test_prepared_moe_parts_runtime_with_concurrent_shared_cuda():
 
 
 def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
-    """Tiled combine_down rejects SM103, enforces SM121 rank-256/320 (tokens >= 4096), SM120 (> 4096), and matching shapes."""
+    """Tiled combine-down enforces architecture, token, rank, and layout constraints."""
     from hyperflare_recipes.components.hyperconnection_combine import supports_tiled_combine_down
 
     device = torch.device("cuda:0")
@@ -630,7 +630,9 @@ def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
         8192, 8192, 384, torch.empty((388, 12288), dtype=torch.bfloat16), device, has_next_injection=True
     ) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    assert supports_tiled_combine_down(4096, 4096, 320, down_336, device, has_next_injection=True) is False
+    assert not supports_tiled_combine_down(2047, 2047, 320, down_336, device, has_next_injection=True)
+    assert supports_tiled_combine_down(2048, 2048, 320, down_336, device, has_next_injection=True)
+    assert supports_tiled_combine_down(4096, 4096, 320, down_336, device, has_next_injection=True)
     assert supports_tiled_combine_down(4097, 4097, 320, down_336, device, has_next_injection=True) is True
     assert supports_tiled_combine_down(8192, 1, 320, down_336, device, has_next_injection=True) is False
     assert supports_tiled_combine_down(8192, 8192, 160, down_336, device, has_next_injection=True) is False

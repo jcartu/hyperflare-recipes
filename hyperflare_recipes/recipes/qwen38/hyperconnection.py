@@ -14,6 +14,9 @@ from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
+    NO_NORM_RANKS,
+    SM120_TILED_MIN_TOKENS,
+    SM121_TILED_MIN_TOKENS,
     launch_combine_norm,
     launch_combine_only_mlp,
     launch_embed_broadcast_down_weff,
@@ -77,17 +80,38 @@ def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
     return packed
 
 
-def supports_sm121_hc_mxfp8_layer01(
+def supports_hc_mxfp8(tokens, hidden_size, lowrank, device, *, runtime=None):
+    """Require full-width HC and a complete local block after any TP reduction."""
+    from hyperflare_recipes.components.hyperconnection_gate import _is_sm120, _is_sm121
+
+    if lowrank not in NO_NORM_RANKS or hidden_size <= 0 or hidden_size % 128 or tokens % 128:
+        return False
+    if _is_sm121(device):
+        return runtime is None and tokens >= SM121_TILED_MIN_TOKENS
+    if not _is_sm120(device) or tokens < SM120_TILED_MIN_TOKENS or hidden_size % 512:
+        return False
+    if runtime is None:
+        return True
+    # A PCIe reduction publishes a complete BF16 block before local mixing.
+    # No Qwen gate may read a peer's uncommitted partial activation.
+    world = getattr(runtime, "world_size", None)
+    rank = getattr(runtime, "rank", None)
+    return (type(world) is int and world in (2, 4) and type(rank) is int and 0 <= rank < world
+            and getattr(runtime, "algorithm", None) == "oneshot"
+            and getattr(runtime, "single_channel", False) and getattr(runtime, "device", None) == device)
+
+
+def supports_hc_mxfp8_layer01(
     tokens: int,
     hidden_size: int,
     lowrank: int,
     device: torch.device,
 ) -> bool:
-    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
-    from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+    """Embedding broadcast and PLE fusion require the 2048-wide, rank-256 mixer."""
+    from hyperflare_recipes.components.hyperconnection_gate import _is_sm120, _is_sm121
 
     return (
-        _is_sm121(device)
+        (_is_sm120(device) or _is_sm121(device))
         and tokens >= 512
         and tokens % 128 == 0
         and hidden_size == 2048
@@ -336,13 +360,7 @@ class PreparedHyperconnection:
                 hidden=self.hidden_size,
             )
         ):
-            from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
-
-            if (
-                _is_sm121(device)
-                and isinstance(following.gate, PreparedHyperconnectionGate)
-                and following.gate.supports_from_combined
-            ):
+            if isinstance(following.gate, PreparedHyperconnectionGate) and following.gate.supports_from_combined:
                 spec = warmup_tiled_combine_down_no_norm(
                     priming_state[:combine_tokens],
                     self.scratch.block_input[:combine_tokens],
@@ -423,7 +441,7 @@ class PreparedHyperconnection:
         """Warm up single-pass Layer 0 embedding broadcast + factored down + MXFP8 gate."""
         device = self.norm_gain.device
         if (
-            not supports_sm121_hc_mxfp8_layer01(self.tokens, self.hidden_size, self.lowrank, device)
+            not supports_hc_mxfp8_layer01(self.tokens, self.hidden_size, self.lowrank, device)
             or self.injection is None
             or not isinstance(self.gate, PreparedHyperconnectionGate)
             or not self.gate.outputs_mxfp8
@@ -456,11 +474,11 @@ class PreparedHyperconnection:
 
     def prepare_combine_only_mlp(self) -> bool:
         """Warm up fused routed + sigmoid(gate)*shared residual injection without following norm."""
-        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm120, _is_sm121
 
         device = self.norm_gain.device
         if (
-            not _is_sm121(device)
+            not (_is_sm120(device) or _is_sm121(device))
             or self.tokens < 512
             or self.hidden_size % 512 != 0
             or self.injection is None
