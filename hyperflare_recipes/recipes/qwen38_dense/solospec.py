@@ -84,7 +84,7 @@ class LiteTree:
         self.mask_id = mask_id
 
     def prepare_shortlists(self, logits, *, features=None):
-        logits = logits.float()
+        logits = logits.clone() if logits.dtype == torch.float32 else logits.float()
         logits[..., self.mask_id] = -torch.inf
         values, ids = logits.topk(TOP_K)
         return values - logits.logsumexp(-1, keepdim=True), ids

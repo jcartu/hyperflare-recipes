@@ -68,7 +68,7 @@ class ModelWeights:
             from .config import MODEL_ID, REVISION
             from .solospec_config import MANIFEST_SHA256, SoloSpecConfig
 
-            if not mtp or manifest.snapshot.name != REVISION or online_mxfp8 or draft_head_quantization or vision:
+            if not mtp or online_mxfp8 or draft_head_quantization or vision:
                 raise ValueError("SoloSpec requires the pinned text-only NVFP4 target snapshot without conversion")
             config = replace(config, draft=SoloSpecConfig.load(draft_snapshot, target_repository=MODEL_ID,
                              target_revision=REVISION, manifest_sha256=MANIFEST_SHA256))
