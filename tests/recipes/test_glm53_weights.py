@@ -90,6 +90,7 @@ def selection_loader(monkeypatch, layer, declaration, activation):
     DirectWeightLoader.__init__(loader, SimpleNamespace(), "cpu")
     loader.__dict__["quantization"] = {f"{TEXT_PREFIX}.layers.{layer}.mlp.experts": declaration}
     loader.shard, loader.expert_activation = TensorParallelShard(0, 4), activation
+    loader.expert_scale_compression = None
     chosen = []
     for name in ("load_mxfp8_experts", "load_fp4_experts", "load_nvfp4_experts"):
         monkeypatch.setattr(loader, name, lambda prefixes, *, _name=name, **kwargs: chosen.append(_name) or _name)

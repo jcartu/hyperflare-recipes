@@ -19,6 +19,7 @@ def _fake_glm_loader(layer_entry, mtp_entry=None):
     if mtp_entry is not None:
         quant["model.language_model.layers.45.mlp.experts"] = mtp_entry
     loader.quantization = quant
+    loader.expert_scale_compression = None
     return loader
 
 

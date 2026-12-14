@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import (
+    ParameterContext,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
@@ -29,7 +31,15 @@ class MiniMaxM3Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if (self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None
+                and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus)):
+            raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -37,10 +47,13 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    scales = plan.parameters.expert_scale_compression.for_preparation(plan.parameter_context)
+    prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], expert_scale_compression=scales)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
     )

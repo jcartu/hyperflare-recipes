@@ -217,8 +217,8 @@ class HybridContextParallelParameters(ContextParallelParameters):
 def _compression_choices(group: ExpertScaleCompressionParameters, context: ParameterContext) -> tuple[str, ...]:
     checkpoint = context.checkpoint
     if checkpoint is not None and checkpoint.scale_compressed_device_bytes:
-        return (*checkpoint.scale_compressed_device_bytes.keys(), "native")
-    return ("csf", "native")
+        return (*checkpoint.scale_compressed_device_bytes.keys(), "native", "none")
+    return ("csf", "native", "none")
 
 
 def _has_scale_compression(group: ExpertScaleCompressionParameters, context: ParameterContext) -> bool:
@@ -277,12 +277,17 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         if self.encoding is None:
             return None
         if self.is_implicit_default(context):
-            if not _has_scale_compression(self, context):
+            if not _has_scale_compression(self, context) or any(gpu.capability == (10, 3) for gpu in context.gpus):
                 return None
             offload = getattr(context.root, "tiered_moe_offload", None)
             if offload is not None and getattr(offload, "uses_shared_extents", False):
                 return None
         return self.encoding
+
+    def for_preparation(self, context: ParameterContext) -> ExpertScaleCompressionParameters:
+        """Resolve implicit defaults once the checkpoint, deployment and GPU set are known."""
+        encoding = self.effective_encoding(context)
+        return self if encoding == self.encoding else replace(self, encoding=encoding)
 
     def resolve(self, args: Any, configuration: Any, alias: str,
                 context: ParameterContext) -> ExpertScaleCompressionParameters:
@@ -293,7 +298,7 @@ class ExpertScaleCompressionParameters(ParameterGroup):
             # so --expert-scale-compression native resolves to None while explicit csf still
             # reaches validate() and raises UsageError.
             raw = getattr(args, "expert_scale_compression", None)
-            if raw == "native":
+            if raw in ("native", "none"):
                 return replace(resolved, encoding=None, implicit_default=False)
             if raw is not None:
                 return replace(resolved, encoding=raw, implicit_default=False)
@@ -317,6 +322,8 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         if encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
             return weights_bytes
         compressed_device = context.checkpoint.scale_compressed_device_bytes[encoding]
+        if compressed_device == context.checkpoint.device_bytes:
+            return weights_bytes
         spec = None if context.root is None else context.root.speculation
         return context.recipe.base_weights_bytes(
             context.checkpoint, context.world_size, spec, device_bytes=compressed_device,
@@ -325,11 +332,11 @@ class ExpertScaleCompressionParameters(ParameterGroup):
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not _has_scale_compression(self, context):
             return []
+        effective = self.effective_encoding(context)
+        if effective is not None:
+            return ["--expert-scale-compression", effective]
         defaults_group = self._matching_defaults(context)
-        default_encoding = None if defaults_group is None else defaults_group.encoding
-        if self.encoding is not None:
-            return ["--expert-scale-compression", self.encoding]
-        if default_encoding is not None:
+        if defaults_group is not None and defaults_group.encoding is not None:
             return ["--expert-scale-compression", "native"]
         return []
 
@@ -621,7 +628,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
         default_label="auto",
-        help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
+        help="lookahead predictor for tiered MoE offload: auto (use recipe default: learned predictor on TP=1 "
              "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
              "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
              "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "

@@ -4,7 +4,7 @@
 
 """Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -15,6 +15,7 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
+from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
@@ -26,6 +27,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
 )
@@ -37,9 +39,15 @@ class Gemma4Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if (self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None
+                and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus)):
+            raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
         if self.packed_prefill.enabled or (self.mixed_prefill is not None and self.mixed_prefill.enabled):
             raise UsageError(
                 "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
@@ -115,13 +123,13 @@ def prepare(
                 cache_dir=plan.hub_cache,
                 allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
             )
+    kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    scales = plan.parameters.expert_scale_compression.for_preparation(plan.parameter_context)
+    kwargs["parameters"] = replace(kwargs["parameters"], expert_scale_compression=scales)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan,
-            compile_forwards=compile_forwards,
-            kernel_cache=kernel_cache,
-            retain_graphs=retain_graphs,
-        ),
+        **kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
@@ -257,6 +265,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=18_782_360_732,
             device_bytes=18_476_148_292,
+            scale_compressed_device_bytes={"csf": 18_476_148_292},
             draft_bytes=839_422_472,
             ranks=_26B_RANKS,
             plain_ranks=_26B_RANKS,

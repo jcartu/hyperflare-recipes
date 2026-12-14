@@ -457,6 +457,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                     expert_activation=expert_activation,
                                     expand_expert_scales=config.expand_expert_scales,
+                                    expert_scale_compression=config.parameters.expert_scale_compression.encoding,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_projection_quantization=config.draft_projection_quantization,
                                     language_model_only=config.language_model_only,
@@ -567,7 +568,9 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 max_rows=vocab_gather_rows, columns=154880, ipc=ipc)
         tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only,
+            "expert_scale_compression": config.parameters.expert_scale_compression.encoding,
+            "expand_expert_scales": config.expand_expert_scales}
         forward_namespace = dict(tiered.identity_fields())
         if config.draft_head_quantization is not None:
             forward_namespace["draft_head_quantization"] = config.draft_head_quantization

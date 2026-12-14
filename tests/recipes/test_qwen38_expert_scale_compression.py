@@ -84,13 +84,13 @@ def test_default_csf_checkpoints_avoid_expansion_bytes_when_csf_enabled(recipe):
     checkpoint = recipe.checkpoints[0]
     gpu = _gpu((12, 0), gib=192)
     base_params = replace(recipe.parameters, max_concurrency=1)
-    native = planning.plan(recipe, checkpoint, (gpu,), selected=(0,), parameters=base_params)
-    csf = planning.plan(
+    csf = planning.plan(recipe, checkpoint, (gpu,), selected=(0,), parameters=base_params)
+    native = planning.plan(
         recipe,
         checkpoint,
         (gpu,),
         selected=(0,),
-        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf")),
+        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None)),
     )
     assert native.parameters.expert_scale_compression.encoding is None
     assert csf.parameters.expert_scale_compression.encoding == "csf"
@@ -113,13 +113,13 @@ def test_inspect_replacement_computes_csf_budget_for_uncompressed_nvfp4(tmp_path
 
     gpu = _gpu((12, 0), gib=96)
     base_params = replace(QWEN4_35B_RECIPE.parameters, max_concurrency=1)
-    native_plan = planning.plan(QWEN4_35B_RECIPE, inspected, (gpu,), selected=(0,), parameters=base_params)
-    csf_plan = planning.plan(
+    csf_plan = planning.plan(QWEN4_35B_RECIPE, inspected, (gpu,), selected=(0,), parameters=base_params)
+    native_plan = planning.plan(
         QWEN4_35B_RECIPE,
         inspected,
         (gpu,),
         selected=(0,),
-        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf")),
+        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None)),
     )
     assert native_plan.weights_bytes - csf_plan.weights_bytes == 805_306_368
 
@@ -142,13 +142,13 @@ def test_inspect_replacement_refreshes_device_bytes_for_uncompressed_qwen38_nvfp
 
     gpu = _gpu((12, 0), gib=192)
     base_params = replace(RECIPE.parameters, max_concurrency=1)
-    native_plan = planning.plan(RECIPE, inspected, (gpu,), selected=(0,), parameters=base_params)
-    csf_plan = planning.plan(
+    csf_plan = planning.plan(RECIPE, inspected, (gpu,), selected=(0,), parameters=base_params)
+    native_plan = planning.plan(
         RECIPE,
         inspected,
         (gpu,),
         selected=(0,),
-        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf")),
+        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None)),
     )
     assert native_plan.weights_bytes - csf_plan.weights_bytes == expected_saving
 
@@ -351,7 +351,8 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
 def test_identity_changes_with_expert_scale_compression():
     manifest = SimpleNamespace(headers_sha256="headers", metadata_sha256={"config.json": "cfg"})
     base = PreparationConfig(
-        parameters=replace(QWEN4_35B_RECIPE.parameters, speculation=None),
+        parameters=replace(QWEN4_35B_RECIPE.parameters, speculation=None,
+                           expert_scale_compression=ExpertScaleCompressionParameters(encoding=None)),
         geometry=QWEN4_35B_GEOMETRY,
         snapshot_budget_bytes=256 << 20,
     )

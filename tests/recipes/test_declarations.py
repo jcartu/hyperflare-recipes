@@ -166,7 +166,8 @@ def test_weights_exclude_the_draft_model_unless_drafts_are_learned(model):
     from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
 
     learned = recipe.weights_bytes(checkpoint, world, recipe.parameters)
-    loaded = checkpoint.device_bytes + checkpoint.expansion_bytes
+    loaded = checkpoint.scale_compressed_device_bytes[recipe.parameters.expert_scale_compression.encoding]
+    loaded += checkpoint.expansion_bytes
     router_pad = (
         QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
         if model is QWEN and QWEN38_GEOMETRY.num_experts % 16 == 0

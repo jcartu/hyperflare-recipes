@@ -374,6 +374,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             shard=shard,
             progress=progress,
             draft_checkpoint=draft_checkpoint,
+            expert_scale_compression=config.parameters.expert_scale_compression.encoding,
         )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -452,6 +453,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "world_size": shard.world_size,
                     "sliding_storage": "circular",
                     "contract": "gemma4.graph-inputs.v1",
+                    "expert_scale_compression": config.parameters.expert_scale_compression.encoding,
                 },
                 sort_keys=True,
             ).encode()
