@@ -779,14 +779,19 @@ def test_asymmetric_kernel_offline(rank, dtype, inplace, vector):
     _compile_sm120(st._project_asymmetric_subspace_steering_kernel, sig, constants)
 
 
-@pytest.mark.parametrize("asymmetric", [True, False])
-def test_mutable_strength_bank_kernels_offline(asymmetric):
+@pytest.mark.parametrize("asymmetric,tensor_strength", [(True, False), (True, True), (False, False)])
+def test_mutable_strength_bank_kernels_offline(asymmetric, tensor_strength):
     sig = dict(Out="*bf16", Basis="*fp32", Ranks="*i32", Profile="*i32", Scale="*fp32",
                Profile2="*i32", Scale2="*fp32", Gain="*fp32", strength="*fp32", stride="i32")
     constants = dict(P=4, R=3, H=2561, BLOCK_R=4, BLOCK_D=1024)
     if asymmetric:
-        sig.update(Read="*bf16", ReadBasis="*fp32", Strengths="*fp32", strength="fp64", read_stride="i32")
+        sig.update(Read="*bf16", ReadBasis="*fp32", Strengths="*fp32", strength="fp64",
+                   strength_stride="i32", read_stride="i32")
         constants.update(READ_DIM=641, BLOCK_RD=512)
+        if tensor_strength:
+            sig["StrengthTensor"] = "*fp32"
+        else:
+            constants["StrengthTensor"] = None
         _compile_sm120(st._project_basis_bank_asymmetric_kernel, sig, constants)
     else:
         _compile_sm120(st._project_basis_bank_kernel, sig, constants)
@@ -849,6 +854,13 @@ def test_basis_bank_load_respects_post_o_proj_read_site_and_guards_pre_allreduce
     assert bank.read_site == "post_o_proj" and not bank.is_pre_o_proj
     assert bank.read_basis.shape == (1, 2, 8)
     torch.testing.assert_close(bank.read_basis, read)
+    layer = glm.LayerSteering(1.0, bank, read_basis=read[0], read_site="pre_o_proj")
+    assert not layer.is_pre_o_proj
+    output = torch.ones(2, 8)
+    assert glm.steer_attention(output, layer, _tokens([0, 0], [0.5, 0.5])) is output
+    expected = torch.ones(2, 8)
+    expected[:, :2] = torch.tensor([-13., -45.])
+    torch.testing.assert_close(output, expected)
     with pytest.raises(ValueError, match="reduced output"):
         st.steer_pre_allreduce_partial(torch.ones(2, 8), torch.ones(2, 8), bank, _tokens([0, 0], [1.0, 1.0]))
 

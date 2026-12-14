@@ -181,10 +181,10 @@ def test_rounding_boundary_and_shorter_batches_never_use_stale_tail():
     x[:, 0], x[:, 1] = 1.0, 1 / 512
     pool.gather_token_metadata(torch.zeros(65, dtype=torch.int64))
     assert proj(x, torch.full_like(x, -1)).eq(0).all()
-    assert proj(x[:64], torch.full_like(x[:64], -1)).eq(1 / 512).all()
+    assert proj(x[:64], torch.full_like(x[:64], -1)).eq(0).all()
     pool.gather_token_metadata(torch.tensor([0]))
     short = proj(x[:2], torch.full_like(x[:2], -1))
-    assert short[0].eq(1 / 512).all() and short[1].eq(-1).all()
+    assert short[0].eq(0).all() and short[1].eq(-1).all()
     pool.gather_token_metadata(torch.empty(0, dtype=torch.int32))
     empty = x[:0].clone()
     assert proj(x[:0], empty) is empty
@@ -373,7 +373,9 @@ def test_column_sharded_packed_targets_do_not_mix_ranks(widths):
         columns.append(local.split([w // 2 for w in widths], dim=1))
     for i, (a, b) in enumerate(factors):
         actual = torch.cat([local[i] for local in columns], dim=1)
-        torch.testing.assert_close(actual, 0.5 * (x @ a.float().T @ b.float().T))
+        shrink = (x @ a.float().T).bfloat16().float()
+        expected = 0.5 * (shrink @ b.float().T)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("replace_earlier", [False, True])
@@ -497,6 +499,9 @@ def test_projection_updates_the_callers_local_destination(monkeypatch, kind, ena
     torch.testing.assert_close(destination, expected, rtol=0, atol=0)
     if destination is not bound:
         assert not bound.count_nonzero()
+    if kind == "quantized" and (enabled or steering):
+        with pytest.raises(ValueError, match=r"prequantized=True.*LoRA or steering hooks"):
+            proj(source, output=destination, prequantized=True)
     if kind == "grouped":
         proj.functional(session=None)
         torch.testing.assert_close(proj(source), expected, rtol=0, atol=0)

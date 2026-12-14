@@ -196,6 +196,10 @@ def test_tensor_strength_preserves_bf16_bits(gain):
     bound = project_subspace_steering(x, basis, torch.tensor([3.26]), scales, gain_delta=gain, inplace=False)
     assert torch.equal(bound[:2].view(torch.uint16), x[:2].view(torch.uint16))
     assert torch.equal(bound.view(torch.uint16), scalar.view(torch.uint16))
+    in_place = x.clone()
+    result = project_subspace_steering(in_place, basis, torch.tensor([3.26]), scales, gain_delta=gain, inplace=True)
+    assert result is in_place
+    assert torch.equal(result.view(torch.uint16), bound.view(torch.uint16))
     assert project_subspace_steering(x, basis, 0.0, scales, inplace=True) is x
 
 

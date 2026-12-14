@@ -105,7 +105,10 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`.
+  `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
+  orthonormal write bases with scalar or per-direction vector `strength` and an
+  optional unnormalized `read_basis`; `read_site` selects `pre_o_proj`
+  projection-input reads or `post_o_proj` reduced-output reads.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

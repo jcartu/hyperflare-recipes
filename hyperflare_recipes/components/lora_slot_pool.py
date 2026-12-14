@@ -299,7 +299,7 @@ class LoraSlotProjectionPool:
             _sgmv_add(x, self.lora_a, self.lora_b, base_out, ids, scales, self.intermediate)
         else:
             _reference_add(x, self.lora_a, self.lora_b, base_out, ids, scales,
-                           round_shrink=not decode and self.config.dtype == torch.bfloat16)
+                           round_shrink=self.config.dtype == torch.bfloat16)
         return base_out
 
 

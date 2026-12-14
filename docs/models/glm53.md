@@ -44,9 +44,12 @@ reasoning effort is `max`.
   Trims full-vocabulary collective and declaration logit storage to request
   concurrency; exported-core Layer-3 qualification and A/B timing remain open
   in [docs/TODO.txt](../TODO.txt).
-- `--steering-sidecar PATH`: removes up to two orthonormal directions from
-  attention outputs scaled per request by `core_parameters.steering_scale` in
-  `[0, 1]`.
+- `--steering-sidecar PATH`: loads steering directions from a safetensors
+  sidecar. Schema v2 supports rank 1..3 orthonormal write bases, scalar or
+  per-direction vector `strength`, and an optional unnormalized `read_basis`.
+  The `read_site` metadata selects projection-input reads before `o_proj`
+  (`pre_o_proj`) or reduced-output reads afterward (`post_o_proj`); projections
+  are scaled per request by `core_parameters.steering_scale` in `[0, 1]`.
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

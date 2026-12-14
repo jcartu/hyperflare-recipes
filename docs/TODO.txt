@@ -307,6 +307,12 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
+[ ] Qualify schema-v2 `pre_o_proj` steering on GLM-5.3 layer 3 with
+    tensor-parallel attention-scale gathering through a complete exported core.
+    Exercise the 16,384-wide MLA input basis and mixed active and zero-scale
+    requests. Close when `ignition export` and native `flare run` replay pass
+    numerical parity at the supported TP widths.
+
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
     core with text and vision, ordinary decoding and five MTP draft tokens.

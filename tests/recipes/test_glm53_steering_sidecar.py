@@ -235,7 +235,8 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
 
-def test_glm53_hybrid_sidecar_preserves_folded_directions_and_declares_weights(tmp_path):
+@pytest.mark.parametrize("layer_count", [None, 45])
+def test_glm53_hybrid_sidecar_preserves_folded_directions_and_declares_weights(tmp_path, layer_count):
     path = tmp_path / "hybrid.safetensors"
     tensors = {}
     for index, rank, width in ((0, 3, 8192), (3, 2, 16384), (7, 1, 16384)):
@@ -248,7 +249,7 @@ def test_glm53_hybrid_sidecar_preserves_folded_directions_and_declares_weights(t
         "schema_version": "2", "format": "flare-runtime-steering-v2", "read_site": "pre_o_proj",
         "strength_semantics": "per_direction_vector", "read_basis_norm_convention": "unnormalized_folded_wo_t",
     })
-    sidecar = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=4096, layer_count=45)
+    sidecar = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=4096, layer_count=layer_count)
     assert sidecar.sha256 == hashlib.sha256(path.read_bytes()).digest()
     assert set(sidecar.layers) == {0, 3, 7}
     for omitted in (1, 44, 45):

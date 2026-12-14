@@ -769,6 +769,8 @@ class QuantizedProjection:
 
     def run_into(self, source: torch.Tensor, output: torch.Tensor, workspace: torch.Tensor,
                  *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
+        if prequantized and (self.lora_hook is not None or self.steering_hook is not None):
+            raise ValueError("prequantized=True cannot be used with LoRA or steering hooks")
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8

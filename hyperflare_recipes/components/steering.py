@@ -587,7 +587,6 @@ class BasisBank:
         weights = self.profile_strengths
         if strength_tensor is not None:
             _check_strength(strength_tensor, rank, output.device)
-            weights = weights * strength_tensor
             strength_scalar = 1.0
         else:
             strength_scalar = 1.0 if strength is None else float(strength)
@@ -631,6 +630,7 @@ class BasisBank:
                 width = hidden if read_input is None else read_input.shape[1]
                 torch.library.wrap_triton(_project_basis_bank_asymmetric_kernel)[(len(out),)](
                     *args, read_input if read_input is not output else None, self.read_basis, weights,
+                    strength_tensor, 0 if strength_tensor is None or strength_tensor.numel() == 1 else strength_tensor.stride(0),
                     strength_scalar, out.stride(0), 0 if read_input is None else read_input.stride(0),
                     P=profiles, R=rank, H=hidden, READ_DIM=width, BLOCK_R=block_r, BLOCK_D=block_d,
                     BLOCK_RD=min(1024, triton.next_power_of_2(width), max(1, 8192 // block_r)),
@@ -652,6 +652,8 @@ class BasisBank:
             read = write if self.read_basis is None else self.read_basis.index_select(0, slots)
             coeffs = torch.bmm(read, src.unsqueeze(2)).squeeze(2) * (scales[:, None] * strength_scalar)
             coeffs *= weights.index_select(0, slots)
+            if strength_tensor is not None:
+                coeffs *= strength_tensor
             coeffs = torch.where(live[:, None] & (offsets < ranks[:, None]), coeffs, 0.0)
             projected = projected - torch.bmm(coeffs.unsqueeze(1), write).squeeze(1)
             if gain_delta is not None:
@@ -680,19 +682,19 @@ def _project_basis_bank_kernel(
     if strength.dtype.is_ptr():
         _project_basis_bank_asymmetric_kernel(
             Out, Basis, Ranks, Profile, Scale, Profile2, Scale2, Gain, None, None, strength,
-            1.0, stride, stride, P, R, H, H, BLOCK_R, BLOCK_D, BLOCK_D,
+            None, 0, 1.0, stride, stride, P, R, H, H, BLOCK_R, BLOCK_D, BLOCK_D,
         )
     else:
         _project_basis_bank_asymmetric_kernel(
             Out, Basis, Ranks, Profile, Scale, Profile2, Scale2, Gain, None, None, None,
-            strength, stride, stride, P, R, H, H, BLOCK_R, BLOCK_D, BLOCK_D,
+            None, 0, strength, stride, stride, P, R, H, H, BLOCK_R, BLOCK_D, BLOCK_D,
         )
 
 
 @triton.jit
 def _project_basis_bank_asymmetric_kernel(
     Out, Basis, Ranks, Profile, Scale, Profile2, Scale2, Gain, Read, ReadBasis, Strengths,
-    strength, stride, read_stride,
+    StrengthTensor, strength_stride, strength, stride, read_stride,
     P: tl.constexpr, R: tl.constexpr, H: tl.constexpr, READ_DIM: tl.constexpr,
     BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_RD: tl.constexpr,
 ):
@@ -736,6 +738,10 @@ def _project_basis_bank_asymmetric_kernel(
         c0 *= tl.load(Strengths + p0.to(tl.int64) * R + offsets, offsets < r0, other=0.0)
         if Profile2 is not None:
             c1 *= tl.load(Strengths + p1.to(tl.int64) * R + offsets, offsets < r1, other=0.0)
+    if StrengthTensor is not None:
+        c0 *= tl.load(StrengthTensor + offsets * strength_stride, offsets < r0, other=0.0)
+        if Profile2 is not None:
+            c1 *= tl.load(StrengthTensor + offsets * strength_stride, offsets < r1, other=0.0)
     gain_scale = tl.where(r0 > 0, s0, 0.0) + tl.where(r1 > 0, s1, 0.0)
     for start in range(0, H, BLOCK_D):
         cols = start + tl.arange(0, BLOCK_D)

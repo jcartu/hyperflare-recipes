@@ -35,8 +35,10 @@ class LayerSteering:
 
     @property
     def is_pre_o_proj(self) -> bool:
-        read = self.basis.read_basis if isinstance(self.basis, BasisBank) else self.read_basis
-        return read is not None and self.read_site == "pre_o_proj"
+        bank = isinstance(self.basis, BasisBank)
+        read = self.basis.read_basis if bank else self.read_basis
+        site = self.basis.read_site if bank else self.read_site
+        return read is not None and site == "pre_o_proj"
 
     def read_basis_for_projection(
         self, shard: TensorParallelShard | None, *, row_shard: bool, expected_width: int,
@@ -80,7 +82,8 @@ class SteeringSidecar:
         hidden_size: int,
         layer_count: int | None = None,
     ) -> SteeringSidecar:
-        read_size = (lambda idx: 16384 if idx % 4 == 3 else 8192) if (hidden_size == 4096 and layer_count == 45) else None
+        read_size = ((lambda idx: 16384 if idx % 4 == 3 else 8192)
+                     if hidden_size == 4096 and (layer_count is None or layer_count == 45) else None)
         sidecar = SteeringSidecarV2.load(
             path, device, hidden_size=hidden_size, read_size=read_size, layer_count=layer_count,
             label="GLM-5.3", allow_legacy_keys=False,
@@ -120,9 +123,9 @@ def steer_attention(
     """Read the reduced output for oblique hidden-space steering or the supplied projection input."""
     bank = isinstance(steering.basis, BasisBank)
     read = steering.basis.read_basis if bank else steering.read_basis
-    if read is not None and steering.read_site == "post_o_proj" and read_input is None:
+    if read is not None and not steering.is_pre_o_proj and read_input is None:
         read_input = output
     return project_subspace_steering(
         output, steering.basis, steering.strength, token_scale,
-        read_input=read_input, read_basis=steering.read_basis, inplace=output.is_cuda or bank,
+        read_input=read_input, read_basis=None if bank else steering.read_basis, inplace=output.is_cuda or bank,
     )
