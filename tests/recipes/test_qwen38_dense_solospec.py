@@ -6,6 +6,7 @@
 from dataclasses import replace
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,17 +18,18 @@ from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope
 from ignition.preparation import runtime_core_pb2 as proto
 from ignition.preparation.execution import GraphSignature
+from ignition.preparation.rebuild_manifest import declare_weights, declared_views, weight_payload_declaration
 from hyperflare_recipes.components.paged_batch import BatchInputs
 from hyperflare_recipes.recipes import recipes, resolve
 from hyperflare_recipes.recipes.qwen38_dense import contract
-from hyperflare_recipes.recipes.qwen38_dense.bootstrap import PreparationConfig
+from hyperflare_recipes.recipes.qwen38_dense.bootstrap import PreparationConfig, _declared_weight_roots
 from hyperflare_recipes.recipes.qwen38_dense.config import MODEL_ID, REVISION, ModelConfig
 from hyperflare_recipes.recipes.qwen38_dense.pool import ContinuationPool, continuation_layout, page_bytes
 from hyperflare_recipes.recipes.qwen38_dense.solospec_config import (
     FILES, MANIFEST_SHA256, REPOSITORY, SoloSpecConfig, checked_bytes,
 )
 from hyperflare_recipes.recipes.qwen38_dense.solospec_weights import (
-    HEAD_SHAPES, adapter_sites, validate_embedding, validate_tensors,
+    HEAD_SHAPES, SoloSpecWeights, adapter_sites, validate_embedding, validate_tensors,
 )
 
 
@@ -67,6 +69,28 @@ def _pair(path, *, section=None, field=None, value=None):
     raw = json.dumps(manifest).encode()
     (path / "manifest.json").write_bytes(raw)
     return dict(target_repository=MODEL_ID, target_revision=REVISION, manifest_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def test_solospec_weight_declaration_enumerates_all_persistent_tensors():
+    draft = SoloSpecWeights(
+        tuple((torch.empty(1), torch.empty(1)) for _ in LAYERS),
+        {name: torch.empty(1) for name in HEAD_SHAPES},
+    )
+    weights = SimpleNamespace(
+        tree=SimpleNamespace(embed_tokens=None, norm=None, layers=()),
+        head=None, draft=draft, draft_head=None, projections={}, vision=None,
+    )
+    roots, components = _declared_weight_roots(weights)
+    assert roots["draft"] is draft
+    declaration = declare_weights(roots, components=components, layers=())
+    views = list(declared_views(declaration))
+    names = [name for name, *_ in views]
+    expected = {f"draft.factors[{layer}][{side}]" for layer in range(64) for side in range(2)}
+    expected.update(f"draft.head[{name!r}]" for name in HEAD_SHAPES)
+    assert len(names) == 145
+    assert set(names) == expected
+    payload = weight_payload_declaration(declaration)
+    assert [view["name"] for view in payload["views"]] == names
 
 
 def test_pair_metadata_and_declared_tensor_geometry(tmp_path):

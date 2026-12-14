@@ -11,6 +11,8 @@ import torch
 from safetensors.torch import load
 
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .solospec_config import DEPTH, FILES, RANK, TOP_K, checked_bytes
 
@@ -51,6 +53,7 @@ def validate_embedding(embedding, declaration):
         raise ValueError("LiteTree target embedding digest mismatch")
 
 
+@weight_container(("factors", "head"))
 @dataclass(frozen=True)
 class SoloSpecWeights:
     factors: tuple[tuple[torch.Tensor, torch.Tensor], ...]
@@ -68,8 +71,12 @@ class SoloSpecWeights:
         def read(name, shapes):
             tensors = load(checked_bytes(Path(snapshot) / name, manifest["files_sha256"][name]))
             validate_tensors(tensors, shapes)
-            return {key: persistent_empty(value.shape, value.dtype, embedding.device).copy_(value)
-                    for key, value in tensors.items()}
+            loaded = {}
+            for key, value in tensors.items():
+                tensor = persistent_empty(value.shape, value.dtype, embedding.device).copy_(value)
+                record_numeric_tensor(tensor)
+                loaded[key] = tensor
+            return loaded
 
         sites = tuple(adapter_sites(config.layers))
         adapter = read(FILES[1], {f"{site}.lora_{side}.weight": shape for site in sites
