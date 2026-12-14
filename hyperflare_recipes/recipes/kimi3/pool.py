@@ -61,8 +61,11 @@ def continuation_layout(config, world_size, *, speculative_tokens=0):
 class ContinuationPool(PagedStateStorage):
     @classmethod
     def for_model(cls, config, world_size, slots, pages, device, *, speculative_tokens=0, **kwargs):
-        return cls.allocate(continuation_layout(config, world_size, speculative_tokens=speculative_tokens),
-                            page_specs(config), slots, pages, device, **kwargs)
+        specs = tuple(page_specs(config))
+        return cls.allocate(
+            continuation_layout(config, world_size, speculative_tokens=speculative_tokens), specs, slots, pages, device,
+            pinned_pages=(name for name, _ in specs if name.endswith(".indexer")), **kwargs,
+        )
 
     def recurrent(self, layer):
         return DeltaState(self.reserved_region(f"layer{layer}.convolution"), self.reserved_region(f"layer{layer}.recurrent"))
