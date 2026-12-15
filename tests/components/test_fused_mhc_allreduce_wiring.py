@@ -471,8 +471,8 @@ def test_fits_requires_consistent_rank_world_and_live_slots(monkeypatch, world):
         (state, "signal_table_address", 0),
         (state, "signal_ptrs", (0,) * world),
         (state, "eager_tables", (0x100000, 0)),
-        (state, "eager_tables", (0x100000, 0x100081)),
-        (state, "eager_buffer_bytes", 5120),
+        (state, "eager_tables", (0x100000, 0x100090)),
+        (state, "eager_buffer_bytes", 32 * 5120 * 2 + 8),
         (state, "plain_payload_ready_region_packs", 0),
     ):
         with monkeypatch.context() as patch:

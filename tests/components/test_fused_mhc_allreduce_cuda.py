@@ -38,6 +38,7 @@ def test_live_pcie_sentinel_capacity_on_one_gpu(world):
         world, policy, sentinel=True
     )
     payload_shards = pcie_oneshot._eager_storage_shards(world, policy)
+    assert storage_shards == payload_shards + world
     slot_bytes = shard_bytes * storage_shards
     eager0_offset = pcie_oneshot._align_up(
         pcie_oneshot._SIGNAL_BYTES, pcie_oneshot.IPC_SLAB_ALIGNMENT
@@ -93,6 +94,13 @@ def test_live_pcie_sentinel_capacity_on_one_gpu(world):
                 _eager_ptrs=eager_ptrs,
             )
             assert _channel_sentinel_capacity_bytes(channel) == shard_bytes
+            overlapping_ptrs = (
+                eager_ptrs[0],
+                (eager_ptrs[1][0] - 16, *eager_ptrs[1][1:]),
+            )
+            channel._eager_ptrs = overlapping_ptrs
+            state.eager_ptrs = overlapping_ptrs
+            assert _channel_sentinel_capacity_bytes(channel) is None
         torch.cuda.synchronize(device)
     finally:
         for handle in handles:
@@ -197,7 +205,7 @@ def _rank(rank, world, rendezvous):
                     stream = torch.cuda.Stream(device=device)
                     stream.wait_stream(torch.cuda.current_stream(device))
                     graph = torch.cuda.CUDAGraph()
-                    with runtime.capture(stream=stream), torch.cuda.graph(
+                    with runtime.capture(stream=stream), session.capture(), torch.cuda.graph(
                         graph, stream=stream
                     ):
                         graph_outputs = operation(
