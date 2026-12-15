@@ -107,8 +107,8 @@ independently without a shared model framework:
   per-request subspace steering sidecars driven by
   `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
   orthonormal write bases with scalar or per-direction vector `strength` and an
-  optional unnormalized `read_basis`; `read_site` selects `pre_o_proj`
-  projection-input reads or `post_o_proj` reduced-output reads.
+  optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
+  Projection-input reads through `pre_o_proj` are designed, not implemented.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

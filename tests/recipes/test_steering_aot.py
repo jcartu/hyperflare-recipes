@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from safetensors.torch import save_file
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.recipes.deepseek41.steering import (
@@ -138,14 +139,8 @@ def test_compiled_stage_rebinds_layer_alpha(tmp_path):
 
 class _CudaSteeringStage(_SteeringStage):
     def __call__(self, x, scale):
-        attention = project_subspace_steering(
-            x, self.layer.steering.direction, self.layer.steering.alpha_tensor, scale,
-            gain_delta=self.layer.steering.attention_gain_delta, inplace=False,
-        )
-        shared = project_subspace_steering(
-            x, self.layer.steering.direction, self.layer.steering.alpha_tensor, scale, inplace=False,
-        )
-        scalar = project_subspace_steering(x, self.layer.steering.direction, 1.75, scale, inplace=False)
+        attention, shared = super().__call__(x, scale)
+        scalar = project_subspace_steering(x, self.layer.steering.direction, 1.75, scale)
         return attention, shared, scalar
 
 
@@ -185,6 +180,181 @@ def test_compiled_steering_cuda_graph_rebinds_layer_alpha(tmp_path):
             assert torch.equal(attention.view(torch.uint16), expected.view(torch.uint16))
             expected[:2, 0] = 2.0 * (1.0 - s * 1.75)
             assert torch.equal(scalar.view(torch.uint16), expected.view(torch.uint16))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rank", [1, 2])
+def test_single_profile_explicit_mutation_and_default_copy(dtype, rank):
+    basis = torch.eye(5)[:rank]
+    x = torch.arange(30, dtype=dtype).view(6, 5)[::2]
+    x[0, 0] = -0.0
+    x[0].view(torch.int16)[2] = 0x7FC1
+    original = x.clone()
+    scales = torch.tensor([[-0.0], [0.5], [1.0]])
+    gain = torch.tensor([0.0, 0.5, 0.0, 0.0, -0.5])
+    expected = original[1:].to(torch.float32, copy=True)
+    expected[:, :rank] *= 1.0 - scales[1:] * 0.75
+    expected *= 1.0 + scales[1:] * gain
+    if rank == 1:
+        basis = basis[0]
+    copied = project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain)
+    assert copied.data_ptr() != x.data_ptr()
+    assert torch.equal(original.view(torch.int16), x.view(torch.int16))
+    out = project_subspace_steering(x, basis, 0.75, scales, gain_delta=gain, inplace=True)
+    assert out is x and torch.equal(out.view(torch.int16), copied.view(torch.int16))
+    assert torch.equal(out[0].view(torch.int16), original[0].view(torch.int16))
+    torch.testing.assert_close(out[1:], expected.to(dtype), rtol=0, atol=0)
+    version = out._version
+    project_subspace_steering(out, basis, 1.0, torch.zeros_like(scales), gain_delta=gain)
+    assert out._version == version
+    assert project_subspace_steering(out, basis, 0.0, scales, inplace=False).data_ptr() != out.data_ptr()
+
+
+@pytest.mark.parametrize("dtype,rank,strength,with_gain,inplace", [
+    (torch.float32, 3, 0.75, True, True),
+    (torch.bfloat16, 3, 0.75, False, True),
+    (torch.bfloat16, 3, 0.75, True, False),
+    (torch.float16, 2, 0.75, True, False),
+    (torch.float32, 1, 0.0, True, False),
+])
+def test_fixed_shape_steering_preserves_disabled_bits(monkeypatch, dtype, rank, strength, with_gain, inplace):
+    class CudaView(torch.Tensor):
+        is_cuda = True
+
+    def forbid_nonzero(*args, **kwargs):
+        pytest.fail("steering must not compact rows during capture")
+
+    basis = torch.eye(4)[:rank]
+    scales = torch.tensor([[0.0], [0.5], [-0.0], [1.0]])
+    gain = torch.tensor([0.25, -0.5, 0.5, 0.0]) if with_gain else None
+    x = torch.arange(32, dtype=dtype).view(8, 4)[::2]
+    x[0].fill_(-0.0)
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    x[2].view(bits)[0] = {torch.float32: 0x7FC12345, torch.bfloat16: 0x7FC1, torch.float16: 0x7E41}[dtype]
+    original = x.clone()
+    expected = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, inplace=False)
+    x = x.as_subclass(CudaView)
+    monkeypatch.setattr(torch, "nonzero", forbid_nonzero)
+    result = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, inplace=inplace)
+    assert (result is x) == inplace
+    assert torch.equal(result[1::2].view(bits), expected[1::2].view(bits))
+    assert torch.equal(result[::2].view(bits), original[::2].view(bits))
+    if not inplace:
+        assert torch.equal(x.view(bits), original.view(bits))
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3, 5])
+@pytest.mark.parametrize("asymmetric", [False, True])
+@pytest.mark.parametrize("strength_kind", ["float", "scalar", "vector"])
+@pytest.mark.parametrize("gain", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_read_and_write_projection(rank, asymmetric, strength_kind, gain, inplace):
+    gen = torch.Generator().manual_seed(375)
+    basis = torch.linalg.qr(torch.randn(7, rank, generator=gen)).Q.T.contiguous()
+    output = torch.randn(10, 7, generator=gen)[::2]
+    output[0].fill_(-0.0)
+    output[3].view(torch.int32)[0] = 0x7FC12345
+    original = output.clone()
+    read = torch.randn(5, 11, generator=gen) if asymmetric else original
+    directions = 3 * torch.randn(rank, 11, generator=gen) if asymmetric else basis
+    scale = torch.tensor([[-0.0], [0.25], [-0.5], [0.0], [1.0]])
+    strength = {"float": 0.75, "scalar": torch.tensor([0.75]),
+                "vector": torch.arange(1, 2 * rank + 1).float()[::2] / 4}[strength_kind]
+    delta = torch.linspace(-0.2, 0.3, 7) if gain else None
+    expected = original.clone()
+    for i in (1, 2, 4):
+        for r in range(rank):
+            factor = strength[r] if strength_kind == "vector" else strength
+            expected[i] -= (scale[i] * factor * torch.dot(read[i], directions[r])) * basis[r]
+        if gain:
+            expected[i] *= 1.0 + scale[i] * delta
+    result = project_subspace_steering(
+        output, basis[0] if rank == 1 else basis, strength, scale, gain_delta=delta,
+        read_input=read if asymmetric else None,
+        read_basis=(directions[0] if rank == 1 else directions) if asymmetric else None, inplace=inplace,
+    )
+    assert (result is output) == inplace
+    torch.testing.assert_close(result[[1, 2, 4]], expected[[1, 2, 4]], atol=1e-5, rtol=1e-5)
+    assert torch.equal(result[[0, 3]].view(torch.int32), original[[0, 3]].view(torch.int32))
+    if not inplace:
+        assert torch.equal(output.view(torch.int32), original.view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype,bits,payload", [
+    (torch.float32, torch.int32, 0x7FC03456), (torch.bfloat16, torch.int16, 0x7FC1),
+    (torch.float16, torch.int16, 0x7E22),
+])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_asymmetric_fixed_shape_fallback(monkeypatch, dtype, bits, payload, inplace):
+    class CudaView(torch.Tensor):
+        is_cuda = True
+
+    x = torch.ones(3, 5, dtype=dtype).as_subclass(CudaView)
+    x[0].fill_(-0.0)
+    x[1].view(bits)[1] = payload
+    original = x.clone()
+    monkeypatch.setattr(torch, "nonzero", lambda *a, **kw: pytest.fail("dynamic row count"))
+    result = project_subspace_steering(
+        x, torch.eye(5)[:3], torch.tensor([0.25, 0.5, 1.0]), torch.tensor([[0.0], [-0.0], [0.5]]),
+        read_input=torch.ones(3, 2, dtype=dtype), read_basis=torch.full((3, 2), 2.0),
+        gain_delta=torch.ones(5), inplace=inplace,
+    )
+    assert torch.equal(result[:2].view(bits), original[:2].view(bits))
+    assert torch.equal(result[2], torch.tensor([0.75, 0, -1.5, 1.5, 1.5], dtype=dtype))
+    if not inplace:
+        assert torch.equal(x.view(bits), original.view(bits))
+
+
+def test_asymmetric_fake_and_fullgraph_preserve_dynamic_scales():
+    def project(x, h, b, u, strength, scales):
+        return project_subspace_steering(x, b, strength, scales, read_input=h, read_basis=u, inplace=True)
+
+    with FakeTensorMode():
+        x = torch.empty(4, 7)
+        for strength in (torch.empty(1), torch.empty(3)):
+            assert project(x, torch.empty(4, 5), torch.empty(3, 7), torch.empty(3, 5), strength, torch.empty(4, 1)) is x
+    compiled = torch.compile(project, backend="eager", fullgraph=True)
+    scales = torch.tensor([[0.0], [1.0]])
+    strength = torch.tensor([0.25, 0.5, 1.0])
+    for _ in range(2):
+        x = torch.ones(2, 4)
+        expected = x.clone()
+        expected[:, :3] -= scales * strength * 6
+        assert compiled(x, torch.ones(2, 6), torch.eye(4)[:3], torch.ones(3, 6), strength, scales) is x
+        torch.testing.assert_close(x, expected)
+        scales.copy_(1 - scales)
+        strength.mul_(2)
+    shared = torch.arange(18).float()
+    before = shared.clone()
+    with pytest.raises(ValueError, match="overlap"):
+        compiled(shared[:8].view(2, 4), shared[:12].view(2, 6), torch.eye(4)[:3], torch.ones(3, 6), strength, scales)
+    assert torch.equal(shared, before)
+
+
+def test_inplace_steering_rejects_aliased_operands():
+    basis = torch.eye(4)[:2].clone()
+    scales = torch.ones(2, 1, dtype=torch.float32)
+    gain = torch.zeros(4, dtype=torch.float32)
+    strength = torch.ones(2, dtype=torch.float32)
+    with pytest.raises(ValueError, match="overlap"):
+        project_subspace_steering(basis, basis, 1.0, scales, inplace=True)
+    with pytest.raises(ValueError, match="overlap"):
+        project_subspace_steering(gain.view(1, 4), basis, 1.0, scales[:1], gain_delta=gain, inplace=True)
+    with pytest.raises(ValueError, match="overlap"):
+        project_subspace_steering(strength.view(1, 2), torch.eye(2), strength, scales[:1], inplace=True)
+
+
+def test_vector_strength_applies_independent_direction_scales() -> None:
+    x = torch.tensor([[2.0, 4.0, 8.0], [1.0, 3.0, 9.0]], dtype=torch.float32)
+    basis = torch.eye(3, dtype=torch.float32)
+    strength = torch.tensor([0.25, 0.5, 1.5], dtype=torch.float32)
+    scales = torch.tensor([[0.5], [1.0]], dtype=torch.float32)
+    original = x.clone()
+    result = project_subspace_steering(x, basis, strength, scales)
+    expected = original - ((original @ basis.T) * (scales * strength)) @ basis
+    assert result is not x
+    assert torch.equal(x, original)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("gain", [None, torch.tensor([0.5, -0.25])])

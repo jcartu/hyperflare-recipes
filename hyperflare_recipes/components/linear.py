@@ -32,9 +32,8 @@ def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None,
-                       lora_hook=None, steering_hook=None):
-    """Bind local LoRA and steering updates before the caller's TP reduction."""
+                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
+    """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
@@ -45,16 +44,11 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
     if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
         raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
-    if (lora_hook is not None or steering_hook is not None) and isinstance(weight, (BlockFP8Weight, TensorFP8Weight)):
-        kind = "LoRA" if lora_hook is not None else "steering"
-        raise ValueError(f"{name}: {kind} requires an unquantized, grouped or blockscaled projection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
-                                       activation_mode=activation_mode, staging=staging, lora_hook=lora_hook,
-                                       steering_hook=steering_hook)
+                                       activation_mode=activation_mode, staging=staging)
     if isinstance(weight, torch.Tensor):
-        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias,
-                                     lora_hook=lora_hook, steering_hook=steering_hook)
+        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)
     if isinstance(weight, BlockFP8Weight):
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
@@ -62,15 +56,7 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,
-                               compute_sms=compute_sms, encoded=encoded, lora_hook=lora_hook, steering_hook=steering_hook)
-
-
-def _apply_projection_hooks(projection, source, output):
-    if projection.lora_hook is not None:
-        projection.lora_hook(source, output)
-    if projection.steering_hook is not None:
-        projection.steering_hook(source, output)
-    return output
+                               compute_sms=compute_sms, encoded=encoded)
 
 
 def _resolve_projection_output(
@@ -97,15 +83,12 @@ def _resolve_projection_output(
 class PreparedProjectionGroup:
     """Project one source into ordered output slices with compatible weights fused."""
 
-    def __init__(self, source, weight, output, *, session, name, workspace, activation_mode, staging,
-                 lora_hook=None, steering_hook=None):
+    def __init__(self, source, weight, output, *, session, name, workspace, activation_mode, staging):
         from .block_fp8 import BlockFP8Weight
         from .tensor_fp8 import TensorFP8Weight
 
         self.output = output
         self.widths = weight.widths
-        self.lora_hook = lora_hook
-        self.steering_hook = steering_hook
         self.projections, self.copies = [], []
         for index, (part, target) in enumerate(zip(weight.parts, output.split(weight.widths, dim=-1), strict=True)):
             destination = target
@@ -146,7 +129,7 @@ class PreparedProjectionGroup:
                         projection(source, output=target, weight=part)
                 else:
                     target.copy_(projection(source) if part is None else projection(source, weight=part))
-            return _apply_projection_hooks(self, source, output)
+            return output
         if output is not None and output is not self.output:
             raise ValueError("bound projection group output cannot be overridden")
         if parts is None:
@@ -159,7 +142,7 @@ class PreparedProjectionGroup:
                 value = projection(source, weight=part)
                 if destination is not None:
                     destination.copy_(value)
-        return _apply_projection_hooks(self, source, self.output)
+        return self.output
 
 
 class BatchedUnquantizedProjection:
@@ -224,8 +207,6 @@ class UnquantizedProjection:
     # class default keeps hand-built projections (tests, partial preparation)
     # on the b12x path.
     fused = False
-    lora_hook = None
-    steering_hook = None
 
     def __init__(
         self,
@@ -238,11 +219,7 @@ class UnquantizedProjection:
         bias: torch.Tensor | None = None,
         alpha: float = 1.0,
         plan_override=None,
-        lora_hook=None,
-        steering_hook=None,
     ) -> None:
-        self.lora_hook = lora_hook
-        self.steering_hook = steering_hook
         if any(t.dtype not in (torch.bfloat16, torch.float32) for t in (source, weight, output)):
             raise TypeError("unquantized projections require BF16 or FP32 operands")
         for tensor in (weight, bias):
@@ -360,7 +337,8 @@ class UnquantizedProjection:
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
-        elif self.fused:
+            return output
+        if self.fused:
             expected_source = (self.options["ROWS"], self.options["K"])
             if (source.shape != expected_source or source.dtype is not torch.bfloat16
                     or source.device != output.device or not source.is_contiguous()):
@@ -388,14 +366,13 @@ class UnquantizedProjection:
                     ).compiled
                     self._program = program
                 launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
-        else:
-            extra = {}
-            if getattr(self, "persistent_flags", None) is not None:
-                extra["flags"] = self.persistent_flags
-            if getattr(self, "alpha", 1.0) != 1.0:
-                extra["alpha"] = self.alpha
-            bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **extra)
-        return _apply_projection_hooks(self, source, output)
+            return output
+        extra = {}
+        if getattr(self, "persistent_flags", None) is not None:
+            extra["flags"] = self.persistent_flags
+        if getattr(self, "alpha", 1.0) != 1.0:
+            extra["alpha"] = self.alpha
+        return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **extra)
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
                  *, weight: torch.Tensor | None = None) -> torch.Tensor:
@@ -445,10 +422,6 @@ def _overridden(factory, query, payload):
 
 
 class QuantizedProjection:
-    lora_hook = None
-    steering_hook = None
-    hook_swiglu = False
-
     def __init__(
         self,
         source: torch.Tensor,
@@ -472,8 +445,6 @@ class QuantizedProjection:
         example_role=None,
         plan_override=None,
         strided_a: bool = False,
-        lora_hook=None,
-        steering_hook=None,
     ) -> None:
         from b12x.gemm.blockscaled import (
             MXFP8LinearWeight,
@@ -485,14 +456,6 @@ class QuantizedProjection:
 
         if examples is not None and (not isinstance(example_role, str) or not example_role):
             raise ValueError("shared projection declarations require an explicit operand role")
-        self.lora_hook = lora_hook
-        self.steering_hook = steering_hook
-        if lora_hook is not None or steering_hook is not None:
-            # An external quantizer may supply a placeholder rather than the unencoded activation.
-            if encoded is not None:
-                kind = "LoRA" if lora_hook is not None else "steering"
-                raise ValueError(f"{name}: {kind} requires the original projection input, not preencoded rows")
-            self.hook_swiglu = source_activation == "swiglu_bf16"
 
         # Address-dependent bias checks run before metadata-only forward compilation.
         _validate_bias(bias, out_features=weight.out_features, out_dtype=output.dtype, device=source.device)
@@ -769,8 +732,6 @@ class QuantizedProjection:
 
     def run_into(self, source: torch.Tensor, output: torch.Tensor, workspace: torch.Tensor,
                  *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
-        if prequantized and (self.lora_hook is not None or self.steering_hook is not None):
-            raise ValueError("prequantized=True cannot be used with LoRA or steering hooks")
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8
@@ -796,7 +757,7 @@ class QuantizedProjection:
                     raise ValueError("dense MXFP8 MMA scales must be contiguous in F8_128x4 layout")
             gemm.mxfp8_mm_bases(encoded_bases[0], encoded_bases[2],
                 w_values, w_scales, output, workspace, plan=self.plan)
-            return _apply_projection_hooks(self, source, output)
+            return output
         if encoded_bases is not None:
             raise ValueError("encoded_bases requires a prepared MXFP8 activation projection")
         if prequantized:
@@ -819,10 +780,7 @@ class QuantizedProjection:
                            **({} if activation_scale is None else {"activation_global_scale": activation_scale}))
         if self.bias is not None:
             output.add_(self.bias)
-        if self.hook_swiglu:
-            gate, up = source.chunk(2, dim=-1)
-            source = torch.nn.functional.silu(gate) * up
-        return _apply_projection_hooks(self, source, output)
+        return output
 
 
 _EXPANDED_BMM_WEIGHTS = {}
@@ -979,8 +937,7 @@ class ParallelProjections:
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         for projection in projections:
-            if (not isinstance(projection, QuantizedProjection) or projection.bias is not None
-                    or projection.lora_hook is not None or projection.steering_hook is not None):
+            if not isinstance(projection, QuantizedProjection) or projection.bias is not None:
                 return False
             values, _, gain, fp4 = _weight_parts(projection.weight)
             if values.dtype not in (torch.float8_e4m3fn, torch.uint8) or gain is not None or fp4:
@@ -991,9 +948,6 @@ class ParallelProjections:
                  workspace: ScratchArena):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
-        if (main.lora_hook is not None or auxiliary.lora_hook is not None
-                or main.steering_hook is not None or auxiliary.steering_hook is not None):
-            raise ValueError("parallel MX launches bypass local LoRA or steering hooks")
         self.projections = (main, auxiliary)
         self.arena = workspace
         self.values, self.scales, self.outputs, self.plans = [], [], [], []

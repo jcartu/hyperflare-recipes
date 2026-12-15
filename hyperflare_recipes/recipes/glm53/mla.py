@@ -19,14 +19,12 @@ from hyperflare_recipes.components.linear import (
     BatchedQuantizedProjection, BatchedUnquantizedProjection, QuantizedProjection, prepare_projection,
 )
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight, _workspace_bytes
-from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, _workspace_bytes
 from hyperflare_recipes.components.sparse_mla import PreparedLatentCacheWriter, PreparedSparseMLA
 from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA, Sm103SparseMLA
 from ignition.preparation.tuning import register_finalizer
 
 from .indexer import IndexMetadata, IndexScratch, IndexState, PreparedGlmIndexer
-from .steering import LayerSteering, project_attention_output, require_projection_scale
 
 
 @dataclass(frozen=True)
@@ -358,8 +356,6 @@ class QueryChain:
 
         if projection.bias is not None:
             raise ValueError("the query chain requires an unbiased query projection")
-        if getattr(projection, "lora_hook", None) is not None or getattr(projection, "steering_hook", None) is not None:
-            raise ValueError("the query chain bypasses local LoRA or steering hooks")
         self.projection, self.absorb, self.gather = projection, absorb, gather
         self.gather_on_main = gather is not None and not gather.single and gather.roce
         if isinstance(projection, QuantizedProjection):
@@ -535,12 +531,9 @@ class PreparedGlmMLA:
     Physical model pages contain 256 tokens, or four 64-record latent pages.
     """
 
-    _pre_o_proj_steering = None
-
     def __init__(self, module, weights, source, scratch: MLAScratch, state: MLAState,
                  metadata: IndexMetadata, *, mode, session, name, workspace, max_cache_pages=None, context=None,
-                 row_shard_rows=None, replicated_weights=None, runtime_weights=False,
-                 steering: LayerSteering | None = None, shard: TensorParallelShard | None = None):
+                 row_shard_rows=None, replicated_weights=None, runtime_weights=False):
         rows, heads = scratch.query.shape[:2]
         self.row_shard = row_shard_rows is not None
         self.runtime_weights = bool(runtime_weights) if self.row_shard else False
@@ -580,8 +573,6 @@ class PreparedGlmMLA:
         else:
             self.row_shard_slice = rows
         rs_s = self.row_shard_slice
-        self._pre_o_proj_steering = None if steering is None else steering.projection_hook(
-            shard, row_shard=self.row_shard, expected_width=heads * module.v_head_dim)
         for key, input, output in (
             ("qkv_a_proj", source, scratch.projected_input),
             ("q_b_proj", scratch.query_residual[:rs_s], scratch.query[:rs_s].view(rs_s, -1)),
@@ -596,9 +587,7 @@ class PreparedGlmMLA:
             self.projections[key] = prepare_projection(input, proj_weight, output,
                 session=session, name=f"{name}.{key}", workspace=workspace, activation_mode=proj_activation_mode,
                 # Grouped packed qkv_a_proj writes into strided columns of projected_input; scratch.output is dead here.
-                staging=scratch.output if key == "qkv_a_proj" else None,
-                steering_hook=(self._pre_o_proj_steering
-                               if key == "o_proj" and not isinstance(proj_weight, BlockFP8Weight) else None))
+                staging=scratch.output if key == "qkv_a_proj" else None)
         if isinstance(active_weights["kv_b_proj"], torch.Tensor):
             values = active_weights["kv_b_proj"].view(heads, 512, 512)
             self.absorb_weights, self.expand_weights = values[:, :256], values[:, 256:]
@@ -667,12 +656,10 @@ class PreparedGlmMLA:
                 parallel_plans = cg_plans
                 if self.indexer.pool_gather is not None:
                     parallel_plans = (*parallel_plans, self.indexer.pool_gather.gather.plan)
-                q_b = self.projections["q_b_proj"]
-                if getattr(q_b, "lora_hook", None) is None and getattr(q_b, "steering_hook", None) is None:
-                    self.query_chain = QueryChain(
-                        q_b, self.query_absorption,
-                        scratch.query_residual[:rs_s], scratch.query[:rs_s], scratch.absorbed_query[:rs_s],
-                        session=session, workspace=workspace, parallel_plans=parallel_plans)
+                self.query_chain = QueryChain(
+                    self.projections["q_b_proj"], self.query_absorption,
+                    scratch.query_residual[:rs_s], scratch.query[:rs_s], scratch.absorbed_query[:rs_s],
+                    session=session, workspace=workspace, parallel_plans=parallel_plans)
                 self.select_chain = SelectShardChain(
                     self.indexer, workspace=workspace, parallel_plans=cg_plans)
             self.attention = PreparedSparseMLA(scratch.absorbed_query[:rs_s], scratch.slab.view(-1, 64, 528),
@@ -696,10 +683,8 @@ class PreparedGlmMLA:
             self.attention = attend(scratch.absorbed_query, state.cache, scratch.index.physical,
                 scratch.visible, scratch.index.selected_lengths, scratch.attended, caps=caps,
                 session=session, name=f"{name}.attention", workspace=workspace)
-            q_b = self.projections["q_b_proj"]
-            if (mode != "prefill" and workspace.overlap
-                    and getattr(q_b, "lora_hook", None) is None and getattr(q_b, "steering_hook", None) is None):
-                self.query_chain = QueryChain(q_b, self.query_absorption,
+            if mode != "prefill" and workspace.overlap:
+                self.query_chain = QueryChain(self.projections["q_b_proj"], self.query_absorption,
                     scratch.query_residual, scratch.query, scratch.absorbed_query, session=session,
                     workspace=workspace, parallel_plans=self.indexer.scratch_plans)
             return
@@ -759,11 +744,9 @@ class PreparedGlmMLA:
             combine = PreparedLseReduceScatter(partial, lse, attended, runtime=context.heads,
                 session=session, coordinator=context.coordinator, name=f"{name}.combine{start}", **remote)
             self.slices.append((start, end, absorb, gather, attention, combine, expand))
-        q_b = self.projections["q_b_proj"]
-        if (len(self.slices) == 1 and workspace.overlap
-                and getattr(q_b, "lora_hook", None) is None and getattr(q_b, "steering_hook", None) is None):
+        if len(self.slices) == 1 and workspace.overlap:
             start, end, absorb, gather = self.slices[0][:4]
-            self.query_chain = QueryChain(q_b, absorb, scratch.query_residual,
+            self.query_chain = QueryChain(self.projections["q_b_proj"], absorb, scratch.query_residual,
                 scratch.query, scratch.absorbed_query[:end - start], gather, scratch.gathered[:end - start],
                 session=session, workspace=workspace, parallel_plans=self.indexer.scratch_plans)
 
@@ -833,17 +816,16 @@ class PreparedGlmMLA:
     def _release_runtime_templates(self):
         self.absorb_weights = self.expand_weights = None
 
-    def __call__(self, source, metadata, *, token_scale=None):
-        output, _ = self.forward(source, metadata, token_scale=token_scale)
+    def __call__(self, source, metadata):
+        output, _ = self.forward(source, metadata)
         return output
 
-    def forward(self, source, metadata, *, token_scale=None):
+    def forward(self, source, metadata):
         # A prefill forward allocates records only for a gather that packs them: its selected ring windows.
         gather = self.context_gather
         s = MLAScratch.allocate(source.shape[0], self.heads, self.blocks, self.mode, self.device,
             context_ranks=self.context_ranks, remote=self.remote,
             gather_context=gather is not None and gather.uses_records, empty=True)
-        require_projection_scale(self._pre_o_proj_steering, token_scale)
         p = self.projections
         projected = p["qkv_a_proj"](source)
         s.projected_input.copy_(projected)
@@ -897,8 +879,7 @@ class PreparedGlmMLA:
                 attended = combine(partial, lse)
                 expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
                 s.expanded[start:end].copy_(expanded)
-        output = project_attention_output(p["o_proj"], s.expanded.view(source.shape[0], -1),
-                                          self._pre_o_proj_steering, token_scale)
+        output = p["o_proj"](s.expanded.view(source.shape[0], -1))
         return output, replace(s, output=output)
 
 
@@ -1016,7 +997,7 @@ class PreparedGlmMLA:
         return self.indexer.select_shard(idx_query_sh, weight_in_sh, positions_sh, global_index_cache, metadata=metadata)
 
     def _attend_prepared_slice(self, absorbed_s, physical_s, selected_lengths_s, positions_s, cache, *,
-                               weights=None, attach_o=None, token_scale=None):
+                               weights=None, attach_o=None):
         rows = absorbed_s.shape[0]
         visible = (positions_s + 1).clamp_min(0).to(torch.int32)
         if (isinstance(self.value_expansion, BatchedUnquantizedProjection)
@@ -1031,32 +1012,28 @@ class PreparedGlmMLA:
         if attach_o is not None:
             weights = attach_o(expanded)
         o_w = None if weights is None else weights.o_proj
-        output = project_attention_output(self.projections["o_proj"], expanded.reshape(rows, -1),
-                                          self._pre_o_proj_steering, token_scale, weight=o_w)
-        return output, weights
+        return self.projections["o_proj"](expanded.reshape(rows, -1), weight=o_w), weights
 
-    def attend_prepared_shard(self, absorbed_sh, physical, selected_lengths, positions_sh, slab, *,
-                              weights=None, token_scale=None):
+    def attend_prepared_shard(self, absorbed_sh, physical, selected_lengths, positions_sh, slab, *, weights=None):
         """Run 64-head sparse MLA, value expansion, and output projection on owned rows."""
         rows = absorbed_sh.shape[0]
         step = self.row_shard_slice
         cache = slab.view(-1, 64, 528)
         if rows == step:
             out, _ = self._attend_prepared_slice(
-                absorbed_sh, physical, selected_lengths, positions_sh, cache, weights=weights, token_scale=token_scale)
+                absorbed_sh, physical, selected_lengths, positions_sh, cache, weights=weights)
             return out
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=absorbed_sh.device)
         for start in range(0, rows, step):
             end = start + step
             out_s, _ = self._attend_prepared_slice(
                 absorbed_sh[start:end], physical[start:end], selected_lengths[start:end],
-                positions_sh[start:end], cache, weights=weights,
-                token_scale=None if token_scale is None else token_scale[start:end])
+                positions_sh[start:end], cache, weights=weights)
             output[start:end].copy_(out_s)
         return output
 
     def attend_selected_shard(self, query_res_sh, physical, selected_lengths, positions_sh, slab, *,
-                              weights=None, attach_o=None, token_scale=None):
+                              weights=None, attach_o=None):
         """Run 64-head sparse MLA and output projection using pre-selected top-k positions."""
         rows = query_res_sh.shape[0]
         step = self.row_shard_slice
@@ -1065,7 +1042,7 @@ class PreparedGlmMLA:
             absorbed = self._prepare_query_slice(query_res_sh, weights=weights)
             out, _ = self._attend_prepared_slice(
                 absorbed, physical, selected_lengths, positions_sh, cache,
-                weights=weights, attach_o=attach_o, token_scale=token_scale)
+                weights=weights, attach_o=attach_o)
             return out
         # Fused per-slice execution avoids materializing full-shard query/absorbed/attended/expanded.
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=query_res_sh.device)
@@ -1075,7 +1052,6 @@ class PreparedGlmMLA:
             out_s, weights = self._attend_prepared_slice(
                 absorbed_s, physical[start:end], selected_lengths[start:end],
                 positions_sh[start:end], cache, weights=weights,
-                attach_o=attach_o if start == 0 else None,
-                token_scale=None if token_scale is None else token_scale[start:end])
+                attach_o=attach_o if start == 0 else None)
             output[start:end].copy_(out_s)
         return output

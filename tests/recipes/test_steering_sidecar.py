@@ -212,7 +212,10 @@ def test_deepseek41_sidecar_validation_layer_scale_guard_and_partial_sum_lineari
     attn_out = torch.randn((4, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
     scales = torch.tensor([-0.0, 0.0, 0.5, 1.0], dtype=torch.float32)
     ts = gather_token_steering_scale(scales, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+    original_attn = attn_out.clone()
     steered_attn = ds_steer_attention(attn_out, layer, ts)
+    assert steered_attn is not attn_out
+    assert torch.equal(attn_out.view(torch.uint16), original_attn.view(torch.uint16))
     assert torch.equal(steered_attn[0].view(torch.uint16), attn_out[0].view(torch.uint16))
     assert torch.equal(steered_attn[1].view(torch.uint16), attn_out[1].view(torch.uint16))
     assert not torch.equal(steered_attn[3].view(torch.uint16), attn_out[3].view(torch.uint16))
@@ -473,7 +476,10 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
 
     g = torch.Generator().manual_seed(99)
     replicated_out = torch.randn((6, QW_HIDDEN), generator=g, dtype=torch.bfloat16)
+    original_out = replicated_out.clone()
     out = qw_steer_attention(replicated_out, layer, ts)
+    assert out is not replicated_out
+    assert torch.equal(replicated_out.view(torch.uint16), original_out.view(torch.uint16))
     for r in (0, 2, 3, 5):
         assert torch.equal(out[r].view(torch.uint16), replicated_out[r].view(torch.uint16))
 
@@ -790,6 +796,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "scale_row_stride": "i32",
+        "strength_stride": "i32",
     }
     for hidden, rank, has_strength, has_gain, tensor_strength in (
         (5120, 1, True, True, True),
@@ -800,6 +807,8 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         (2560, 2, True, False, False),
         (4096, 1, True, False, False),
         (4096, 2, True, False, False),
+        (4096, 3, True, False, False),
+        (4096, 3, True, False, True),
     ):
         src = ASTSource(
             fn=_project_subspace_steering_kernel,
@@ -833,6 +842,8 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         (5120, 1, 1.35, False),
         (5120, 1, 0.0, True),
         (2560, 2, 1.35, False),
+        (4096, 3, 1.35, False),
+        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False),
     ):
         # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
         backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)
