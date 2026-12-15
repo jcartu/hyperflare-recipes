@@ -8,7 +8,7 @@ import torch
 
 from ignition.preparation.persistent import persistent_empty
 
-from hyperflare_recipes.components.collectives import PreparedAllGather, SerialGather
+from hyperflare_recipes.components.collectives import PreparedAllGather
 from .linear import QuantizedProjection, UnquantizedProjection
 
 
@@ -112,10 +112,7 @@ class PreparedVocabularyProjection:
             raise ValueError("vocabulary shards must cover every output token")
         self.gather_rows = min(rows, output.shape[0])
         self.gather_columns = columns
-        if isinstance(runtime, SerialGather):
-            max_rows = runtime.rows_per_call(local_output)
-        else:
-            max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
+        max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
         if max_rows is None or self.gather_rows <= max_rows:
             self.gather_chunk = self.gather_rows
             self.gather_remainder = 0

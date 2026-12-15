@@ -29,7 +29,6 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
-    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
@@ -64,37 +63,12 @@ def _costs(state_row_bytes, graph_bytes, *, ranks, speculating):
 
 
 @dataclass(frozen=True)
-class _Glm53ScaleCompressionParameters(ExpertScaleCompressionParameters):
-    """Keep expanded scales by default at TP4 and above unless an SM121 GPU is selected.
-
-    Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks, about
-    4.9 GB per rank at TP4. On SM121 (GB10), inline CSF scales avoid that footprint and speed up
-    decode at concurrency 8 and above, trading about 1 ms per step at 1x4/2x4 and 1-2% of prefill
-    throughput. SM120 and SM103 have no equivalent measurement, so their implicit default stays
-    expanded at TP4; an explicit ``--expert-scale-compression csf`` still selects inline scales.
-    """
-
-    def effective_encoding(self, context: ParameterContext) -> str | None:
-        if (
-            self.is_implicit_default(context)
-            and context.world_size is not None
-            and context.world_size >= 4
-            and not any(gpu.capability == (12, 1) for gpu in context.gpus)
-        ):
-            return None
-        return super().effective_encoding(context)
-
-
-@dataclass(frozen=True)
 class Glm53Parameters(RecipeParameters):
     """Preparation parameters for GLM-5.3 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = _Glm53ScaleCompressionParameters(
-        encoding="csf", implicit_default=True,
-    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4",),
         draft_head_help_extra="adds ~340 MiB / world_size per rank on MXFP8-head checkpoints (~170 MiB/rank at TP2)",
@@ -179,13 +153,6 @@ class Glm53Parameters(RecipeParameters):
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
 
-    def expand_expert_scales(self, context: ParameterContext) -> bool:
-        """Shared slabs and native storage require expanded scales at load time."""
-        return (
-            self.tiered_moe_offload.uses_shared_extents
-            or self.expert_scale_compression.effective_encoding(replace(context, root=self)) is None
-        )
-
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         if self.vocabulary_parallel_sampling:
@@ -196,11 +163,6 @@ class Glm53Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None:
-            if self.tiered_moe_offload.uses_shared_extents or any(
-                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
-            ):
-                raise UsageError("--expert-scale-compression csf requires resident SM120/121 experts")
         if self.draft_projection_quantization is not None:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
@@ -238,8 +200,11 @@ class Glm53Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        # The base estimate divides the BF16 token embedding across ranks, matching its exact column shards.
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+            embedding_bytes = _VOCAB_SIZE * _HIDDEN_SIZE * 2
+            weights_bytes += embedding_bytes - embedding_bytes // context.world_size
         if (
             self.draft_quantization.draft_head_quantization == "nvfp4"
             and self.speculation is not None
@@ -324,8 +289,6 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
-    scales = plan.parameters.expert_scale_compression.for_preparation(plan.parameter_context)
-    prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], expert_scale_compression=scales)
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -333,7 +296,14 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         # SM103 runs routed experts through trtllm-gen with NVFP4 activations at every size.
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
-        expand_expert_scales=plan.parameters.expand_expert_scales(plan.parameter_context),
+        # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
+        # 4.9 GB per rank at TP4 and 9.7 GB at TP2. On SM121 (GB10), keeping inline CSF scales avoids
+        # the 4.9 GB footprint and speeds up higher-concurrency decode (C>=8), trading ~1 ms at 1x4/2x4
+        # and ~1-2% prefill throughput.
+        expand_expert_scales=(
+            (plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus))
+            or plan.parameters.tiered_moe_offload.uses_shared_extents
+        ),
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
@@ -373,7 +343,6 @@ RECIPE = Recipe(
             stored_bytes=177_421_592_008,
             # Language model, draft layer, output head, and replicated vision tower.
             device_bytes=177_421_592_008,
-            scale_compressed_device_bytes={"csf": 177_421_592_008},
             # Decoder layer 45, the MTP module.
             draft_bytes=4_301_658_112,
         ),
@@ -381,8 +350,6 @@ RECIPE = Recipe(
             alias="glm-5.3-flash-nvfp4", repository="local-inference-lab/GLM-5.3-Flash-NVFP4",
             revision="378ca54585c46542bad1f3cb3ed0d73ae51cdb62", architecture="Glm5NextForConditionalGeneration",
             stored_bytes=198_042_331_512, device_bytes=198_042_331_512,
-            # Do not budget a fixed saving for data-dependent online compression.
-            scale_compressed_device_bytes={"csf": 198_042_331_512},
             draft_bytes=7_843_920_512,
             # The draft layer proposes with an NVFP4 copy of the BF16 vocabulary head, made at load: for the
             # 154,880 x 4096 head, 4-bit values, one E4M3 scale per 16 values with each TP4 shard's rows padded

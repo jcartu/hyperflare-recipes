@@ -63,13 +63,13 @@ class Kimi31Parameters(Kimi3Parameters):
     )
 
     draft_kv_dtype: str | None = param(
-        None, flag="--draft-kv-dtype", choices=("fp8", "bf16"), default_label="fp8",
+        None, flag="--draft-kv-dtype", choices=("fp8", "bf16"), default_label="bf16",
         group="advanced options", scope=ParameterScope.DEPLOYMENT, requires_speculation=True,
         help="store accepted full-context MLA draft records in unit-scale E4M3 or BF16",
     )
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
-        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype == "bf16":
+        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype != "fp8":
             # Each continuation also saves a partial copy of every paged plane.
             costs = replace(costs, page_bytes=costs.page_bytes + _DRAFT_PAGE_BYTES,
                             state_row_bytes=costs.state_row_bytes + _DRAFT_PAGE_BYTES)

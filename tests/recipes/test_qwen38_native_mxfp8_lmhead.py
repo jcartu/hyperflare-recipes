@@ -541,7 +541,7 @@ def test_mtp_weights_load_accepts_mxfp8_without_nvfp4_conversion_and_rejects_bad
     # Need small split widths matching the fake q/k/v tensors in _FakeModule.
     tiny_geom = replace(mini_geometry, num_attention_heads=1, num_key_value_heads=1, head_dim=8)
     manifest = SimpleNamespace(geometry=tiny_geom, tensors={})
-    emb = torch.zeros((256, 64), dtype=torch.bfloat16)
+    emb = torch.zeros((256, 128), dtype=torch.bfloat16)
     shard = TensorParallelShard(0, 2)
 
     mxfp8_head = _fake_mxfp8_weight(128, 128, device=device)
@@ -692,13 +692,17 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
         base_q38 = RECIPE.weights_bytes(csf_base, world_size)
         assert default_q38 < base_q38
         router_pad_q38 = QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
-        assert default_q38 == -(-expected_device // world_size) + router_pad_q38
-        native_params = replace(
+        expected_q38_default = -(-(expected_device + csf_inspected.expansion_bytes) // world_size) + router_pad_q38
+        assert default_q38 == expected_q38_default
+
+        csf_params = replace(
             RECIPE.parameters,
-            expert_scale_compression=replace(RECIPE.parameters.expert_scale_compression, encoding=None),
+            expert_scale_compression=replace(RECIPE.parameters.expert_scale_compression, encoding="csf"),
         )
-        native = RECIPE.weights_bytes(csf_inspected, world_size, native_params)
-        assert native == -(-(expected_device + csf_inspected.expansion_bytes) // world_size) + router_pad_q38
+        csf_q38 = RECIPE.weights_bytes(csf_inspected, world_size, csf_params)
+        base_csf_q38 = RECIPE.weights_bytes(csf_base, world_size, csf_params)
+        assert csf_q38 < base_csf_q38
+        assert csf_q38 == -(-(expected_device) // world_size) + router_pad_q38
 
         # --online-mxfp8 --online-mxfp8-scope all must not double-subtract lm_head savings
         # when checkpoint.mxfp8_lm_head is already True.
@@ -725,11 +729,12 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
         default_q4 = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size)
         base_q4 = QWEN4_35B_RECIPE.weights_bytes(base, world_size)
         assert default_q4 < base_q4
-        native_q4_params = replace(
+        csf_q4_params = replace(
             QWEN4_35B_RECIPE.parameters,
-            expert_scale_compression=replace(QWEN4_35B_RECIPE.parameters.expert_scale_compression, encoding=None),
+            expert_scale_compression=replace(QWEN4_35B_RECIPE.parameters.expert_scale_compression, encoding="csf"),
         )
-        assert default_q4 < QWEN4_35B_RECIPE.weights_bytes(inspected, world_size, native_q4_params)
+        csf_q4 = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size, csf_q4_params)
+        assert csf_q4 < default_q4
 
 
 @pytest.mark.parametrize("draft_head_quant", ["nvfp4", "mxfp8"])

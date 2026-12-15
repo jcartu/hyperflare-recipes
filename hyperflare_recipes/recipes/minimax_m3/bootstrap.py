@@ -353,7 +353,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             "headers": headers, "world_size": shard.world_size,
             "draft": None if weights.config.draft is None else weights.config.draft.text,
             "vision": weights.config.vision if config.vision else None,
-            "expert_scale_compression": config.expert_scale_compression,
             "contract": "minimax-m3.paged-text.v1"}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(compile_workers=config.compile_workers, native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
             tuning_replica=config.tuning_replica, device=device, checkpoint=identity,

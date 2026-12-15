@@ -26,10 +26,6 @@
   on 31B TP1), keeping paged KV storage global-only. `--packed-prefill` and
   `--mixed-prefill` are rejected with circular sliding-window KV;
   `--native-dense-activations` remains available.
-  `gemma-4-26b-a4b-nvfp4` defaults to `--expert-scale-compression csf`
-  (lossless routed-expert scale compression on SM120/SM121); the implicit
-  default keeps native scales on SM103, where explicit `csf` is rejected, and
-  `native` keeps them everywhere.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

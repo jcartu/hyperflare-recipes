@@ -12,7 +12,7 @@ import torch
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.sm103 import is_sm103
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, retained_storage_context
+from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros, allocated_tensor_bytes
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -206,8 +206,7 @@ class ModelWeights:
     draft: DraftWeights | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1),
-             progress=None, draft_checkpoint=None, expert_scale_compression=None):
+    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
@@ -215,8 +214,7 @@ class ModelWeights:
         prefix = config.text_prefix
         v0, v1, local_vocab = config.vocabulary_partition(shard)
         before = allocated_tensor_bytes(device)
-        with Gemma4WeightLoader(manifest, device, config=config, shard=shard, progress=progress,
-                                expert_scale_compression=expert_scale_compression) as loader:
+        with Gemma4WeightLoader(manifest, device, config=config, shard=shard, progress=progress) as loader:
             embedding, norm = loader.load_tensors((f"{prefix}.embed_tokens.weight", f"{prefix}.norm.weight"))
             if embedding.dtype != torch.bfloat16 or embedding.shape != (config.vocabulary, config.hidden):
                 raise ValueError("Gemma 4 requires a BF16 embedding matching the configured vocabulary and hidden_size")
@@ -252,11 +250,8 @@ class ModelWeights:
 
 
 class Gemma4WeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, config: ModelConfig, shard: TensorParallelShard, progress=None,
-                 expert_scale_compression=None):
+    def __init__(self, manifest, device, *, config: ModelConfig, shard: TensorParallelShard, progress=None):
         self.config = config
-        self.expert_scale_compression = expert_scale_compression
-        self.scale_scratch = None
         self.shard = shard
         self.quantization = config.quantization
         prefixes = [config.text_prefix + "."]
@@ -576,19 +571,8 @@ class Gemma4WeightLoader(DirectWeightLoader):
                 if has_input_scales
                 else None
             )
-            # All routed layers have the same geometry and execute serially. The swizzled
-            # scale grids pad rows to 128 and groups of 16 columns to multiples of four.
-            if self.expert_scale_compression and self.scale_scratch is None:
-                with retained_storage_context():
-                    self.scale_scratch = tuple(
-                        torch.empty((experts, -(-rows // 128) * 128, -(-cols // 64) * 4),
-                                    dtype=torch.float8_e4m3fn, device=self.device)
-                        for rows, cols in ((2 * local_inter, hidden), (hidden, local_inter))
-                    )
             return self.load_fp4_experts(
                 prefixes,
-                scale_compression=self.expert_scale_compression,
-                scale_scratch=self.scale_scratch,
                 hidden_size=hidden,
                 intermediate_size=inter,
                 intermediate_range=(r0, r1),

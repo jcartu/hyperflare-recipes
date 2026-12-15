@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 
-from hyperflare_recipes.components.analytical_rope import cos_sin, inverse_frequencies
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.dflash2_geometry import conv_channels, conv_geometry
@@ -51,7 +50,9 @@ def _norm(weight, eps):
 
 
 def _inverse(geometry, device):
-    return persistent_copy(inverse_frequencies(geometry.rotary_dim, geometry.theta, device))
+    return persistent_copy(1.0 / geometry.theta ** (
+        torch.arange(0, geometry.rotary_dim, 2, dtype=torch.float32, device=device) / geometry.rotary_dim
+    ))
 
 
 def _rotary(values, positions, inverse):
@@ -60,7 +61,11 @@ def _rotary(values, positions, inverse):
     The draft has one rotary axis. Per-axis positions carry the temporal position
     in their first column, which is the position the draft rotates at.
     """
-    cos, sin = cos_sin(positions, inverse, dtype=values.dtype)
+    if positions.ndim == 2:
+        positions = positions[:, 0]
+    frequencies = positions.clamp_min(0).float()[:, None] * inverse[None]
+    angles = torch.cat((frequencies, frequencies), -1)
+    cos, sin = angles.cos().to(values.dtype), angles.sin().to(values.dtype)
     return values * cos[:, None] + rotate_half(values) * sin[:, None]
 
 

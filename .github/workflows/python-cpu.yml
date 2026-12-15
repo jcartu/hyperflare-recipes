@@ -212,14 +212,13 @@ jobs:
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py
-      - name: Run CPU expert scale storage and KV layout contracts
+      - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
-            tests/recipes/test_bt5_csf_default_sm120.py \
-            tests/recipes/test_bt5_kv_diet.py
+            tests/recipes/test_kimi31_draft_kv_dtype.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

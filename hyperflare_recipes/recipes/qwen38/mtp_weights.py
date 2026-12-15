@@ -178,12 +178,11 @@ class MTPWeights:
             raise ValueError("MTP weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
         g = manifest.geometry
-        local_hidden = g.hidden_size // shard.world_size
         if (not isinstance(embedding_weight, torch.Tensor)
-                or embedding_weight.shape != (g.vocab_size, local_hidden)
+                or embedding_weight.shape != (g.vocab_size, g.hidden_size)
                 or embedding_weight.dtype != torch.bfloat16
                 or embedding_weight.device != device or not embedding_weight.is_contiguous()):
-            raise ValueError(f"shared MTP embedding must be contiguous BF16 [{g.vocab_size},{local_hidden}] on {device}")
+            raise ValueError(f"shared MTP embedding must be contiguous BF16 [{g.vocab_size},{g.hidden_size}] on {device}")
         local_vocab = g.vocab_size // shard.world_size
         if isinstance(lm_head_weight, torch.Tensor):
             if (lm_head_weight.shape != (local_vocab, g.hidden_size)

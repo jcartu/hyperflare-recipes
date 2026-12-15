@@ -140,9 +140,7 @@ class Qwen38Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
-        encoding="csf", implicit_default=True,
-    )
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         requires_speculation=True,
         default_scope="draft",
@@ -232,7 +230,7 @@ class Qwen38Parameters(RecipeParameters):
                 f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
                 f"max_position_embeddings {draft_limit:,}"
             )
-        if self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None:
+        if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
             if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
@@ -291,7 +289,7 @@ class Qwen38Parameters(RecipeParameters):
         checkpoint = context.checkpoint
         g = _geometry_for_context(context)
         if (
-            self.expert_scale_compression.effective_encoding(replace(context, root=self)) is not None
+            self.expert_scale_compression.encoding is not None
             and self.tiered_moe_offload.enabled
             and (self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export")
             and context.world_size
@@ -346,15 +344,6 @@ class Qwen38Parameters(RecipeParameters):
             and min(gpu.total_bytes for gpu in context.gpus) <= (36 << 30)
         ):
             headroom_bytes = min(headroom_bytes, 384 << 20)
-        # Recipe.weights_bytes has no GPU context. Reserve the native scale delta outside SM120/121.
-        scales = self.expert_scale_compression
-        if (scales.encoding and scales.is_implicit_default(context) and context.world_size
-                and context.checkpoint is not None
-                and not self.tiered_moe_offload.uses_shared_extents
-                and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus)):
-            checkpoint = context.checkpoint
-            compressed = checkpoint.scale_compressed_device_bytes.get(scales.encoding, checkpoint.device_bytes)
-            headroom_bytes += -(-(checkpoint.device_bytes - compressed) // context.world_size)
         return super().adjust_headroom_bytes(headroom_bytes, context)
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
@@ -402,8 +391,6 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
-    scales = plan.parameters.expert_scale_compression.for_preparation(plan.parameter_context)
-    prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], expert_scale_compression=scales)
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,

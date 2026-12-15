@@ -14,10 +14,8 @@ reasoning effort is `max`.
 | Alias | Repository | Stored / Device | Target & draft arithmetic |
 | --- | --- | ---: | --- |
 | `glm-5.3-flash` | `nvidia/GLM-5.3-Flash-FP4-Local` | 165.2 / 165.2 GiB | MXFP8 KDA Q/K/V, dense MLPs, and vocab head (shared by draft); block-FP8 (FP32 scales) MLA and shared experts; BF16 recurrent gates/indexer/MLA absorption; CSF NVFP4 target experts run A16 decode + A4 prefill (`B12X_W4A16_A4_PREFILL=1`; SM103 uses A4 at all sizes), draft experts run A16. |
-| `glm-5.3-flash-nvfp4` | `local-inference-lab/GLM-5.3-Flash-NVFP4` | 184.4 / 184.4 GiB | BF16 text/vision projections and target vocab head; plain calibrated NVFP4 target experts run A16 decode + A4 prefill with inline CSF scales and A4 at every batch size with expanded scales (see `--expert-scale-compression`); MXFP8 draft experts run A8 (rejected on SM103 unless `--no-mtp`); load-time NVFP4 copy of vocab head for draft proposals (+`~85 MiB`/rank at TP4). |
+| `glm-5.3-flash-nvfp4` | `local-inference-lab/GLM-5.3-Flash-NVFP4` | 184.4 / 184.4 GiB | BF16 text/vision projections and target vocab head; plain calibrated NVFP4 target experts run A4 at every batch size; MXFP8 draft experts run A8 (rejected on SM103 unless `--no-mtp`); load-time NVFP4 copy of vocab head for draft proposals (+`~85 MiB`/rank at TP4). |
 
-- **Token embedding:** Each rank loads `4,096 / TP` hidden columns of the BF16
-  token embedding shared by target and draft and gathers columns after lookup.
 - **Canonical template for `glm-5.3-flash-nvfp4`:** Replaces the checkpoint's
   bundled copy (which renders literal `None` for tool-only null-content
   messages) with
@@ -27,22 +25,14 @@ reasoning effort is `max`.
   chat_template.jinja --revision 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
   --cache-dir <hub_cache>`).
 - **Qualification (`glm-5.3-flash-nvfp4`):** Qualified at TP4 on four SM120 GPUs
-  with expanded scales and A4 experts only (text first-token logprobs within vLLM
-  run-to-run spread; GIF/JPEG color answers are less reliable than vLLM). TP1,
-  TP2, SM103, SM121, and A16 decode with inline CSF scales remain open in
-  [docs/TODO.txt](../TODO.txt).
+  only (text first-token logprobs within vLLM run-to-run spread; GIF/JPEG color
+  answers are less reliable than vLLM). TP1, TP2, SM103, and SM121 remain open
+  in [docs/TODO.txt](../TODO.txt).
 
 ## Recipe-specific flags (`Glm53Parameters`)
 
 - `--enable-offload` (`--offload-only`, `--offload-predictor`): unified
   fixed-residency + 3-tier MoE offload export on SM120/SM121.
-- `--expert-scale-compression csf|native`: defaults to `csf`, which keeps
-  routed-expert scales inline in CSF form with one shared expansion workspace
-  on resident SM120 TP1/TP2 and on SM121 at every size, and compresses plain
-  NVFP4 scales at load. The implicit default expands native scales (about
-  4.9 GB per rank at TP4) on SM103, on SM120 TP4, and with shared offload
-  extents. Explicit `csf` keeps inline scales on SM120 TP4 and is rejected on
-  SM103 and with shared offload extents; `native` always expands.
 - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill and
   optional sequence-parallel KDA/MLA attention (`--row-shard-attention` requires
   `--row-shard-prefill`).

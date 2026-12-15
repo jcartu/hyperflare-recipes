@@ -206,11 +206,6 @@ def excluded_weight_components(*, language_model_only: bool = False) -> tuple[st
     return ("mtp", "ple_tables", "vision") if language_model_only else ("mtp", "ple_tables")
 
 
-def embedding_extent(shard: TensorParallelShard, geometry: QwenGeometry):
-    """Target and draft consume the same checkpoint columns on each rank."""
-    return slice(None), slice(*shard.partition(geometry.hidden_size, alignment=64))
-
-
 class QwenWeightLoader(DirectWeightLoader):
     """Direct checkpoint transfers and explicit, bounded b12x weight preparation.
 

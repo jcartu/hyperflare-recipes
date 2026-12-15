@@ -35,14 +35,9 @@
     reads for identical context windows. Verify record order and byte equality
     as live counts change across graph replays before choosing a transport.
 
-[ ] Qualify default inline CSF scales on glm-5.3-flash-nvfp4 (A16 decode with
-    A4 prefill) through export and native flare run on resident SM120 TP1/TP2
-    and SM121, comparing first-token logprobs against the expanded-scale A4
-    core. Measure SM120 TP4 inline CSF against expanded scales before changing
-    the SM120 TP4 implicit default from expanded scales.
-
-[ ] Measure Kimi K3.1 Pro DSpark acceptance with unit-scale E4M3 full-context
-    draft history against --draft-kv-dtype bf16 on a TP16 export.
+[ ] Measure Kimi K3.1 Pro DSpark numerical parity and acceptance with opt-in
+    unit-scale E4M3 full-context draft history against the BF16 default on a
+    TP16 export before changing the default draft history precision.
 
 [ ] Validate GLM TP4/TP8 A16 expert preparation through export and native replay.
     Verify DirectWeightLoader.load_nvfp4_experts keeps only final scale layouts

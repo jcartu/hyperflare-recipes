@@ -481,8 +481,7 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
     for recipe, geom in ((RECIPE, QWEN38_GEOMETRY), (QWEN4_35B_RECIPE, QWEN4_35B_GEOMETRY)):
         ctx = ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], world_size=1)
         router_pad_bytes = geom.num_hidden_layers * 15 * geom.hidden_size * 2
-        plain = replace(recipe.parameters, expert_scale_compression=replace(
-            recipe.parameters.expert_scale_compression, encoding=None))
+        plain = recipe.parameters
         assert plain.adjust_weights_bytes(base_bytes, ctx) == base_bytes + router_pad_bytes
 
         default_enabled = replace(

@@ -19,7 +19,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllReduceRMSNorm,
     PreparedGatherShards,
 )
-from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -217,7 +217,7 @@ class PreparedMTP:
 
     def __init__(self, weights, state, metadata, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, cache_only=False, max_cache_pages=None, scratch=None,
-                 context=None, row_shard_runtime=None, vocabulary_parallel=False, embedding_runtime=None):
+                 context=None, row_shard_runtime=None, vocabulary_parallel=False):
         from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention, Glm5NextTextMoE
 
         config = deepcopy(weights.tree.config.text_config)
@@ -254,9 +254,8 @@ class PreparedMTP:
                     runtime=row_shard_runtime, coordinator=coordinator, session=session,
                     name=f"{name}.cache_gather")
         s_rows = self.shard_rows
-        table = weights.tree.model.language_model.embed_tokens.weight
-        self.embedding = PreparedEmbedding(bind_embedding(table, embedding_runtime, coordinator),
-            metadata.token_ids, self.embedded, num_rows=metadata.num_tokens,
+        self.embedding = PreparedEmbedding(weights.tree.model.language_model.embed_tokens.weight,
+            metadata.token_ids[:s_rows], self.embedded[:s_rows], num_rows=metadata.num_tokens,
             session=session, name=f"{name}.embedding")
         eh_proj = weights.mtp.tensors["eh_proj"]
         eh_activation_mode = (
@@ -374,15 +373,14 @@ class PreparedMTP:
             rms_norm_add_residual(mlp, residual, w["shared_head.norm"], self.eps, x_out=hidden)
         return hidden, self.head(hidden)
 
-    def absorb_sharded(self, indexed, token_ids, positions_sh, hidden_sh, num_tokens, indices_sh):
-        """Gather embedding columns, absorb local rows and exchange the 768-column cache payload."""
+    def absorb_sharded(self, indexed, token_ids_sh, positions_sh, hidden_sh, num_tokens_sh):
+        """Run row-sharded MTP cache absorption across TP ranks and gather only the 768-col cache payload."""
         w = self.weights.tensors
         a = self.attention
         index = a.indexer
-        rows = indices_sh.shape[0]
-        device = token_ids.device
-        # Every rank must look up the same token IDs before gathering hidden columns.
-        embedded = self.embedding(token_ids=token_ids, num_rows=num_tokens).index_select(0, indices_sh)
+        rows = token_ids_sh.shape[0]
+        device = token_ids_sh.device
+        embedded = self.embedding(token_ids=token_ids_sh, num_rows=num_tokens_sh)
         embedded = embedded.masked_fill((positions_sh == 0)[:, None], 0)
         joined = torch.empty((rows, 8192), dtype=embedded.dtype, device=device)
         rms_norm(embedded, w["enorm"], joined[:, :4096], self.eps, round_before_weight=True)

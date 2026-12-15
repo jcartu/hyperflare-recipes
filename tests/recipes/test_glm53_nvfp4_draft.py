@@ -447,7 +447,7 @@ def test_model_weights_load_quantizes_only_draft_weights_and_fails_closed(monkey
         def __exit__(self, *exc):
             return False
 
-        def load_tensor(self, name, *, extent=None):
+        def load_tensor(self, name):
             return torch.zeros((4,), dtype=torch.bfloat16, device=device)
 
         def load_linear(self, name, rows=None):
@@ -592,7 +592,7 @@ def test_recipe_prepare_forwards_draft_quantization_to_preparation_config(monkey
     assert captured["config"].draft_projection_quantization == "nvfp4"
 
     # SM121 TP4 keeps inline CSF scales unless shared offload extents are used;
-    # SM120 and SM103 TP4 expand expert scales by default.
+    # SM120 and SM103 TP4 still expand expert scales.
     plan_tp4_sm121 = planning.plan(
         GLM53_RECIPE, GLM53_RECIPE.checkpoints[0], gpus_tp4, selected=(0, 1, 2, 3), parameters=base_params, reserve_bytes=0
     )

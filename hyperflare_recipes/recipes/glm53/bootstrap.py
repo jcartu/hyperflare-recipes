@@ -457,7 +457,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                     expert_activation=expert_activation,
                                     expand_expert_scales=config.expand_expert_scales,
-                                    expert_scale_compression=config.parameters.expert_scale_compression.encoding,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_projection_quantization=config.draft_projection_quantization,
                                     language_model_only=config.language_model_only,
@@ -518,15 +517,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 )
         sampling_collective = logprob_collective = None
         ipc = None if core_storage is None else core_storage.peer_storage
-        collective = prefill_collective = vocabulary_collective = embedding_collective = None
+        collective = prefill_collective = vocabulary_collective = None
         sample_rows = max(b * w for b, w in config.speculative_shapes) if config.mtp else config.request_capacity
         decode_tokens = max(config.request_capacity, sample_rows)
         if coordinator is not None and coordinator.spans_hosts:
             # Ranks on separate Sparks reduce and gather through one RoCEnante runtime, which also
             # carries decode context parallelism's exchanges.
             # Decode rows reduce one-shot; prefill chunks through the pipelined two-shot path.
-            gather_bytes = max(sample_rows * (154880 // shard.world_size) * 2,
-                               config.token_capacity * (4096 // shard.world_size) * 2)
+            gather_bytes = sample_rows * (154880 // shard.world_size) * 2
             if config.context_parallel:
                 from hyperflare_recipes.components.head_exchange import pack_width
 
@@ -545,7 +543,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 # Prefill gathers each rank's latent records one window at a time.
                 varlen_bytes = min(WINDOW_RECORDS, blocks * 256) * 528
             roce_pipe_tokens = max(config.token_capacity, 8192) if config.row_shard_attention else config.token_capacity
-            collective = prefill_collective = vocabulary_collective = embedding_collective = create_roce_runtime(
+            collective = prefill_collective = vocabulary_collective = create_roce_runtime(
                 group, device, max_tokens=decode_tokens, pipe_tokens=roce_pipe_tokens, hidden_size=4096,
                 gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage, varlen_bytes=varlen_bytes)
         elif group is not None:
@@ -567,12 +565,9 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             vocab_gather_rows = config.request_capacity if use_vp_sampling else sample_rows
             vocabulary_collective = create_all_gather_runtime(group, device,
                 max_rows=vocab_gather_rows, columns=154880, ipc=ipc)
-            embedding_collective = create_all_gather_runtime(group, device, max_rows=128, columns=4096, ipc=ipc)
         tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only,
-            "expert_scale_compression": config.parameters.expert_scale_compression.encoding,
-            "expand_expert_scales": config.expand_expert_scales}
+            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
         forward_namespace = dict(tiered.identity_fields())
         if config.draft_head_quantization is not None:
             forward_namespace["draft_head_quantization"] = config.draft_head_quantization
@@ -663,7 +658,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 session=session, workspace=arena, completion=completion, frame=frame,
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 sequence=sequence, runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                embedding_runtime=embedding_collective,
                 max_cache_pages=max_cache_pages, prefill_tokens=config.prefill_chunk_size,
                 decode_tokens=decode_rows, context=context, prefill_runtime=prefill_collective)
             buffers["draft_page_tables"] = speculation.draft_tables
@@ -745,7 +739,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                             kda_templates=shared_kda_templates if mode == "prefill" else None,
                             mla_templates=shared_mla_templates if mode == "prefill" else None,
                             vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                            embedding_runtime=embedding_collective,
                             session=session, name=name, workspace=arena, feedback=feedback,
                             max_cache_pages=max_cache_pages, context=context, vision=vision_state,
                             boundary_runtime=collective, sharded_feedback=bool(enabled and mode == "prefill"),
@@ -970,7 +963,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         memory.update(speculative_shapes=config.speculative_shapes)
     resources = (scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, decoders,
         decoder_storage, prefill_storage, scratch, metadata, compiled, stream, graph_pool, session, collective,
-        prefill_collective, vocabulary_collective, embedding_collective, coordinator, speculation, context,
+        prefill_collective, vocabulary_collective, coordinator, speculation, context,
         vision_state, vision_inputs, vision_prefill, vision_storage, vision_owners, *tiered.resources())
     rebuild_components = {
         'tree.model.language_model.embed_tokens': 'embedding',
@@ -993,6 +986,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                          *(() if context is None or context.records is None else (context.records,)),
                          *shared_pages,
                          *(() if virtual_pages is None else (virtual_pages,)),
-                         *dict.fromkeys(runtime for runtime in (prefill_collective, vocabulary_collective,
-                                                                embedding_collective, collective) if runtime is not None)),
+                         *(runtime for runtime in (prefill_collective, vocabulary_collective, collective)
+                           if runtime is not None)),
         server_config=server_config, memory_report=memory)

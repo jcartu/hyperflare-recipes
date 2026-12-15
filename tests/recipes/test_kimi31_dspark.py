@@ -84,12 +84,12 @@ def test_draft_pages_and_partial_snapshots_are_budgeted(config, draft_config):
     config = replace(config, draft=draft_config)
     costs = RECIPE.costs(16, RECIPE.speculation)
     layout = continuation_layout(config, 16, speculative_tokens=7)
-    assert layout.row_bytes == costs.state_row_bytes == 32_869_632
-    assert page_bytes(config) == costs.page_bytes == 2_543_616
+    assert layout.row_bytes == costs.state_row_bytes == 33_238_272
+    assert page_bytes(config) == costs.page_bytes == 2_912_256
     pool = ContinuationPool.for_model(config, 16, 2, 3, "meta", speculative_tokens=7)
     for layer in range(5):
         cache = pool.draft_attention(layer)
-        assert cache.shape == (3, 128, 576) and cache.dtype == torch.float8_e4m3fn
+        assert cache.shape == (3, 128, 576) and cache.dtype == torch.bfloat16
         assert layout.region(f"draft{layer}.latent").nbytes == cache[0].nbytes
     assert set(dict(pool.partial_pages())) == set(pool.pages)
 

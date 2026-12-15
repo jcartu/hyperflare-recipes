@@ -59,8 +59,8 @@ class MTPWeights:
 class ModelWeights:
     """One text rank's canonical modules and all packed decoder weights.
 
-    Embeddings partition hidden columns, and the vocabulary head partitions
-    output rows. Routed layers either share one scale-expansion workspace
+    Embeddings and normalization are replicated. Vocabulary weights partition
+    their output rows. Routed layers either share one scale-expansion workspace
     and execute serially, or hold their CSF block scales expanded once at load.
     Vision weights are replicated when image graphs are prepared.
     """
@@ -77,8 +77,7 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
-             expand_expert_scales=False, expert_scale_compression=None,
-             draft_head_quantization=None, draft_projection_quantization=None,
+             expand_expert_scales=False, draft_head_quantization=None, draft_projection_quantization=None,
              language_model_only=False, tiered_packer=None, steering_sidecar=None):
         import torch
 
@@ -99,17 +98,16 @@ class ModelWeights:
         layers = []
         with GlmWeightLoader(manifest, device, shard=shard,
                              progress=progress if shard.rank == 0 else None,
-                             expert_activation=expert_activation,
-                             expert_scale_compression=None if expand_expert_scales else expert_scale_compression) as loader:
+                             expert_activation=expert_activation) as loader:
             if mtp:
                 from hyperflare_recipes.components.sm103 import is_sm103
 
                 require_draft_experts_supported(loader.quantization, sm103=is_sm103(device))
-            columns = shard.partition(4096, alignment=64)
-            embedding = loader.load_tensor(f"{TEXT_PREFIX}.embed_tokens.weight", extent=(slice(None), slice(*columns)))
-            language = tree.model.language_model
-            language.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
-            language.norm.weight = torch.nn.Parameter(loader.load_tensor(f"{TEXT_PREFIX}.norm.weight"), requires_grad=False)
+            names = [f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight"]
+            for name in names:
+                path, attribute = name.rsplit(".", 1)
+                setattr(tree.get_submodule(path), attribute,
+                        torch.nn.Parameter(loader.load_tensor(name), requires_grad=False))
             head = loader.load_linear("lm_head", rows=shard.partition(tree.lm_head.out_features, alignment=64))
             if isinstance(head, torch.Tensor):
                 tree.lm_head.weight = torch.nn.Parameter(head, requires_grad=False)
@@ -186,7 +184,7 @@ class GlmWeightLoader(DirectWeightLoader):
     """
 
     def __init__(self, manifest: IndexedCheckpoint, device, *, shard: TensorParallelShard,
-                 prefixes=None, progress=None, expert_activation="a4", expert_scale_compression=None):
+                 prefixes=None, progress=None, expert_activation="a4"):
         super().__init__(manifest, device, prefixes=prefixes,
                          progress=progress)
         self.shard = shard
@@ -194,9 +192,6 @@ class GlmWeightLoader(DirectWeightLoader):
             raise ValueError("GLM NVFP4-CSF experts execute with A4 or A16 activations")
         # A16 keeps calibrated activation scales so prefill can still bind A4 launches.
         self.expert_activation = expert_activation
-        if expert_scale_compression not in (None, "csf"):
-            raise ValueError("GLM expert scale compression must be None or 'csf'")
-        self.expert_scale_compression = expert_scale_compression
         config = json.loads((manifest.snapshot / "config.json").read_text())
         if (config.get("model_type") != "glm5_next"
                 or config.get("architectures") != ["Glm5NextForConditionalGeneration"]):
@@ -272,15 +267,6 @@ class GlmWeightLoader(DirectWeightLoader):
 
         return self.expert_activation == "a16" and not is_sm103(self.device)
 
-    def _expert_policy(self, prefix):
-        """Only calibrated NVFP4 can combine A16 decode with A4 prefill."""
-        from ignition.preparation.quantization import expert_format
-
-        fmt, mode = expert_format(self.quantization, prefix)
-        online = self.expert_scale_compression if fmt == "nvfp4" else None
-        calibrated = fmt == "nvfp4_csf" or (online == "csf" and mode == "a4")
-        return fmt, self.expert_activation if calibrated else mode, online, calibrated and self._a4_prefill_enabled()
-
     def load_mlp(self, layer, *, scale_scratch=None, tiered_packer=None):
         prefix = self._layer(layer) + ".mlp"
         if layer < 3:
@@ -296,7 +282,9 @@ class GlmWeightLoader(DirectWeightLoader):
                                  row_ranges=(extent, extent)),
             self._projection(f"{shared_prefix}.down_proj", columns=extent),
         )
-        _, _, _, a4_prefill = self._expert_policy(prefix + ".experts")
+        from ignition.preparation.quantization import expert_format
+
+        csf = expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf"
         router = self.load_tensor(f"{prefix}.gate.weight")
         correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias")
         experts = (
@@ -311,7 +299,7 @@ class GlmWeightLoader(DirectWeightLoader):
             correction,
             experts,
             shared,
-            experts_a4_prefill=a4_prefill,
+            experts_a4_prefill=csf and self._a4_prefill_enabled(),
         )
 
     def load_experts(self, layer, *, expert_ids=None, scale_scratch=None):
@@ -323,31 +311,31 @@ class GlmWeightLoader(DirectWeightLoader):
                 or any(type(i) is not int or not 0 <= i < 288 for i in ids)):
             raise ValueError("GLM expert IDs must be distinct integers in [0, 288)")
         prefixes = tuple(f"{prefix}.{i}" for i in ids)
+        from ignition.preparation.quantization import expert_format
+
         extent = self.shard.partition(2048, alignment=128)
-        fmt, mode, compression, a4_prefill = self._expert_policy(prefix)
+        fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "mxfp8":
             return self.load_mxfp8_experts(prefixes, hidden_size=4096, intermediate_size=2048,
                 intermediate_range=extent, swiglu_limit=10.0)
         if fmt != "nvfp4_csf":
             return self.load_fp4_experts(prefixes, hidden_size=4096, intermediate_size=2048,
                 format=fmt, activation_mode=mode, intermediate_range=extent, swiglu_limit=10.0,
-                scale_compression=compression, scale_scratch=scale_scratch if compression else None,
-                a4_prefill=True if a4_prefill else None,
-                scale_vectors=_expert_scales(self._sources, prefixes) if mode == "a4" or a4_prefill else None)
+                scale_vectors=_expert_scales(self._sources, prefixes) if mode == "a4" else None)
         return self.load_nvfp4_experts(
             prefixes, hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
             scale_vectors=_expert_scales(self._sources, prefixes), scale_scratch=scale_scratch,
-            swiglu_limit=10.0, activation_mode=mode, a4_prefill=True if a4_prefill else None,
+            swiglu_limit=10.0, activation_mode=self.expert_activation,
+            a4_prefill=True if self._a4_prefill_enabled() else None,
         )
 
     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
         """Return True only when at least one routed MoE or MTP layer uses NVFP4 CSF experts."""
         from ignition.preparation.quantization import expert_format
 
-        formats = ("nvfp4_csf", "nvfp4") if self.expert_scale_compression else ("nvfp4_csf",)
         layers = list(range(3, num_layers)) + ([45] if mtp else [])
         return any(
-            expert_format(self.quantization, f"{self._layer(layer)}.mlp.experts")[0] in formats
+            expert_format(self.quantization, f"{self._layer(layer)}.mlp.experts")[0] == "nvfp4_csf"
             for layer in layers
         )
 
