@@ -13,7 +13,6 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
-    decode_combine_mix_pdl_max_tokens,
     launch_decode_combine_mix_pdl,
     supports_decode_combine_mix_pdl,
     warmup_decode_combine_mix_pdl,
@@ -129,15 +128,15 @@ def _pytorch_reference(
 
 
 @pytest.mark.parametrize("hidden_size,lowrank", [(2560, 320), (2048, 256)])
-@pytest.mark.parametrize("tokens", [1, 2, 4, 6, 8, 12, 16, 24, 32, 33, 40, 48, 64, 65, 128, 193, 256])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 6, 8, 12, 16, 24, 32, 33, 40, 48, 64])
 @pytest.mark.parametrize("fuse_mlp", [False, True])
 @pytest.mark.parametrize("has_next_injection", [True, False])
 @torch.inference_mode()
 def test_decode_combine_mix_pdl_parity(hidden_size, lowrank, tokens, fuse_mlp, has_next_injection):
     _requires_sm120()
+    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
     device = torch.device("cuda", 0)
-    if tokens > decode_combine_mix_pdl_max_tokens(device):
-        pytest.skip("row count exceeds the device's PDL decode capacity")
     k = 4 * hidden_size
     g = torch.Generator(device=device).manual_seed(tokens * 97 + hidden_size + int(fuse_mlp) * 7)
     residual = torch.randn((tokens, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
@@ -178,7 +177,7 @@ def test_decode_combine_mix_pdl_parity(hidden_size, lowrank, tokens, fuse_mlp, h
         assert next_inj is None
 
 
-@pytest.mark.parametrize("tokens", [1, 6, 12, 24, 40, 64, 65, 128, 193, 256])
+@pytest.mark.parametrize("tokens", [1, 6, 12, 24, 40, 64])
 @pytest.mark.parametrize("fuse_mlp", [False, True])
 @pytest.mark.parametrize("has_next_injection", [True, False])
 @torch.inference_mode()
@@ -186,9 +185,9 @@ def test_prepared_hyperconnection_decode_pdl_matches_unfused_and_captures_graph(
     tokens, fuse_mlp, has_next_injection
 ):
     _requires_sm120()
+    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
     device = torch.device("cuda", 0)
-    if tokens > decode_combine_mix_pdl_max_tokens(device):
-        pytest.skip("row count exceeds the device's PDL decode capacity")
     first_mod = _make_hc_module(2560, 320, has_inject=True, device=device, seed=101)
     second_mod = _make_hc_module(2560, 320, has_inject=has_next_injection, device=device, seed=202)
 

@@ -4,14 +4,14 @@
 
 """SM120/SM121 3-kernel PDL decode chain for hyperconnection combine-norm-down-silu-gate.
 
-For decode capacities up to 256 tokens on SM120 or 64 tokens on SM121,
+For small decode capacities (1..32 tokens on SM120, 1..64 tokens on SM121),
 executes three PDL-overlapped CuTe DSL kernels with early HBM weight
 prefetching before ``griddepcontrol.wait``:
 
 1. ``CombineNormMlpPdl``: residual injection (optionally fused with MoE
    ``routed + shared_proj * sigmoid(shared_gate)``) and grouped RMSNorm.
 2. ``DownM1Pdl`` (for ``M == 1``), ``DownDsmemPdl`` (for ``M in 2..32``), or
-   ``DownDsmem16Pdl`` (for ``M > 32``, 16 output features per cluster):
+   ``DownDsmem16Pdl`` (for ``M in 33..64`` on SM121, 16 output rows/CTA):
    down projection fused with scaled SiLU into bottleneck and next-layer
    injection logits, prefetching the first two ``w_down`` vectors before PDL
    wait.
@@ -52,21 +52,13 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
 
 _LANES = 32
 _MAX_DECODE_TOKENS = 32
-_MAX_DECODE_TOKENS_SM120 = 256
 _MAX_DECODE_TOKENS_SM121 = 64
-# One cluster reduces at most 8 row tiles: (8 warps + 1 partial) * 8 * 128
-# FP32 values, or 36 KiB per CTA. Larger grids replicate the cluster, not SMEM.
-_ROWS_PER_GROUP = 64
 
 
 def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
     """Maximum decode token count eligible for the 3-stage PDL combine+mix path."""
-    if device.type == "cuda":
-        capability = torch.cuda.get_device_capability(device)
-        if capability == (12, 0):
-            return _MAX_DECODE_TOKENS_SM120
-        if capability == (12, 1):
-            return _MAX_DECODE_TOKENS_SM121
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
+        return _MAX_DECODE_TOKENS_SM121
     return _MAX_DECODE_TOKENS
 
 
@@ -531,7 +523,7 @@ class DownDsmemPdl:
 
 
 class DownDsmem16Pdl:
-    """Split-K down projection and scaled SiLU over independent row groups."""
+    """M=33..64 split-K DSMEM down projection (16 output rows/CTA) + fused ScaledSilu."""
 
     def __init__(
         self,
@@ -543,15 +535,15 @@ class DownDsmem16Pdl:
         warps: int = 8,
         use_pdl: bool = True,
     ):
-        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM120
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
         assert k % (split_k * warps * 64) == 0
         self.k = int(k)
         self.lowrank = int(lowrank)
         self.has_next_inj = bool(has_next_inj)
         self.n_down = self.lowrank + (4 if self.has_next_inj else 0)
         self.n_tiles = (self.n_down + 15) // 16
-        self.row_groups = (max_rows + _ROWS_PER_GROUP - 1) // _ROWS_PER_GROUP
-        self.max_m_tiles = (min(max_rows, _ROWS_PER_GROUP) + 7) // 8
+        self.max_rows = int(max_rows)
+        self.max_m_tiles = (self.max_rows + 7) // 8
         self.split_k = int(split_k)
         self.warps = int(warps)
         self.threads = self.warps * _LANES
@@ -579,7 +571,7 @@ class DownDsmem16Pdl:
         stream: cuda.CUstream,
     ):
         self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
-            grid=(self.split_k, self.n_tiles, self.row_groups),
+            grid=(self.split_k, self.n_tiles, 1),
             block=(self.threads, 1, 1),
             cluster=(self.split_k, 1, 1),
             use_pdl=self.use_pdl,
@@ -596,8 +588,7 @@ class DownDsmem16Pdl:
         rows: Int32,
         w_down_stride: Int64,
     ):
-        sk_x, n_tile_x, row_group = cute.arch.block_idx()
-        row_base = Int32(row_group) * Int32(_ROWS_PER_GROUP)
+        sk_x, n_tile_x, _ = cute.arch.block_idx()
         tid_x, _, _ = cute.arch.thread_idx()
         sk = Int32(sk_x)
         n_tile = Int32(n_tile_x)
@@ -639,7 +630,7 @@ class DownDsmem16Pdl:
                 wa = _ld_global_nc_evict_v8_u32(w_addr_a + k_byte)
                 wb = _ld_global_nc_evict_v8_u32(w_addr_b + k_byte)
             for mt in cutlass.range_constexpr(self.max_m_tiles):
-                tok = cutlass.min(row_base + Int32(mt * 8) + group, rows - Int32(1))
+                tok = cutlass.min(Int32(mt * 8) + group, rows - Int32(1))
                 px = norm_base + Int64(tok) * Int64(self.k * 2) + k_byte
                 x0, x1, x2, x3 = ld_global_v4_u32(px)
                 x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
@@ -683,7 +674,7 @@ class DownDsmem16Pdl:
                     rem = idx % Int32(128)
                     n_loc = rem // Int32(8)
                     m_loc = rem % Int32(8)
-                    m_idx = row_base + mt * Int32(8) + m_loc
+                    m_idx = mt * Int32(8) + m_loc
                     feat = n_tile * Int32(16) + n_loc
                     if m_idx < rows and feat < Int32(self.n_down):
                         aligned_idx = idx & Int32(-4)
@@ -716,14 +707,14 @@ class GateNoSyncPdl:
         use_pdl: bool = True,
     ):
         assert lowrank % 64 == 0 and lowrank >= 128 and streams == 4
-        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM120
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
         self.hidden_size = int(hidden_size)
         self.streams = int(streams)
         self.residual_width = self.streams * self.hidden_size
         self.lowrank = int(lowrank)
         self.k_steps = self.lowrank // 64
-        self.row_groups = (max_rows + _ROWS_PER_GROUP - 1) // _ROWS_PER_GROUP
-        self.max_m_tiles = (min(max_rows, _ROWS_PER_GROUP) + 7) // 8
+        self.max_rows = int(max_rows)
+        self.max_m_tiles = (self.max_rows + 7) // 8
         self.warps = int(warps)
         self.threads = self.warps * _LANES
         self.grid_x = (self.hidden_size // 4) // self.warps
@@ -740,7 +731,7 @@ class GateNoSyncPdl:
         stream: cuda.CUstream,
     ):
         self.kernel(bottleneck, w_up, normalized, out_block_in, rows).launch(
-            grid=(self.grid_x, self.row_groups, 1),
+            grid=(self.grid_x, 1, 1),
             block=(self.threads, 1, 1),
             use_pdl=self.use_pdl,
             stream=stream,
@@ -755,8 +746,7 @@ class GateNoSyncPdl:
         out_block_in: cute.Pointer,
         rows: Int32,
     ):
-        cta_x, row_group, _ = cute.arch.block_idx()
-        row_base = Int32(row_group) * Int32(_ROWS_PER_GROUP)
+        cta_x, _, _ = cute.arch.block_idx()
         tid_x, _, _ = cute.arch.thread_idx()
         tid = Int32(tid_x)
         warp = tid // _LANES
@@ -796,7 +786,7 @@ class GateNoSyncPdl:
                 wa = _ld_global_nc_evict_v8_u32(row_a_base + k_off)
                 wb = _ld_global_nc_evict_v8_u32(row_b_base + k_off)
             for mt in cutlass.range_constexpr(self.max_m_tiles):
-                tok = cutlass.min(row_base + Int32(mt * 8) + group, rows - Int32(1))
+                tok = cutlass.min(Int32(mt * 8) + group, rows - Int32(1))
                 px = bn_base + Int64(tok) * Int64(self.lowrank * 2) + k_off
                 x0, x1, x2, x3 = ld_global_v4_u32(px)
                 x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
@@ -809,7 +799,7 @@ class GateNoSyncPdl:
                 gacc[mt, 0], gacc[mt, 1], gacc[mt, 2], gacc[mt, 3] = a0, a1, a2, a3
 
         for mt in cutlass.range_constexpr(self.max_m_tiles):
-            r0 = row_base + Int32(mt * 8) + quad * Int32(2)
+            r0 = Int32(mt * 8) + quad * Int32(2)
             r1 = r0 + Int32(1)
             r0c = cutlass.min(r0, rows - Int32(1))
             r1c = cutlass.min(r1, rows - Int32(1))
@@ -939,7 +929,7 @@ def _get_compiled(
                         max_rows=max_rows, split_k=4, warps=8, use_pdl=use_pdl,
                     ),
                     p_bf, p_bf, p_bf, p_bf, Int32(tokens), Int64(k), current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, key_dn),
+                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 1, key_dn),
                 )
             else:
                 k_dn = b12x_compile(
@@ -959,7 +949,7 @@ def _get_compiled(
             k_gt = b12x_compile(
                 GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=4, use_pdl=use_pdl),
                 p_bf, p_bf, p_bf, p_bf, Int32(tokens), current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, key_gt),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 2, key_gt),
             )
         _CACHE[key_gt] = k_gt
 

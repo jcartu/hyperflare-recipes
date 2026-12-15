@@ -38,7 +38,7 @@ class _FakeCudaTensor:
     "cap,expected_max",
     [
         ((12, 1), 64),
-        ((12, 0), 256),
+        ((12, 0), 32),
         ((10, 3), 32),
     ],
 )
@@ -69,12 +69,15 @@ def test_supports_decode_combine_mix_pdl_bounds(monkeypatch, hidden_size, lowran
         40, 32, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
     ) is False
 
+    # SM120: remains capped at 1..32, rejects 33..64.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    for tokens in (32, 33, 40, 64, 65, 128, 193, 256):
+    assert pdl.supports_decode_combine_mix_pdl(
+        32, 32, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
+    ) is True
+    for sm121_only_tokens in (33, 40, 64):
         assert pdl.supports_decode_combine_mix_pdl(
-            tokens, tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
-        )
-    assert not pdl.supports_decode_combine_mix_pdl(257, 257, hidden_size, lowrank, w_down, w_up, cuda_dev)
+            sm121_only_tokens, sm121_only_tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
+        ) is False
 
     # SM103 and CPU remain rejected.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
@@ -89,8 +92,8 @@ def test_supports_decode_combine_mix_pdl_bounds(monkeypatch, hidden_size, lowran
 @pytest.mark.parametrize(
     "cap,bad_tokens",
     [
-        ((12, 0), 0),
-        ((12, 0), 257),
+        ((12, 0), 33),
+        ((12, 0), 40),
         ((12, 1), 0),
         ((12, 1), 65),
     ],
@@ -116,9 +119,7 @@ def test_warmup_decode_combine_mix_pdl_rejects_above_arch_cap(monkeypatch, cap, 
         ((12, 1), 64, True),
         ((12, 1), 65, False),
         ((12, 0), 32, True),
-        ((12, 0), 40, True),
-        ((12, 0), 256, True),
-        ((12, 0), 257, False),
+        ((12, 0), 40, False),
     ],
 )
 def test_qwen38_decoder_and_mtp_wire_decode_combine_mix_arch_cap(monkeypatch, cap, tokens, expected_allow):
@@ -337,7 +338,8 @@ def test_qwen38_decoder_and_mtp_wire_decode_combine_mix_arch_cap(monkeypatch, ca
     assert mtp_calls[0]["allow_combine_mix"] is expected_allow
 
 
-def test_get_compiled_rejects_above_device_limit(monkeypatch):
+def test_get_compiled_rejects_m_over_32_on_non_sm121(monkeypatch):
+    """Defense-in-depth: direct _get_compiled rejects M>32 on non-SM121 devices."""
     import contextlib
     from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
 

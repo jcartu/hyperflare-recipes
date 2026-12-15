@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import partial
 
 import torch
-import triton
 from b12x.attention import paged_kv_write, qsa
 from b12x.gemm.blockscaled import MXFP8LinearWeight
-from b12x.preparation import CompileJob, FrozenMapping, PreparationSession, PreparedCall, load_programs
+from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.head_norm_rope import (
@@ -27,7 +27,6 @@ from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, S
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
-from ignition.preparation.triton import warmup_triton
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention_overlap import ConcurrentAttention, FunctionalQSA
@@ -387,32 +386,6 @@ def _unsharded_score_workspace_bytes(
     return None
 
 
-def _draft_selection_kernel():
-    try:
-        from b12x.attention.qsa._draft_selection import _prepare_kernel
-    except ImportError:
-        return None
-    return _prepare_kernel
-
-
-def _warmup_draft_selection(rows, width, tail, interleave, *, source_rows=torch.int64,
-                            request_ids=torch.int64, query_positions=torch.int64):
-    """Compile the local QSA reuse launch, with dtype-only operands in compiler workers."""
-    kernel = _draft_selection_kernel()
-    if kernel is None:
-        raise RuntimeError("QSA draft selection was declared but its b12x kernel is unavailable")
-
-    # b12x launches the raw JIT function, not a Torch-wrapped Config. Omit
-    # implicit stage and CTA options so the runtime hits the same Triton key.
-    return warmup_triton(
-        kernel,
-        (torch.int64, torch.int32, source_rows, torch.int32, request_ids, query_positions,
-         torch.int32, rows, rows, rows),
-        (rows,), WIDTH=width, TAIL=tail, DCP_SIZE=1, DCP_RANK=0, CP_INTERLEAVE=interleave,
-        BLOCK=triton.next_power_of_2(width + tail), num_warps=4, num_stages=None, num_ctas=None,
-    )
-
-
 class PreparedAttention:
     """All Python tensor composition executes during warmup and graph capture.
 
@@ -429,7 +402,7 @@ class PreparedAttention:
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None, input_encoded=None, draft_reuse: bool = False) -> None:
+                 coordinator=None, input_encoded=None) -> None:
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
@@ -573,43 +546,8 @@ class PreparedAttention:
         self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
             k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
-        concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
-                      and workspace is projection_workspace
-                      and ParallelProjections.supports(
-                          self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
-                      ))
-        use_sparse = (not cache_only and "k_scale" not in weights and "v_scale" not in weights
-                      and (use_sharded or not concurrent) and sm103.is_sm103(source.device)
-                      and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS))
-        self.draft_reuse = None
-        if (draft_reuse and not cache_only and not use_sharded and not use_sparse
-                and self.tokens == batch and draft_tokens > 0 and caps.dcp_size == 1
-                and callable(getattr(qsa, "draft_selection_plan", None))
-                and callable(getattr(qsa, "DraftSelectionReuse", None))
-                and _draft_selection_kernel() is not None):
-            from b12x import preparation
-
-            plan_compile_jobs = getattr(preparation, "plan_compile_jobs", None)
-            if callable(plan_compile_jobs):
-                # The inactive int64 slot vector has the request map ABI. Each
-                # forward supplies its own first-step packed rows instead.
-                self.draft_reuse = qsa.DraftSelectionReuse(metadata.raw_state_slot_ids)
-                geometry = (batch, caps.selection_width, caps.max_speculative_tokens, caps.cp_kv_cache_interleave_size)
-                # A distinct declaration key keeps the int64 launch in the compile catalog.
-                plan = self.plan
-                job = CompileJob.create(f"{__name__}:_warmup_draft_selection", *geometry)
-                self.plan = replace(plan, invocation=FrozenMapping({**plan.invocation, "draft_reuse": True}),
-                                    _compile_jobs=lambda config, device: (*plan_compile_jobs(plan, config, device), job))
-
-        def load_reuse():
-            if self.draft_reuse is not None:
-                load_programs(_warmup_draft_selection(
-                    *geometry, source_rows=self.draft_reuse.source_rows,
-                    request_ids=metadata.request_ids, query_positions=metadata.query_positions,
-                ))
 
         def prepare(materialized):
-            load_reuse()
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
@@ -617,12 +555,8 @@ class PreparedAttention:
 
         benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
             storage=getattr(session, "benchmark_storage", None), session=session)
-
-        def benchmark(materialized):
-            load_reuse()
-            return qsa_fixtures.benchmark_call(materialized, inputs=benchmark_inputs, workspace=workspace)
-
-        declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare, benchmark_call=benchmark),))
+        declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
+            benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
         def refresh():
             self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)
             self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
@@ -643,12 +577,19 @@ class PreparedAttention:
                              "v_scale": self.binding_kwargs["v_descale"]}
         declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
+        concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
+                      and workspace is projection_workspace
+                      and ParallelProjections.supports(
+                          self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
+                      ))
         # SM103 attends QSA's selection with Triton kernels: prefill chunks in one pass and
         # decode-sized rows split across programs. Rows between, and rows whose selection
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
-        if use_sparse:
+        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
+                and sm103.is_sm103(source.device)
+                and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
                 scratch.selected_positions, metadata.main_block_table, metadata.request_ids,
                 metadata.query_positions, scratch.attended, partial=scratch.partial,
@@ -674,8 +615,8 @@ class PreparedAttention:
             else None
         )
         self.concurrent = (ConcurrentAttention(self, session=session, workspace=workspace)
-                           if not use_sharded and not self.draft_reuse and not self.accepts_input_encoded
-                           and concurrent and workspace.overlap else None)
+                           if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
+                           else None)
 
     def dynamic(self) -> dict:
         return {"query": self.scratch.query, "index_query": self.index_query,
@@ -726,12 +667,6 @@ class PreparedAttention:
 
     def _finalize_functional(self):
         self.workspace_bytes = self.workspace.numel()
-        self.draft_storage_spec = None
-        if self.draft_reuse is not None:
-            plan = qsa.draft_selection_plan(self.plan)
-            self.functional_qsa.draft_plan = plan
-            self.draft_storage_spec, = plan.storage_specs()
-            self.draft_reuse = None
         self.constants = {name: value for name, value in self.binding_kwargs.items()
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
                             "output", "selected_positions")}
@@ -948,22 +883,7 @@ class PreparedAttention:
         gathered = self.gather_row_runtime(stage, gather_dependencies=gather_dependencies)
         return self.attend_project_runtime(stage, gathered)
 
-    def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None,
-                 draft_storage=None, source_rows=None) -> torch.Tensor | None:
-        if source_rows is not None:
-            projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
-            query = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
-            attended = torch.empty_like(query)
-            bindings = {**self.constants, "main_block_table": metadata.main_block_table,
-                "compressed_block_table": metadata.compressed_block_table,
-                "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
-                "selected_positions": torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)}
-            dynamic = {"query": query, "request_ids": metadata.request_ids,
-                       "query_positions": metadata.query_positions}
-            workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
-            self.functional_qsa(source, bindings, dynamic, workspace,
-                                draft_storage=draft_storage, source_rows=source_rows)
-            return self._project_output_runtime(attended, projected_qkv, metadata)
+    def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> torch.Tensor | None:
         if self.cache_only:
             projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
             projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
@@ -1041,7 +961,7 @@ class PreparedAttention:
                 self.sharded(source, bindings, dynamic, self.workspace_bytes)
             elif self.concurrent is None or projection_workspaces is None:
                 workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
-                self.functional_qsa(source, bindings, dynamic, workspace, draft_storage=draft_storage)
+                self.functional_qsa(source, bindings, dynamic, workspace)
             else:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
         if self.sparse is not None:

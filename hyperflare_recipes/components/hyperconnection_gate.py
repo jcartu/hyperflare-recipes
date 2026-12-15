@@ -14,9 +14,7 @@ from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparedCall
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
-from hyperflare_recipes.components.hyperconnection_combine import (
-    NO_NORM_RANKS, SM120_TILED_MIN_TOKENS, SM121_TILED_MIN_TOKENS,
-)
+from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGateInputs
@@ -563,14 +561,16 @@ class PreparedHyperconnectionGate:
                 num_stages=_BPTR_4ACC_CONFIG.num_stages,
                 **self._options,
             )
-            # The gate can reconstruct normalized inputs only after a tiled
-            # combine or an explicit MXFP8 producer supplies inverse RMS.
-            min_rows = SM120_TILED_MIN_TOKENS if is_sm120 else SM121_TILED_MIN_TOKENS
+            # Scoped to SM121 until physical SM120 parity and timing are qualified.
+            # Only warm up from-combined kernels when rows >= 4096 (tiled combine-down regime)
+            # or when MXFP8 output is explicitly requested, avoiding unused compilation on
+            # smaller SM121 prefill buckets.
             if (
-                (rows >= min_rows or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
+                (rows >= 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
                 and rows >= 128
                 and hidden % 64 == 0
-                and rank in NO_NORM_RANKS
+                and rank in SM121_NO_NORM_RANKS
+                and is_sm121
             ):
                 fc_bm = 64
                 fc_bh = 128 if (rows >= 4096 and hidden % 128 == 0) else 64

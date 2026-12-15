@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA parity and CPU validation for SM120 and SM121 hyperconnection prefill gates."""
+"""CUDA parity and CPU validation tests for no-norm HC combine-down and SM121 from-combined MXFP8 gate."""
 
 from __future__ import annotations
 
@@ -24,17 +24,17 @@ from hyperflare_recipes.components.hyperconnection_gate import (
 )
 
 
-def _require_sm12x(rank: int):
+def _require_sm121(rank: int):
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
         pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and an explicitly assigned CUDA_VISIBLE_DEVICES")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda:0")
     cap = torch.cuda.get_device_capability(device)
-    if cap not in ((12, 0), (12, 1)):
-        pytest.skip("from-combined HC requires SM120 or SM121")
+    if cap != (12, 1):
+        pytest.skip("from-combined no-norm HC path is scoped to SM121")
     if rank not in (256, 320):
-        pytest.skip("from-combined HC requires rank 256 or 320")
+        pytest.skip("SM121 Triton hyperconnection gate is scoped to rank in (256, 320)")
     return device
 
 
@@ -43,10 +43,8 @@ def _require_sm12x(rank: int):
     [
         (2048, 256, 256),
         (2048, 256, 1024),
-        (2048, 256, 2048),
         (2048, 256, 4096),
         (2048, 256, 8192),
-        (2560, 320, 2048),
         (2560, 320, 4096),
         (2560, 320, 8192),
     ],
@@ -55,7 +53,7 @@ def _require_sm12x(rank: int):
 def test_no_norm_combine_down_and_from_combined_gate_match_reference(
     hidden: int, rank: int, rows: int, fuse_mlp: bool
 ):
-    device = _require_sm12x(rank)
+    device = _require_sm121(rank)
     torch.manual_seed(42 + hidden + rows + int(fuse_mlp))
     streams = 4
     eps = 1e-6
@@ -237,7 +235,7 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
 
 @pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
 def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, rank: int):
-    device = _require_sm12x(rank)
+    device = _require_sm121(rank)
     rows, streams, eps = 1024, 4, 1e-6
 
     comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
@@ -319,7 +317,7 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
         gate.call_from_combined_mxfp8(src, state, inv_rms.to(torch.bfloat16), gain)
 
 
-def test_decoder_staging_and_sm12x_from_combined_dispatch(monkeypatch):
+def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monkeypatch):
     from hyperflare_recipes.recipes.qwen38.staged import _decoder_can_stage
 
     def _make_decoder(outputs_mxfp8: bool):
@@ -343,6 +341,7 @@ def test_decoder_staging_and_sm12x_from_combined_dispatch(monkeypatch):
     assert _decoder_can_stage(_make_decoder(False)) is True
     assert _decoder_can_stage(_make_decoder(True)) is False
 
+    # Verify SM120 stays on its qualified non-from-combined gate dispatch while SM121 enables it.
     from hyperflare_recipes.components import hyperconnection_gate as hc_gate
 
     warmed: list[object] = []
@@ -364,15 +363,15 @@ def test_decoder_staging_and_sm12x_from_combined_dispatch(monkeypatch):
     out = _FakeCudaTensor((4224, 512))
     ws = _FakeCudaTensor((4224, 4 * 512))
 
-    monkeypatch.setattr(torch, "ones", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
     gate_sm120 = PreparedHyperconnectionGate(
         source, weight, norm, out, ws, session=None, name="g120", allow_triton_gate=True
     )
-    assert gate_sm120.supports_from_combined
+    assert gate_sm120.supports_from_combined is False
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(torch, "ones", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
     gate_sm121 = PreparedHyperconnectionGate(
         source, weight, norm, out, ws, session=None, name="g121", allow_triton_gate=True
     )
@@ -775,9 +774,9 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
         )
 
 
-@pytest.mark.parametrize("sm120,tokens", [(True, 2048), (False, 4096)])
-def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm120, tokens):
-    """Only single-rank prefill can send fused gate output to compatible GDN and QSA projections."""
+def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch):
+    """SM121 rank=320 at tokens>=4096 enables HC-MXFP8 on TP=1 (including mixed-precision GDN)
+    while rejecting unsupported partial mixes and keeping TP>1 disabled."""
     import b12x.gemm.blockscaled as blockscaled_mod
     import b12x.quantization.mxfp8 as b12x_mxfp8
     import hyperflare_recipes.components.collectives as coll_mod
@@ -797,8 +796,8 @@ def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm12
         pass
 
     monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
-    monkeypatch.setattr(gate_mod, "_is_sm120", lambda _dev: sm120)
-    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: not sm120)
+    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: True)
+    monkeypatch.setattr(dec_mod, "_is_dma_runtime", lambda _rt: False)
     monkeypatch.setattr(
         b12x_mxfp8,
         "dense_rows_storage_shapes",
@@ -893,7 +892,7 @@ def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm12
     def _build_decoder(runtime):
         records["hc"].clear()
         records["attn"].clear()
-        hidden, lowrank = 2560, 320
+        hidden, tokens, lowrank = 2560, 4096, 320
         geometry = SimpleNamespace(
             num_hidden_layers=6,
             hidden_size=hidden,
@@ -907,7 +906,7 @@ def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm12
             dflash_capture_mixed_input=False,
         )
         # PreparedDecoder sets is_qsa = (index % 4 == 3), so layer 3 is QSA and layer 4 is GDN.
-        # Layers 0/1 skip HC-MXFP8 for rank=320 (supports_hc_mxfp8_layer01 is False);
+        # Layers 0/1 skip HC-MXFP8 for rank=320 (supports_sm121_hc_mxfp8_layer01 is False);
         # Layer 2: mixed GDN (MXFP8 in_proj_qkvz + BF16 in_proj_ba) -> bf16_and_mxfp8 on TP=1
         # Layer 3: full QSA (all MXFP8) -> mxfp8_only on TP=1
         # Layer 4: reversed partial GDN (BF16 in_proj_qkvz + MXFP8 in_proj_ba) -> None (must not crash)
@@ -946,7 +945,7 @@ def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm12
             )
         weights = SimpleNamespace(
             geometry=geometry,
-            shard=None if runtime is None else SimpleNamespace(rank=runtime.rank, world_size=runtime.world_size),
+            shard=None,
             layers=fake_layer_weights,
             tree=SimpleNamespace(
                 model=SimpleNamespace(
@@ -1007,17 +1006,8 @@ def test_decoder_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch, sm12
     assert hc_tp1["dec_r320.layer4.attn_hc"] is None
     assert hc_tp1["dec_r320.layer5.attn_hc"] == "mxfp8_only"
 
-    from hyperflare_recipes.recipes.qwen38.bootstrap import _decoder_collectives
-
-    for world in (2, 4):
-        oneshot = SimpleNamespace(world_size=world, rank=0, algorithm="oneshot", single_channel=True,
-                                  device=torch.device("cpu"))
-        dma = SimpleNamespace(world_size=world, rank=0)
-        for prefill in (dma, None):
-            bindings = _decoder_collectives({"runtime": oneshot}, mode="prefill", capacity=tokens,
-                                            collective=oneshot, prefill_collective=prefill)
-            modes = _build_decoder(runtime=bindings["runtime"])
-            assert all(mode is None for mode in modes.values())
+    hc_tp2 = _build_decoder(runtime=SimpleNamespace(world_size=2, rank=0, supports_row_shard_dma=False))
+    assert all(mode is None for mode in hc_tp2.values())
 
 
 @pytest.mark.skipif(

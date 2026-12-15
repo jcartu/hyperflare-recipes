@@ -24,16 +24,12 @@ _DYNAMIC_FIELDS = ("query", "index_query", "raw_index_key", "request_ids", "quer
 
 @torch.library.custom_op("flare::parallel_qsa", mutates_args=("writes", "workspace"))
 def _parallel_qsa(source: torch.Tensor, reads: list[torch.Tensor], writes: list[torch.Tensor],
-                  workspace: torch.Tensor, handle: int, reuse: bool = False) -> None:
-    context = _CONTEXTS[handle]
-    if reuse:
-        context.reuse(reads, writes, workspace)
-    else:
-        context.run(reads, writes, workspace)
+                  workspace: torch.Tensor, handle: int) -> None:
+    _CONTEXTS[handle].run(reads, writes, workspace)
 
 
 @_parallel_qsa.register_fake
-def _fake_parallel_qsa(source, reads, writes, workspace, handle, reuse=False):
+def _fake_parallel_qsa(source, reads, writes, workspace, handle):
     pass
 
 
@@ -43,46 +39,19 @@ class FunctionalQSA:
         self.read_names = tuple(name for name in attention.binding_kwargs if name not in _MUTABLE_BINDING_FIELDS)
         self.cache_only = attention.cache_only
         self.selection_only = attention.sparse is not None
-        self.draft_plan = None
         self.handle = next(_HANDLES)
         _CONTEXTS[self.handle] = self
 
-    def __call__(self, source, bindings, dynamic, workspace, *, draft_storage=None, source_rows=None):
-        reads = [bindings[name] for name in self.read_names]
-        if source_rows is not None:
-            # Reuse reads, but never updates, the selector ring and anchor storage.
-            reads.extend(bindings[name] for name in _MUTABLE_BINDING_FIELDS if name != "output")
-            reads.extend((draft_storage, source_rows, dynamic["query"], dynamic["request_ids"],
-                          dynamic["query_positions"]))
-            _parallel_qsa(source, reads, [bindings["output"]], workspace, self.handle, True)
-            return
-        reads.extend(dynamic[name] for name in _DYNAMIC_FIELDS)
+    def __call__(self, source, bindings, dynamic, workspace):
+        reads = [bindings[name] for name in self.read_names] + [dynamic[name] for name in _DYNAMIC_FIELDS]
         writes = [bindings[name] for name in _MUTABLE_BINDING_FIELDS]
-        if draft_storage is not None:
-            writes.append(draft_storage)
         _parallel_qsa(source, reads, writes, workspace, self.handle)
-
-    def reuse(self, reads, writes, workspace):
-        storage, rows, query, requests, positions = reads[-5:]
-        names = (*self.read_names, *(name for name in _MUTABLE_BINDING_FIELDS if name != "output"))
-        bindings = dict(zip(names, reads[:-5], strict=True))
-        state = self.draft_plan.bind(storage=storage)
-        binding = qsa.bind(self.plan, output=writes[0], scratch=workspace, draft_selection=state, **bindings)
-        # Qwen shards heads, not context. attend_reuse requires DCP and a separate LSE merge.
-        qsa.run(binding, query=query, request_ids=requests, query_positions=positions,
-                reuse=qsa.DraftSelectionReuse(rows))
 
     def run(self, reads, writes, workspace):
         count = len(self.read_names)
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
-        if len(writes) > len(_MUTABLE_BINDING_FIELDS):
-            anchors = self.draft_plan.bind(storage=writes[-1])
-            bindings["draft_selection"] = anchors
-            writes = writes[:-1]
         bindings.update(zip(_MUTABLE_BINDING_FIELDS, writes, strict=True))
         binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        if "draft_selection" in bindings:
-            anchors.reset()
         qsa.run(binding, **dict(zip(_DYNAMIC_FIELDS, reads[count:], strict=True)),
                 selection_only=self.selection_only, cache_only=self.cache_only)
 

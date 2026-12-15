@@ -682,68 +682,6 @@ def test_parallel_draft_vocabulary_parallel_pre_sliced_prepare_and_propose(monke
         assert torch.equal(seen_run[0], pre_sliced_logits)
 
 
-@pytest.mark.parametrize("consumer", ["decoder", "prefetch", "packed", "packed_target", "none"])
-def test_pending_only_draft_keeps_its_own_predictor_features(monkeypatch, consumer):
-    from types import SimpleNamespace
-    from hyperflare_recipes.components import dspark, parallel_draft
-    from hyperflare_recipes.recipes.deepseek41.dspark import PreparedDraft
-    from tests.components.test_tiered_moe_offload_contracts import _dummy_scales
-
-    batch, width, vocab = 2, 4, 6
-    _patch_cpu_prepare_batch(monkeypatch, batch)
-    owner = _make_parallel_draft_owner(batch, width, vocab, logit_offset=0, vocabulary_parallel=True)
-    owner.inputs.query_lengths[0] = 1
-    owner.weights.draft.confidence_head = None
-    owner.weights.shard.world_size = 2
-    owner.weights.config.text = {"rms_norm_eps": 1e-6}
-    owner.weights.draft.norm = torch.ones(vocab)
-    owner.tables = owner.inputs.page_tables
-    owner.scratch.rows = lambda *args: owner.scratch
-    decoder = SimpleNamespace(auxiliary=None, accepts_draft_ctx=consumer == "decoder",
-                              supports_early_embed_prefetch=consumer == "prefetch")
-    owner.forwards.decoder = lambda *args, **kwargs: decoder
-    owner.forwards.context = lambda *args, **kwargs: None
-    if consumer in ("packed", "packed_target"):
-        scales = _dummy_scales()
-        scales.bind_runtime(SimpleNamespace(uses_draft_ctx=True))
-        if consumer == "packed_target":
-            owner.target_weights = SimpleNamespace(layers=[scales])
-        else:
-            owner.weights.layers = [scales]
-
-    # Use the DSpark residual gather with distinct token embeddings, before
-    # sampling or any device-specific transformations of the hidden vectors.
-    table = torch.eye(vocab, dtype=torch.bfloat16)
-    draft = object.__new__(PreparedDraft)
-    draft.weights, draft.layers = owner.weights, ()
-    draft.embedding = lambda token_ids, num_rows: table[token_ids]
-    draft.window_metadata = lambda metadata: metadata
-    draft.head = torch.nn.Identity()
-    draft.logit_slice, draft.logit_pre_sliced = (0, width - 1), True
-    owner.forwards.draft = lambda *args, **kwargs: draft
-    monkeypatch.setattr(dspark, "PreparedMarkovEmbedding", lambda *args, **kwargs: table)
-    op = parallel_draft.PreparedParallelDraftRound(owner, batch, width, "pending",
-        proposal_only=consumer not in ("decoder", "prefetch"))
-    op.operations = None, (), None, None
-    proposal = op.propose(advance_rng=False, probabilities=op.probabilities)
-    assert proposal.confidence is not None
-    assert torch.equal(proposal.features["head_hidden"][1, 0], table[2])
-    if consumer == "none":
-        assert proposal.metadata.lengths.tolist() == [0, owner.block_size]
-        assert proposal.metadata.token_ids[0] == 2
-        return
-    assert proposal.metadata.lengths.tolist() == [owner.block_size] * batch
-    assert torch.equal(proposal.features["head_hidden"][0, 0], table[1])
-    limits = owner.inputs.query_lengths
-    dense = parallel_draft.align_proposal_draft_ctx(proposal.features, batch=batch, width=width,
-        logit_offset=0, query_lengths=limits)
-    target = Metadata.pack(proposal.before, limits, torch.arange(batch), owner.inputs.page_tables,
-        proposal.candidates, owner.inputs.live_rows, token_capacity=batch * width)
-    packed = parallel_draft.gather_packed_draft_ctx(proposal.features, target, batch=batch, logit_offset=0)
-    assert torch.equal(dense[[0, width]], table[[1, 2]])
-    assert torch.equal(packed[:2], table[[1, 2]])
-
-
 @pytest.mark.parametrize("logit_offset", [0, 1])
 def test_parallel_draft_fuse_markov_pre_sliced_prepare_and_propose(monkeypatch, logit_offset):
     from types import SimpleNamespace
@@ -769,7 +707,7 @@ def test_parallel_draft_fuse_markov_pre_sliced_prepare_and_propose(monkeypatch, 
         def functional(self, *, session=None):
             return self
 
-        def run(self, base, pending, drafts, probabilities, valid, seed, base_offset, *, token_limits):
+        def run(self, base, pending, drafts, probabilities, valid, seed, base_offset):
             seen_run.append(base.clone())
             drafts.copy_(torch.arange(1, width, dtype=torch.int64)[None, :].expand(batch, -1))
             probabilities.fill_(0.25)
@@ -819,11 +757,6 @@ def test_parallel_draft_fuse_markov_pre_sliced_prepare_and_propose(monkeypatch, 
 
     probabilities = torch.empty((batch, width - 1, vocab), dtype=torch.float32)
     proposal = op.propose(probabilities=probabilities)
-    # Only zero-offset Markov heads can gather the short sample prefix directly.
-    sampled_width = width - 1 if logit_offset == 0 else owner.block_size
-    assert proposal.metadata.sample_indices.tolist() == [
-        row * owner.block_size + col for row in range(batch) for col in range(sampled_width)
-    ]
     assert len(seen_run) == 1
     assert torch.equal(seen_run[0], pre_sliced_logits)
     assert proposal.drafts.tolist() == [[1, 2, 3], [1, 2, 3]]

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 and SM121 CUDA parity and torch.compile tests for HC MXFP8 and layer 0/1 fusions."""
+"""SM121 CUDA parity and torch.compile tests for HC MXFP8 tile tuning and Layer 0/1 fusions."""
 
 from __future__ import annotations
 
@@ -24,15 +24,14 @@ from hyperflare_recipes.components.hyperconnection_combine import (
 )
 from hyperflare_recipes.components.hyperconnection_gate import (
     PreparedHyperconnectionGate,
-    _is_sm120,
     _is_sm121,
 )
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
     or not torch.cuda.is_available()
-    or not (_is_sm120(torch.device("cuda")) or _is_sm121(torch.device("cuda"))),
-    reason="requires FLARE_RUN_CUDA_TESTS=1 and SM120 or SM121 CUDA device",
+    or not _is_sm121(torch.device("cuda")),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and SM121 CUDA device",
 )
 
 

@@ -219,9 +219,7 @@ def _combine_norm_512(
             )
 
 
-NO_NORM_RANKS: tuple[int, ...] = (256, 320)
-SM120_TILED_MIN_TOKENS = 2048
-SM121_TILED_MIN_TOKENS = 4096
+SM121_NO_NORM_RANKS: tuple[int, ...] = (256, 320)
 
 
 def supports_triton_combine_norm(
@@ -951,11 +949,11 @@ def supports_tiled_combine_down(
         return False
     cap = torch.cuda.get_device_capability(device)
     if cap == (12, 1):
-        if following_lowrank not in NO_NORM_RANKS:
+        if following_lowrank not in SM121_NO_NORM_RANKS:
             return False
-        min_tokens = SM121_TILED_MIN_TOKENS
+        min_tokens = 4096
     elif cap == (12, 0):
-        min_tokens = SM120_TILED_MIN_TOKENS
+        min_tokens = 4097
     else:
         return False
     if hidden is None:

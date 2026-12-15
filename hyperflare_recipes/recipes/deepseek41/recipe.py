@@ -40,7 +40,6 @@ from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITOR
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
-_DEFAULT_TOKEN_CAPACITY = 128
 
 
 def _rank_costs_table(
@@ -213,15 +212,6 @@ class DeepSeek41Parameters(RecipeParameters):
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
-    token_capacity_explicit: bool = False
-
-    def resolve(self, args, configuration, alias, context):
-        params = super().resolve(args, configuration, alias, context)
-        # CLI resolution precedes GPU selection. Preserve an explicit value even
-        # when it equals the architecture-independent default.
-        if getattr(args, "speculative_token_capacity", None) is not None:
-            params = replace(params, token_capacity_explicit=True)
-        return params
 
     @staticmethod
     def _pcie_dcp_supports_tp3() -> bool:
@@ -326,19 +316,6 @@ class DeepSeek41Parameters(RecipeParameters):
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
-        # fit() copies the root with tensor_parallel set, then validates that
-        # copy before sizing and passing it to Plan. Bind the device default
-        # there, never on the shared recipe or its nested speculation group.
-        if (context.gpus and context.root is self and self is not context.defaults
-                and self.tensor_parallel == len(context.gpus)):
-            if "--speculative-token-capacity" in context.explicit_flags:
-                object.__setattr__(self, "token_capacity_explicit", True)
-            spec = self.speculation
-            if (not self.token_capacity_explicit and self.max_concurrency >= 32
-                    and spec is not None and spec.draft_tokens and spec.token_capacity == _DEFAULT_TOKEN_CAPACITY
-                    and not self.tiered_moe_offload.enabled
-                    and all(gpu.capability == (12, 0) for gpu in context.gpus)):
-                object.__setattr__(self, "speculation", replace(spec, token_capacity=512))
         super().validate(context)
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
@@ -805,7 +782,7 @@ RECIPE = Recipe(
         speculation=SpeculationParameters(
             draft_tokens=7,
             max_draft_tokens=7,
-            token_capacity=_DEFAULT_TOKEN_CAPACITY,
+            token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
             graph_budget=64,

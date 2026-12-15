@@ -274,7 +274,6 @@ def _finish_markov_row(
     base_step_stride,
     hist_stride,
     mask_stride,
-    Limits,
     block,
     token,
     inside,
@@ -285,9 +284,6 @@ def _finish_markov_row(
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    if Limits is not None:
-        if tl.load(Limits + row) <= STEP + 1:
-            return
     score = (
         tl.load(Base + row * base_row_stride + STEP * base_step_stride + token, inside, other=0.0).to(tl.float32) + bias
     )
@@ -339,7 +335,6 @@ def _resolve_prev_kernel(
     Bad,
     PreviousMax,
     PreviousArg,
-    Limits,
     Slots,
     Generations,
     LiveRows,
@@ -355,10 +350,6 @@ def _resolve_prev_kernel(
     RUNNING: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if Limits is not None:
-        if tl.load(Limits + row) <= STEP:
-            tl.store(Tokens + row * DEPTH + STEP - 1, 0)
-            return
     previous = _previous(PreviousMax, PreviousArg, row, BLOCKS, PAD)
     prior_block = tl.arange(0, PAD)
     previous_maxima = tl.load(
@@ -387,7 +378,6 @@ def _reduce_lse_kernel(
     Valid,
     OutMax,
     OutTotal,
-    Limits,
     Slots,
     Generations,
     LiveRows,
@@ -402,11 +392,6 @@ def _reduce_lse_kernel(
     RUNNING: tl.constexpr,
 ):
     row, step = tl.program_id(0), tl.program_id(1)
-    if Limits is not None:
-        if tl.load(Limits + row) <= step + 1:
-            tl.store(Tokens + row * DEPTH + step, 0)
-            tl.store(Valid + row * DEPTH + step, False)
-            return
     if ACTIVE_DEPTH < DEPTH:
         if step >= ACTIVE_DEPTH:
             tl.store(Tokens + row * DEPTH + step, 0)
@@ -442,6 +427,7 @@ def _normalize_fast(
     TileMass,
     V: tl.constexpr,
     DEPTH: tl.constexpr,
+    ACTIVE_DEPTH: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCKS: tl.constexpr = 0,
     HAS_MASSES: tl.constexpr = False,
@@ -449,17 +435,18 @@ def _normalize_fast(
     block, row, step = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
-    # Skipped rows have no scores or reduction partials. Publish the neutral
-    # distribution without loading scratch left by a different replay.
-    if not tl.load(Valid + row * DEPTH + step):
-        tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), inside)
-        if HAS_MASSES:
-            tl.store(TileMass + (row * DEPTH + step) * BLOCKS + block, (block == 0).to(tl.float32))
-        return
+    if ACTIVE_DEPTH < DEPTH:
+        if step >= ACTIVE_DEPTH:
+            tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), inside)
+            if HAS_MASSES:
+                tl.store(TileMass + (row * DEPTH + step) * BLOCKS + block, (block == 0).to(tl.float32))
+            return
+    valid = tl.load(Valid + row * DEPTH + step)
     maximum = tl.load(OutMax + row * DEPTH + step)
     total = tl.load(OutTotal + row * DEPTH + step)
     score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
-    final_q = tl.exp(score - maximum) / total
+    q = tl.exp(score - maximum) / total
+    final_q = tl.where(valid, q, (token == 0).to(tl.float32))
     tl.store(Scores + (row * DEPTH + step) * V + token, final_q, inside)
     if HAS_MASSES:
         masked_q = tl.where(inside, final_q, 0.0)
@@ -491,7 +478,6 @@ def _markov_step_batched(
     Arg,
     Seeds,
     Offsets,
-    Limits,
     Histogram,
     Slots,
     Generations,
@@ -521,9 +507,6 @@ def _markov_step_batched(
     block = tl.program_id(0)
     r0 = tl.program_id(1) * 2
     r1 = r0 + 1
-    if Limits is not None:
-        if tl.maximum(tl.load(Limits + r0), tl.load(Limits + r1)) <= STEP + 1:
-            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     if STEP == 0:
@@ -566,13 +549,13 @@ def _markov_step_batched(
     _finish_markov_row(
         r0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
     _finish_markov_row(
         r1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
 
@@ -595,7 +578,6 @@ def _markov_step_batched4(
     Arg,
     Seeds,
     Offsets,
-    Limits,
     Histogram,
     Slots,
     Generations,
@@ -623,9 +605,6 @@ def _markov_step_batched4(
     FP8: tl.constexpr,
 ):
     block = tl.program_id(0)
-    if Limits is not None:
-        if tl.max(tl.load(Limits + tl.arange(0, 4)), 0) <= STEP + 1:
-            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     if STEP == 0:
@@ -695,25 +674,25 @@ def _markov_step_batched4(
     _finish_markov_row(
         0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
     _finish_markov_row(
         1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
     _finish_markov_row(
         2, p2, b2, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
     _finish_markov_row(
         3, p3, b3, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-        base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
         block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
 
@@ -736,7 +715,6 @@ def _markov_step_batched8(
     Arg,
     Seeds,
     Offsets,
-    Limits,
     Histogram,
     Slots,
     Generations,
@@ -765,9 +743,6 @@ def _markov_step_batched8(
 ):
     block = tl.program_id(0)
     row_base = tl.program_id(1) * 8
-    if Limits is not None:
-        if tl.max(tl.load(Limits + row_base + tl.arange(0, 8)), 0) <= STEP + 1:
-            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     if STEP == 0:
@@ -852,7 +827,7 @@ def _markov_step_batched8(
             _finish_markov_row(
                 row_base + r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
                 Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-                base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+                base_row_stride, base_step_stride, hist_stride, mask_stride,
                 block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
             )
     else:
@@ -870,7 +845,7 @@ def _markov_step_batched8(
             _finish_markov_row(
                 row_base + r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
                 Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
-                base_row_stride, base_step_stride, hist_stride, mask_stride, Limits,
+                base_row_stride, base_step_stride, hist_stride, mask_stride,
                 block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
             )
 
@@ -893,7 +868,6 @@ def _markov_step(
     Arg,
     Seeds,
     Offsets,
-    Limits,
     Histogram,
     Slots,
     Generations,
@@ -922,9 +896,6 @@ def _markov_step(
     PRE_RESOLVED: tl.constexpr = False,
 ):
     block, row = tl.program_id(0), tl.program_id(1)
-    if Limits is not None:
-        if tl.load(Limits + row) <= STEP + 1:
-            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     if STEP == 0:
@@ -1111,7 +1082,6 @@ class PreparedMarkovProposals:
         workspace=None,
         proposal_capacity=None,
         tile_masses=None,
-        token_limits=None,
     ):
         if base.ndim != 3 or tokens.ndim != 2:
             raise ValueError("fused Markov logits require request, draft and vocabulary dimensions")
@@ -1166,9 +1136,6 @@ class PreparedMarkovProposals:
         if tile_masses is not None:
             _tensor(tile_masses, (batch, depth, norm_blocks), torch.float32, base.device, "proposal tile masses")
         self.tile_masses, self.has_masses = tile_masses, tile_masses is not None
-        if token_limits is not None:
-            _tensor(token_limits, (batch,), torch.int32, base.device, "proposal token limits")
-        self.limits, self.has_limits = token_limits, token_limits is not None
         self.state, self.slots, self.generations, self.live_rows = (requests, slots, generations, live_rows)
         self.seeds, self.offsets = seeds, offsets
         self.batch, self.depth, self.vocab = batch, depth, vocab
@@ -1229,7 +1196,6 @@ class PreparedMarkovProposals:
                         s["bad"],
                         s["maxima"][before],
                         s["arguments"][before],
-                        self.limits,
                         self.slots,
                         self.generations,
                         self.live_rows,
@@ -1272,7 +1238,6 @@ class PreparedMarkovProposals:
                     s["arguments"][after],
                     self.seeds,
                     self.offsets,
-                    self.limits,
                     self.state.histogram,
                     self.slots,
                     self.generations,
@@ -1307,7 +1272,6 @@ class PreparedMarkovProposals:
                     self.valid,
                     s["out_max"],
                     s["out_total"],
-                    self.limits,
                     self.slots,
                     self.generations,
                     self.live_rows,
@@ -1338,6 +1302,7 @@ class PreparedMarkovProposals:
                 (norm_blocks, b, d),
                 V=v,
                 DEPTH=d,
+                ACTIVE_DEPTH=self.active_depth,
                 BLOCK=256,
                 BLOCKS=norm_blocks,
                 HAS_MASSES=self.has_masses,
@@ -1390,27 +1355,23 @@ class PreparedMarkovProposals:
         # Kernel operand positions preserve the prepared tensor layouts and schedule.
         for rop in self.resolve_ops:
             if rop is not None:
-                rop.args = tuple(None if index < 7 else value for index, value in enumerate(rop.args))
+                rop.args = tuple(None if index < 6 else value for index, value in enumerate(rop.args))
         for kernel in self.step_ops:
-            kernel.args = tuple(None if index == 0 or 4 <= index <= 16
+            kernel.args = tuple(None if index in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
                                 else value for index, value in enumerate(kernel.args))
         if self.reduce_lse_op is not None:
             self.reduce_lse_op.args = tuple(
-                None if index < 10 else value for index, value in enumerate(self.reduce_lse_op.args)
+                None if index < 9 else value for index, value in enumerate(self.reduce_lse_op.args)
             )
             self.norm_op.args = (None, None, None, None, None)
         else:
             self.norm_op.args = tuple(None if index < 8 else value for index, value in enumerate(self.norm_op.args))
         self.base = self.pending = self.tokens = self.probabilities = self.valid = None
-        self.seeds = self.offsets = self.tile_masses = self.limits = None
+        self.seeds = self.offsets = self.tile_masses = None
         self.scratch = None
         return self
 
-    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets, *, tile_masses=None, token_limits=None):
-        if (token_limits is not None) != self.has_limits:
-            raise ValueError("proposal token limits must match the prepared contract")
-        if token_limits is not None:
-            _tensor(token_limits, (self.batch,), torch.int32, base.device, "proposal token limits")
+    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets, *, tile_masses=None):
         if (tile_masses is not None) != self.has_masses:
             raise ValueError("proposal tile masses must match the prepared contract")
         scratch = {name: torch.empty(shape, dtype=dtype, device=base.device)
@@ -1419,22 +1380,22 @@ class PreparedMarkovProposals:
             before, after = (step - 1) % 2, step % 2
             if rop is not None:
                 rargs = list(rop.args)
-                rargs[:7] = (pending, tokens, scratch["lse_max"], scratch["bad"],
-                             scratch["maxima"][before], scratch["arguments"][before], token_limits)
+                rargs[:6] = (pending, tokens, scratch["lse_max"], scratch["bad"],
+                             scratch["maxima"][before], scratch["arguments"][before])
                 launch_triton(rop.kernel, rop.compiled, tuple(rargs), rop.grid, **rop.options)
             args = list(operation.args)
             args[0], args[4], args[5], args[6] = base, pending, tokens, probabilities
-            args[7:17] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
+            args[7:16] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
                 scratch["maxima"][before], scratch["arguments"][before],
-                scratch["maxima"][after], scratch["arguments"][after], seeds, offsets, token_limits)
+                scratch["maxima"][after], scratch["arguments"][after], seeds, offsets)
             launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
         last = (self.active_depth - 1) % 2
         if self.reduce_lse_op is not None:
             rl = self.reduce_lse_op
             rl_args = list(rl.args)
-            rl_args[:10] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
+            rl_args[:9] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
                 scratch["maxima"][last], scratch["arguments"][last], tokens, valid,
-                scratch["out_max"], scratch["out_total"], token_limits)
+                scratch["out_max"], scratch["out_total"])
             launch_triton(rl.kernel, rl.compiled, tuple(rl_args), rl.grid, **rl.options)
             no = self.norm_op
             launch_triton(

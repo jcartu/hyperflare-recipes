@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hyperflare_recipes.recipes.qwen38.hyperconnection import supports_hc_mxfp8_layer01
+from hyperflare_recipes.recipes.qwen38.hyperconnection import supports_sm121_hc_mxfp8_layer01
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_only_mlp,
     launch_embed_broadcast_down_weff,
@@ -173,10 +173,10 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
     tokens, hidden = 512, 2048
-    assert supports_hc_mxfp8_layer01(tokens, hidden, 256, torch.device("cpu"))
-    assert not supports_hc_mxfp8_layer01(tokens, 2560, 256, torch.device("cpu"))
-    assert not supports_hc_mxfp8_layer01(tokens, hidden, 320, torch.device("cpu"))
-    assert not supports_hc_mxfp8_layer01(256, hidden, 256, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(tokens, hidden, 256, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(tokens, 2560, 256, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(tokens, hidden, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(256, hidden, 256, torch.device("cpu"))
 
     mod = torch.nn.Module()
     mod.hidden_size = hidden

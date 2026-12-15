@@ -14,7 +14,7 @@ from ignition.components.state import gather_rows
 from .decoder import PreparedDecoder
 from .draft_state import DRAFT_RAW_FIELDS, DraftMetadata
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
-from .mtp import MTPScratch, PreparedMTP, draft_step
+from .mtp import MTPScratch, PreparedMTP
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN, PreparedSpeculativeCommit,
     PreparedSpeculativeDistributions, PreparedStochasticVerification, SpeculativeRngState,
@@ -77,12 +77,12 @@ class SpeculativePreparation:
     def buffers(self):
         return {"draft_page_tables": self.draft_tables}
 
-    def mtp(self, metadata, name, *, cache_only=False, allow_triton_gate=False, draft_reuse=False):
+    def mtp(self, metadata, name, *, cache_only=False, allow_triton_gate=False):
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
             metadata.token_ids, metadata.hidden, self.cache[self.mtp_layer_idx], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
             name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only,
-            allow_triton_gate=allow_triton_gate, draft_reuse=draft_reuse, **self.collectives)
+            allow_triton_gate=allow_triton_gate, **self.collectives)
         self.mtp_modules.append(module)
         return module
 
@@ -223,8 +223,7 @@ class PreparedSpeculativeRound:
             gdn_in_place=width == 1 and owner.gdn_records is not None, **qsa_shard, **owner.collectives)
         owner.decoders.append(getattr(self.decoder, "forward", self.decoder))
         self.draft_metadata = owner.draft_metadata(batch, batch)
-        self.draft = (owner.mtp(self.draft_metadata, f"{name}.draft", draft_reuse=self.effective_width > 2)
-                      if self.effective_width > 1 else None)
+        self.draft = owner.mtp(self.draft_metadata, f"{name}.draft") if self.effective_width > 1 else None
         self.absorb_metadata = owner.draft_metadata(tokens, batch)
         self.absorb = owner.mtp(self.absorb_metadata, f"{name}.absorb", cache_only=True)
         self.before = torch.zeros(batch, dtype=torch.int64, device=device)
@@ -357,7 +356,7 @@ class PreparedSpeculativeRound:
         base_offset = torch.where(o.draft_rng_generation[safe] == o.requests.generation[safe],
                                   o.draft_rng_offset[safe], 0)
         seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
-        draft_result = draft_metadata = anchors = None
+        draft_result = draft_metadata = None
         for index, proposal in enumerate(proposals):
             hidden = previous if index == 0 else draft_result.residual[draft_metadata.output_indices]
             tokens = pending if index == 0 else drafts[:, index - 1]
@@ -365,7 +364,8 @@ class PreparedSpeculativeRound:
             draft_active = active if token_limits is None else active & (index < token_limits - 1)
             draft_metadata = self.draft_metadata.set(slots, draft_active.long(), before - 1 + index,
                 tokens, hidden, rope, o.draft_tables, capacity=1)
-            draft_result, anchors = draft_step(self.draft, draft_metadata, anchors)
+            draft_result = self.draft(draft_metadata.token_ids, draft_metadata.hidden,
+                                      draft_metadata.qsa, draft_metadata.output_indices)
             sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
             proposal_scratch = bind_scratch(proposal.layout, device=slots.device)
             probabilities = proposal.run(proposal_scratch, draft_result.logits.view(b, 1, -1),

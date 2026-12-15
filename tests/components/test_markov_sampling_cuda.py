@@ -347,39 +347,3 @@ def test_packed_proposal_capacity_matches_full_prefix_under_replay(capacity, voc
         assert (tokens[:, capacity:] == 0).all() and not valid[:, capacity:].any()
         assert (probabilities[:, capacity:, 0] == 1).all()
         assert (probabilities[:, capacity:, 1:] == 0).all()
-
-
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 64])
-def test_ragged_markov_replay_matches_full_offered_prefixes(batch):
-    full = fixture(batch=batch, depth=7, vocab=1024, rank=256)
-    limits = torch.full((batch,), 8, dtype=torch.int32, device="cuda")
-    tokens = torch.empty_like(full.tokens)
-    probabilities = torch.empty_like(full.probabilities)
-    valid = torch.empty_like(full.valid)
-    bounded = PreparedMarkovProposals(
-        full.base, full.embedding, full.head, full.pending, tokens, probabilities, valid,
-        full.state, full.slots, full.generations, full.live_rows, full.seeds, full.offsets,
-        token_limits=limits,
-    )
-    bounded.prepare()
-    bounded.functional(session=None)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        full()
-        bounded.run(full.base, full.pending, tokens, probabilities, valid, full.seeds, full.offsets,
-                    token_limits=limits)
-    rows = torch.arange(batch, device="cuda")
-    for ceilings in (rows % 9, 8 - rows % 9, torch.ones_like(rows), torch.zeros_like(rows)):
-        limits.copy_(ceilings)
-        full.offsets.add_(28)
-        probabilities.fill_(float("nan"))
-        tokens.fill_(777)
-        valid.fill_(True)
-        graph.replay()
-        keep = torch.arange(1, 8, device="cuda")[None, :] < limits[:, None]
-        assert torch.equal(tokens, torch.where(keep, full.tokens, 0))
-        assert torch.equal(valid, full.valid & keep)
-        assert torch.equal(probabilities[keep].view(torch.int32), full.probabilities[keep].view(torch.int32))
-        assert (probabilities[~keep][:, 0] == 1).all()
-        assert not probabilities[~keep][:, 1:].count_nonzero()
-    graph.reset()

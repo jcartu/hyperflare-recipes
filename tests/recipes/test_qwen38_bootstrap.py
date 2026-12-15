@@ -875,7 +875,6 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
     assert errors.empty(), errors.get()
 
 
-@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
 @pytest.mark.parametrize(
     "mode,verification,tokens,expected_flag",
     [
@@ -886,24 +885,23 @@ def test_qwen38_prefill_dma_all_reduce_coexists_with_ple_readiness_barrier_tp2()
         ("prefill", False, 64, True),
     ],
 )
-def test_qwen38_decoder_rank320_triton_gate_dispatch_boundary(
-    monkeypatch, capability, mode, verification, tokens, expected_flag
+def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
+    monkeypatch, mode, verification, tokens, expected_flag
 ):
-    """Both SM120 and SM121 admit the full-width decode and verification gate from 128 rows."""
+    """PreparedDecoder forwards allow_triton_gate for unsharded rank=320 on SM121 at >=128 tokens for decode/verification."""
     import hyperflare_recipes.components.hyperconnection_gate as hc_gate_mod
 
     decoder_mod, weights, scratch, state, qsa_states, events = _build_stub_decoder_env(
         monkeypatch, tokens=tokens, rows=1, mode=mode, hc_lowrank=320, world_size=1
     )
-    monkeypatch.setattr(hc_gate_mod, "_is_sm120", lambda _dev: capability == (12, 0))
-    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: capability == (12, 1))
+    monkeypatch.setattr(hc_gate_mod, "_is_sm121", lambda _dev: True)
     decoder_mod.PreparedDecoder(
         weights, scratch, state, qsa_states, None, None, None,
-        None, None, None, session=None, name="r320", verification=verification,
+        None, None, None, session=None, name="sm121_r320", verification=verification,
     )
-    assert events["hc_triton_gate"]["r320.layer0.attn_hc"] is expected_flag
-    assert events["hc_triton_gate"]["r320.layer0.mlp_hc"] is expected_flag
-    assert events["hc_triton_gate"]["r320.final_mixer"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.layer0.attn_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.layer0.mlp_hc"] is expected_flag
+    assert events["hc_triton_gate"]["sm121_r320.final_mixer"] is expected_flag
 
 
 def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypatch):

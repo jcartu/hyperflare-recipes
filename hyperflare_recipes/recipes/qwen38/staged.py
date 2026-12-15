@@ -23,7 +23,6 @@ from ignition.preparation.scratch import bind_scratch
 from .attention import QSAMetadata
 from .decoder_state import DecoderRuntime
 from .draft_state import DRAFT_RAW_FIELDS
-from .mtp import draft_step
 from .ple import PLEMetadata
 
 
@@ -577,7 +576,7 @@ class _SpeculativeBeginStage:
             0,
         )
         seed = requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
-        draft_result = draft_metadata = anchors = None
+        draft_result = draft_metadata = None
         for index, proposal in enumerate(self.proposals):
             hidden = previous if index == 0 else draft_result.residual[draft_metadata.output_indices]
             tokens = pending if index == 0 else drafts[:, index - 1]
@@ -586,7 +585,9 @@ class _SpeculativeBeginStage:
             draft_metadata = self.draft_metadata.set(
                 slots, draft_active.long(), before - 1 + index, tokens, hidden, rope, self.draft_tables, capacity=1
             )
-            draft_result, anchors = draft_step(self.draft, draft_metadata, anchors)
+            draft_result = self.draft(
+                draft_metadata.token_ids, draft_metadata.hidden, draft_metadata.qsa, draft_metadata.output_indices
+            )
             sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
             proposal_scratch = bind_scratch(proposal.layout, device=slots.device)
             probabilities = proposal.run(

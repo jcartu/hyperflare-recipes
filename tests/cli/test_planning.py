@@ -533,7 +533,7 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:
-        expected = (32, 4096, 512) if model.recipe.name == "deepseek41" else default_tuple
+        expected = default_tuple
     else:
         exp_conc, exp_chunk, exp_cap = expected
         expected = (
@@ -561,7 +561,7 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
     assert plan.speculation.packed_verification is packed
     assert plan.speculation.draft_prefix_selection == model.recipe.speculation.draft_prefix_selection
     record = plan.to_dict()
-    assert record["speculative_token_capacity"] == plan.speculative_token_capacity
+    assert record["speculative_token_capacity"] == expected[2]
     assert record["speculation"]["packed_verification"] is packed
     assert record["speculation"]["draft_prefix_selection"] == model.recipe.speculation.draft_prefix_selection
 

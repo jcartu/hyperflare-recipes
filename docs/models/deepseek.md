@@ -51,11 +51,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).
-- **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 64-graph
-  budget). Resident SM120 plans at concurrency 32 through 64 default to 512
-  packed target rows. Other resident plans default to 128 rows. An explicit
-  `--speculative-token-capacity` takes precedence. `--speculative-method dfly2`
-  selects DFLY2 (max 5 drafts, required for `--draft-body-quantization`). Independent
+- **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 128-row
+  packed target cap, 64-graph budget; `--speculative-method dfly2` selects
+  DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
   draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
   BF16 head; extra quantized copy not in initial weight estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).

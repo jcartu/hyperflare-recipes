@@ -683,10 +683,11 @@ class PreparedDecoder:
         att_mxfp8_buffers = att_mxfp8_ba_buffers = None
         mxfp8_pack_cols = mxfp8_ba_pack_cols = 0
         allow_triton_gate = state.mode == "prefill" and not verification
-        from hyperflare_recipes.components.hyperconnection_gate import _is_sm120, _is_sm121
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
         allow_hc_triton_gate = allow_triton_gate or (
-            state.tokens >= 128 and (_is_sm120(scratch.hidden.device) or _is_sm121(scratch.hidden.device))
+            _is_sm121(scratch.hidden.device)
+            and state.tokens >= 128
         )
         if (
             self.pipelined_prefill
@@ -869,17 +870,23 @@ class PreparedDecoder:
         warmed_mxfp8_pack_modes: set[str] = set()
         warmed_a4_route_pack = False
         self._tail_reductions = ()
-        from .hyperconnection import supports_hc_mxfp8, supports_hc_mxfp8_layer01
+        from .hyperconnection import supports_sm121_hc_mxfp8_layer01
+        from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
         from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
             and not self.pipelined_prefill
             and not self.row_shard_dma
-            and not any_sharded_hc
-            and supports_hc_mxfp8(self.tokens, g.hidden_size, g.hc_lowrank, source.device, runtime=runtime)
+            and runtime is None
+            and self.tokens >= 4096
+            and self.tokens % 128 == 0
+            and g.hidden_size % 128 == 0
+            and g.hc_lowrank in SM121_NO_NORM_RANKS
+            and _is_sm121(source.device)
         )
-        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_hc_mxfp8_layer01(
+        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_sm121_hc_mxfp8_layer01(
             self.tokens, g.hidden_size, g.hc_lowrank, source.device
         )
         can_fuse_layer1_mxfp8 = can_fuse_layer0_mxfp8 and _supports_fused_ple_triton(

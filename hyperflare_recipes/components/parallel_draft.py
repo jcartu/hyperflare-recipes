@@ -11,6 +11,7 @@ import inspect
 import torch
 import triton
 import triton.language as tl
+
 from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
@@ -322,7 +323,6 @@ def align_proposal_draft_ctx(
     width: int,
     logit_offset: int,
     active: torch.Tensor | None = None,
-    query_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Align proposal ``head_hidden`` to dense ``(batch * width, hidden)`` verification columns."""
     hh = _head_hidden_3d(features, batch=batch)
@@ -331,27 +331,9 @@ def align_proposal_draft_ctx(
     cols = torch.arange(width, device=hh.device, dtype=torch.int64)
     src_col = (cols - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
     aligned = hh[:, src_col]
-    if query_lengths is not None:
-        keep = cols[None, :] < query_lengths[:batch, None]
-        if active is not None:
-            keep = keep & active[:, None]
-        aligned = torch.where(keep[:, :, None], aligned, 0)
-    elif active is not None:
-        aligned = torch.where(active[:, None, None], aligned, 0)
+    if active is not None:
+        aligned = torch.where(active[:, None, None], aligned, aligned.new_zeros(()))
     return aligned.reshape(batch * width, hh.shape[-1]).contiguous()
-
-
-@triton.jit
-def _pack_draft_context(Hidden, Requests, Positions, Starts, Output, row_stride, col_stride,
-                        DEPTH: tl.constexpr, H: tl.constexpr, OFFSET: tl.constexpr, BLOCK: tl.constexpr):
-    token = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    live = tl.load(Positions + token) >= 0
-    row = tl.load(Requests + token, live, other=0)
-    start = tl.load(Starts + row, live, other=0)
-    step = tl.minimum(tl.maximum(token - start - 1 + OFFSET, 0), DEPTH - 1)
-    values = tl.load(Hidden + row * row_stride + step * col_stride + cols, live & (cols < H), other=0.)
-    tl.store(Output + token * H + cols, values, cols < H)
 
 
 def gather_packed_draft_ctx(
@@ -366,16 +348,7 @@ def gather_packed_draft_ctx(
     if hh is None:
         return None
     t_pack = int(metadata.positions.shape[0])
-    if hh.is_cuda and hh.stride(-1) == 1:
-        # Gather directly into the fixed verification capacity. Padded tokens
-        # neither load a hidden vector nor materialize a dense intermediate.
-        hidden = hh.shape[-1]
-        out = hh.new_empty((t_pack, hidden))
-        torch.library.wrap_triton(_pack_draft_context)[(t_pack, triton.cdiv(hidden, 1024))](
-            hh, metadata.requests, metadata.positions, metadata.query_start_loc, out,
-            hh.stride(0), hh.stride(1), hh.shape[1], hidden, logit_offset, 1024)
-        return out
-    req = metadata.requests.long().clamp(0, batch - 1)
+    req = metadata.requests.long()
     col = torch.arange(t_pack, device=hh.device, dtype=torch.int64) - metadata.query_start_loc[req].long()
     src_col = (col - 1 + logit_offset).clamp(0, hh.shape[1] - 1)
     gathered = hh[req, src_col]
@@ -514,17 +487,6 @@ class PreparedParallelDraftRound:
             **({"vocabulary_parallel": True} if (self.vocabulary_parallel or self.sparse_verification) else {}),
             **({"compact_logits": True} if request_compact_target_logits else {}),
         )
-        if proposal_only:
-            from .tiered_moe_offload import TieredMoeRuntime
-
-            weights = getattr(o, "target_weights", None) or o.weights
-            runtime = TieredMoeRuntime.from_weights(weights)
-            self._target_uses_draft_ctx = bool(runtime is not None and runtime.uses_draft_ctx)
-        else:
-            self._target_uses_draft_ctx = bool(
-                getattr(self.decoder, "accepts_draft_ctx", False)
-                or getattr(self.decoder, "supports_early_embed_prefetch", False)
-            )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
         self.supports_early_engram_publish = _decoder_accepts_prepublished_raw_history(self.decoder)
         self.context = None if proposal_only else forwards.context(
@@ -780,7 +742,7 @@ class PreparedParallelDraftRound:
             self.full_proposal = PreparedMarkovProposals(base, o.weights.draft.markov_embedding, head,
                 self.markov_token, self.drafts, self.probabilities, self.valid, o.requests,
                 o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
-                self.seed, self.base_offset, workspace=None, token_limits=o.inputs.query_lengths[:b],
+                self.seed, self.base_offset, workspace=None,
                 proposal_capacity=min(w - 1, self.target_token_capacity - 1))
             self.full_proposal.prepare()
             runtime = getattr(o, "result_runtime", None)
@@ -1107,7 +1069,6 @@ class PreparedParallelDraftRound:
             width=self.width,
             logit_offset=ctx_offset,
             active=active,
-            query_lengths=query_lengths,
         )
         if ctx_aligned is None:
             return False
@@ -1353,27 +1314,16 @@ class PreparedParallelDraftRound:
         candidates_filled = False
         if self.draft is not None:
             block = o.block_size
-            samples = b * block
             if fused_draft_inputs is not None:
                 draft_inputs = fused_draft_inputs
                 draft_lengths = fused_draft_lengths
             else:
                 draft_inputs = torch.full((b, block), o.weights.config.draft.noise_token, dtype=torch.int64, device=device)
                 draft_inputs[:, 0].copy_(candidates[:, 0])
-                # DSpark needs the entire noncausal noise block, but its sliced
-                # Markov head consumes only the requested prefix. A learned
-                # confidence head or target predictor still needs column zero
-                # of a pending-only lane, not the next packed lane's vector.
-                proposing = active
-                if (self.markov is not None and o.logit_offset == 0
-                        and getattr(self.draft, "logit_pre_sliced", False)):
-                    samples = b * (w - 1)
-                    if draft_confidence is not None and not self._target_uses_draft_ctx:
-                        proposing = limits > 1
-                draft_lengths = proposing.int() * block
+                draft_lengths = active.int() * block
             draft_metadata = Metadata.pack(before, draft_lengths, states,
                 o.inputs.page_tables, draft_inputs, o.inputs.live_rows,
-                token_capacity=b * block, sample_count=samples, rotary_offset=offsets,
+                token_capacity=b * block, sample_count=b * block, rotary_offset=offsets,
                 page_row_indices=safe,
                 fuse_decode_prologue=self.fuse_decode_prologue)
             result = self.draft(draft_metadata)
@@ -1470,8 +1420,7 @@ class PreparedParallelDraftRound:
                 else:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
-                    self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset,
-                                           token_limits=limits)
+                    self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset)
                 if can_fuse_prologue and self.proposal_block is None and valid.is_contiguous() and drafts.is_contiguous():
                     torch.library.wrap_triton(_draft_post_propose_kernel)[(1,)](
                         valid, drafts, active, limits, candidates,
@@ -1624,8 +1573,7 @@ class PreparedParallelDraftRound:
         early_embed_prefetched = (
             False
             if defer_early_embed_prefetch
-            else self._maybe_early_embed_prefetch(candidates, features, active=active, confidence=draft_confidence,
-                                                   query_lengths=limits)
+            else self._maybe_early_embed_prefetch(candidates, features, active=active, confidence=draft_confidence)
         )
         proposal = DraftProposalState(
             before, active, candidates, drafts, valid, base_offset, draft_metadata, features,

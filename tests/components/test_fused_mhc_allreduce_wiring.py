@@ -443,6 +443,44 @@ def test_sentinel_storage_requires_disjoint_byte_ranges(monkeypatch, world):
     assert state.eager_slot == 0
 
 
+@pytest.mark.parametrize("world", [2, 4])
+def test_fits_requires_consistent_rank_world_and_live_slots(monkeypatch, world):
+    from b12x.norm.mhc import _split_lagged
+
+    _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 0))
+    monkeypatch.setattr(_split_lagged, "_available_sm_count", lambda *args, **kwargs: 188)
+    monkeypatch.setattr(_split_lagged, "_device_sm_count", lambda _: 188)
+    runtime = _MockPCIeAllReduceRuntime(world_size=world, rank=world - 1, device="cuda:0")
+    state = runtime.channel._state
+
+    def fits():
+        return PreparedFusedMhcAllReducePostYNorm.fits(
+            runtime, 32, 5120, torch.bfloat16, device=torch.device("cuda:0")
+        )
+
+    assert fits()
+    for owner, field, value in (
+        (runtime, "rank", world),
+        (runtime.channel, "rank", 0),
+        (state, "rank", 0),
+        (runtime, "world_size", 3),
+        (runtime, "single_channel", False),
+        (runtime.channel, "_eager_ptrs", None),
+        (state, "eager_ptrs", None),
+        (state, "signal_table_address", 0),
+        (state, "signal_ptrs", (0,) * world),
+        (state, "eager_tables", (0x100000, 0)),
+        (state, "eager_tables", (0x100000, 0x100081)),
+        (state, "eager_buffer_bytes", 5120),
+        (state, "plain_payload_ready_region_packs", 0),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, field, value)
+            assert not fits(), field
+    assert state.eager_slot == 0
+
+
 @pytest.mark.parametrize("name", ["_POINTER_TABLE_BYTES", "_SIGNAL_BYTES"])
 def test_fits_rejects_unknown_oneshot_storage_layout(monkeypatch, name):
     from b12x.comm.pcie import pcie_oneshot

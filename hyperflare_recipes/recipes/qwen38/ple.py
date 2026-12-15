@@ -1128,7 +1128,7 @@ class PreparedPLE:
 
     def prepare_residual_down_mix(self, layer1_hc) -> bool:
         """Warm up fused PLE residual combine + factored layer-1 down projection + MXFP8 gate."""
-        from .hyperconnection import supports_hc_mxfp8_layer01
+        from .hyperconnection import supports_sm121_hc_mxfp8_layer01
         from hyperflare_recipes.components.hyperconnection_combine import (
             warmup_ple_combine_down_no_norm,
         )
@@ -1137,7 +1137,7 @@ class PreparedPLE:
         if (
             not self._fused_triton
             or self.scratch is None
-            or not supports_hc_mxfp8_layer01(
+            or not supports_sm121_hc_mxfp8_layer01(
                 self.tokens, self.hidden_size, layer1_hc.lowrank, self.device
             )
             or layer1_hc.injection is None
