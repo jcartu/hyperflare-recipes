@@ -1376,6 +1376,39 @@ def test_oversized_launch_rejected_before_advancing_eager_slot(monkeypatch):
     assert peer_state["calls"][-1]["peer_table_address"] == runtime.channel._state.eager_tables[1]
 
 
+def test_launch_rejects_incomplete_phases_and_channel_mismatch_without_advancing_slot(monkeypatch):
+    tokens, hidden, world = 2, 4096, 2
+    _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.mhc_overlap.register_finalizer",
+        lambda session, fn: None,
+    )
+    runtime = _MockPCIeAllReduceRuntime(world_size=world, rank=0)
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    residual = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+    prev_post = torch.ones((tokens, 4), dtype=torch.float32)
+    prev_comb = torch.eye(4, dtype=torch.float32).expand(tokens, -1, -1).contiguous()
+    pre_mix = torch.ones((tokens, 4), dtype=torch.float32)
+    fused = PreparedFusedMhcAllReducePostYNorm(
+        (x, residual, prev_post, prev_comb),
+        _make_mhc_weights(hidden, torch.bfloat16),
+        runtime=runtime,
+        session=object(),
+        norm_eps=1e-6,
+    )
+    fused._runners = {(False, 0): object(), (True, 0): object()}
+
+    with pytest.raises(RuntimeError, match="requires all channel phases to be prepared"):
+        fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
+    assert runtime.channel._state.eager_slot == 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.channel, "rank", 1)
+        with pytest.raises(ValueError, match="channel does not match the prepared rank and device"):
+            fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
+    assert runtime.channel._state.eager_slot == 0
+
+
 def test_runtime_operand_validation_rejects_bad_layout_dtype_and_alignment(monkeypatch):
     """_cluster_mhc_allreduce_post_y_norm rejects non-contiguous, mistyped, or misaligned operands before slot consumption."""
     tokens, hidden, world = 8, 5120, 4

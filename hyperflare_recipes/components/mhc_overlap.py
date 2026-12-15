@@ -1118,6 +1118,9 @@ class PreparedFusedMhcAllReducePostYNorm:
             )
         if (channel.rank, channel.world_size, channel.device) != (self.rank, self.world_size, self.device):
             raise ValueError("fused mHC channel does not match the prepared rank and device")
+        required_phases = ((False, 0), (True, 0), (True, 1))
+        if any(phase not in self._runners for phase in required_phases):
+            raise RuntimeError("fused mHC requires all channel phases to be prepared before launch")
         sentinel_cap = _channel_sentinel_capacity_bytes(channel)
         if sentinel_cap is None:
             raise ValueError(
