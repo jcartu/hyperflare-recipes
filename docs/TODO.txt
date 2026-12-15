@@ -119,6 +119,12 @@
     after all 111 graphs capture. Preserve bounded package loading and validate
     the complete package through native serving.
 
+[ ] Execute fused mHC PCIe TP2/TP4 channel preparation, launch, and graph replay
+    on multi-GPU SM120 or newer. With two and four assigned GPUs, run
+    `FLARE_RUN_TP_CUDA_TESTS=1 pytest tests/components/test_fused_mhc_allreduce_cuda.py`.
+    The single-GPU live-state capacity test does not qualify cross-rank
+    communication. Close when both multi-GPU parametrizations pass.
+
 [ ] Qualify the dedicated fused mHC AllReduce cluster selector in
     DeepSeek V4.1 after advancing the FlashInfer pin to expose it.
     Measure matched TP4 SM120 PCIe exports and verify capture and replay

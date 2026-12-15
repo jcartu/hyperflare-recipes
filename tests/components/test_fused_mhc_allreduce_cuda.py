@@ -1,20 +1,102 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Live PCIe oneshot channels retain fused mHC preparation and launch support."""
+"""Live PCIe oneshot state validates sentinel capacity and fused mHC replay."""
 
 import os
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-pytestmark = pytest.mark.skipif(
+single_gpu_cuda = pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA device and FLARE_RUN_CUDA_TESTS=1",
+)
+multi_gpu_cuda = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
     reason="requires assigned CUDA devices and FLARE_RUN_TP_CUDA_TESTS=1",
 )
+
+
+@single_gpu_cuda
+@pytest.mark.parametrize("world", [2, 4])
+def test_live_pcie_sentinel_capacity_on_one_gpu(world):
+    from b12x.comm.pcie import pcie_oneshot
+
+    from hyperflare_recipes.components.mhc_overlap import (
+        _channel_sentinel_capacity_bytes,
+    )
+
+    device = torch.device("cuda", 0)
+    shard_bytes = 64 * 1024
+    policy = (False, False, False, True, False)
+    storage_shards = pcie_oneshot._eager_storage_shards(
+        world, policy, sentinel=True
+    )
+    payload_shards = pcie_oneshot._eager_storage_shards(world, policy)
+    slot_bytes = shard_bytes * storage_shards
+    eager0_offset = pcie_oneshot._align_up(
+        pcie_oneshot._SIGNAL_BYTES, pcie_oneshot.IPC_SLAB_ALIGNMENT
+    )
+    eager1_offset = eager0_offset + pcie_oneshot._align_up(
+        slot_bytes, pcie_oneshot.IPC_SLAB_ALIGNMENT
+    )
+    slab_bytes = eager1_offset + slot_bytes
+    slabs = [
+        torch.zeros(slab_bytes, dtype=torch.uint8, device=device)
+        for _ in range(world)
+    ]
+    rank_data = [
+        torch.empty(
+            3 * pcie_oneshot._POINTER_TABLE_BYTES,
+            dtype=torch.uint8,
+            device=device,
+        )
+        for _ in range(world)
+    ]
+    signal_ptrs = tuple(slab.data_ptr() for slab in slabs)
+    eager_ptrs = tuple(
+        tuple(slab.data_ptr() + offset for slab in slabs)
+        for offset in (eager0_offset, eager1_offset)
+    )
+
+    ext_type = getattr(
+        pcie_oneshot, "_CuTeOneshotExt", pcie_oneshot._CuTeOneshotBackend
+    )
+    ext = ext_type()
+    handles = []
+    try:
+        for rank in range(world):
+            handle = ext.init_custom_ar(signal_ptrs, rank_data[rank], rank)
+            handles.append(handle)
+            ext.register_pcie_buffers(
+                handle,
+                eager_ptrs[0],
+                eager_ptrs[1],
+                shard_bytes,
+                policy,
+            )
+            state = ext._state(handle)
+            state.plain_payload_ready_region_packs = (
+                payload_shards * shard_bytes // 16
+            )
+            channel = SimpleNamespace(
+                rank=rank,
+                world_size=world,
+                max_size=shard_bytes,
+                _ext=ext,
+                _ptr=handle,
+                _eager_ptrs=eager_ptrs,
+            )
+            assert _channel_sentinel_capacity_bytes(channel) == shard_bytes
+        torch.cuda.synchronize(device)
+    finally:
+        for handle in handles:
+            ext.dispose(handle)
 
 
 def _rank(rank, world, rendezvous):
@@ -141,6 +223,7 @@ def _rank(rank, world, rendezvous):
         dist.destroy_process_group()
 
 
+@multi_gpu_cuda
 @pytest.mark.parametrize("world", [2, 4])
 def test_live_pcie_channel_prepares_and_launches_fused_mhc(tmp_path, world):
     if torch.cuda.device_count() < world:

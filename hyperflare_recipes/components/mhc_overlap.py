@@ -98,16 +98,39 @@ def _channel_sentinel_capacity_bytes(channel) -> int | None:
     signal_table = getattr(state, "signal_table_address", None)
     cap = getattr(state, "eager_buffer_bytes", None)
     ready_packs = getattr(state, "plain_payload_ready_region_packs", None)
-    if (type(world) is not int or world < 2 or type(rank) is not int or not 0 <= rank < world
-            or getattr(state, "rank", None) != rank or getattr(state, "world_size", None) != world
-            or not _valid_peer_pointers(tables, 2) or tables[1] - tables[0] != _POINTER_TABLE_BYTES
-            or not _valid_peer_pointers((signal_table,), 1)
-            or not _valid_peer_pointers(signals, world)
-            or not isinstance(peers, tuple) or len(peers) != 2
-            or peers != getattr(channel, "_eager_ptrs", None)
-            or not all(_valid_peer_pointers(slot, world) for slot in peers)
-            or type(cap) is not int or cap <= 0 or cap % 16
-            or type(ready_packs) is not int or ready_packs <= 0):
+    identity_valid = (
+        type(world) is int
+        and world >= 2
+        and type(rank) is int
+        and 0 <= rank < world
+        and getattr(state, "rank", None) == rank
+        and getattr(state, "world_size", None) == world
+    )
+    tables_and_signals_valid = (
+        _valid_peer_pointers(tables, 2)
+        and tables[1] - tables[0] == _POINTER_TABLE_BYTES
+        and _valid_peer_pointers((signal_table,), 1)
+        and _valid_peer_pointers(signals, world)
+    )
+    peer_slots_agree = (
+        isinstance(peers, tuple)
+        and len(peers) == 2
+        and peers == getattr(channel, "_eager_ptrs", None)
+        and all(_valid_peer_pointers(slot, world) for slot in peers)
+    )
+    capacity_and_alignment_valid = (
+        type(cap) is int
+        and cap > 0
+        and cap % 16 == 0
+        and type(ready_packs) is int
+        and ready_packs > 0
+    )
+    if not (
+        identity_valid
+        and tables_and_signals_valid
+        and peer_slots_agree
+        and capacity_and_alignment_valid
+    ):
         return None
     # Each slot includes the transport prefix and one incoming sentinel
     # shard per rank. The launch limit only bounds bytes within one shard.
@@ -1115,7 +1138,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         if (getattr(channel, "rank", None), getattr(channel, "world_size", None), getattr(channel, "device", None)) != (self.rank, self.world_size, self.device):
             raise ValueError("fused mHC channel does not match the prepared rank and device")
         required_phases = ((False, 0), (True, 0), (True, 1))
-        if any(phase not in self._runners for phase in required_phases):
+        if any(self._runners.get(phase) is None for phase in required_phases):
             raise RuntimeError("fused mHC requires all channel phases to be prepared before launch")
         sentinel_cap = _channel_sentinel_capacity_bytes(channel)
         if sentinel_cap is None:
@@ -1168,9 +1191,7 @@ class PreparedFusedMhcAllReducePostYNorm:
             slot_bias,
         ) = oneshot_channel_sentinel_params(channel)
         key = (bool(device_slot_selection), int(slot_bias) & 1 if device_slot_selection else 0)
-        runner = self._runners.get(key)
-        if runner is None:
-            raise RuntimeError("fused mHC requires all channel phases to be prepared before launch")
+        runner = self._runners[key]
         stream = (
             torch.cuda.current_stream(residual.device)
             if residual.device.type == "cuda"

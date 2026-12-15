@@ -1396,11 +1396,14 @@ def test_launch_rejects_incomplete_phases_and_channel_mismatch_without_advancing
         session=object(),
         norm_eps=1e-6,
     )
-    fused._runners = {(False, 0): object(), (True, 0): object()}
-
-    with pytest.raises(RuntimeError, match="requires all channel phases to be prepared"):
-        fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
-    assert runtime.channel._state.eager_slot == 0
+    for runners in (
+        {(False, 0): object(), (True, 0): object()},
+        {(False, 0): object(), (True, 0): object(), (True, 1): None},
+    ):
+        fused._runners = runners
+        with pytest.raises(RuntimeError, match="requires all channel phases to be prepared"):
+            fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
+        assert runtime.channel._state.eager_slot == 0
 
     with monkeypatch.context() as patch:
         patch.setattr(runtime.channel, "rank", 1)
