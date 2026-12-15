@@ -69,10 +69,10 @@ class Kimi31Parameters(Kimi3Parameters):
     )
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
-        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype != "fp8":
-            # Each continuation also saves a partial copy of every paged plane.
-            costs = replace(costs, page_bytes=costs.page_bytes + _DRAFT_PAGE_BYTES,
-                            state_row_bytes=costs.state_row_bytes + _DRAFT_PAGE_BYTES)
+        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype == "fp8":
+            # Unit-scale E4M3 halves each full-context draft page and its continuation partial-page copy.
+            costs = replace(costs, page_bytes=costs.page_bytes - _DRAFT_PAGE_BYTES,
+                            state_row_bytes=costs.state_row_bytes - _DRAFT_PAGE_BYTES)
         return super().adjust_rank_costs(costs, context)
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -180,8 +180,8 @@ RECIPE = Recipe(
     b12x_environment=KIMI3.b12x_environment,
     # Graph storage is a planning allowance; actual graph memory is reported after preparation.
     ranks=MappingProxyType({
-        8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_174_976 + _DRAFT_PAGE_BYTES, graph_bytes=3 << 29, page_tokens=128 * 8),
-        16: RankCosts(state_row_bytes=32_869_632, page_bytes=2_174_976 + _DRAFT_PAGE_BYTES, graph_bytes=9 << 29, page_tokens=128 * 16),
+        8: RankCosts(state_row_bytes=63_549_696, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=3 << 29, page_tokens=128 * 8),
+        16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=9 << 29, page_tokens=128 * 16),
     }),
     plain_ranks=MappingProxyType({
         8: RankCosts(state_row_bytes=58_361_088, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),

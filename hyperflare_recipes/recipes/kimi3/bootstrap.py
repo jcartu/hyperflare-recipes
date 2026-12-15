@@ -97,6 +97,12 @@ def _effective_scale_compression(
     return configured, configured
 
 
+def _draft_forward_fields(config, drafting):
+    if drafting and config.draft.window is None and config.draft.kv_dtype != "bf16":
+        return {"draft_kv_dtype": config.draft.kv_dtype}
+    return {}
+
+
 def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
                            expert_scale_compression="csf", extra_fields=None):
     """Scope kernel selections to target geometry, independently of attached drafts.
@@ -592,8 +598,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression)
         forward_namespace = dict(tiered.identity_fields())
-        if drafting and weights.config.draft.window is None:
-            forward_namespace["draft_kv_dtype"] = weights.config.draft.kv_dtype
+        forward_namespace.update(_draft_forward_fields(weights.config, drafting))
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
