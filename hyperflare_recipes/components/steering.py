@@ -114,6 +114,7 @@ def load_sidecar_layers(
     layer_count: int | None = None,
     optional_names: tuple[str, ...] = (),
     metadata: dict[str, str] | None = None,
+    validate_metadata: Callable[[dict[str, str]], None] | None = None,
 ) -> tuple[Mapping[int, T], bytes]:
     """Load, hash, structurally validate, and parse per-layer steering sidecar tensors."""
     resolved = Path(path).expanduser().resolve()
@@ -124,6 +125,8 @@ def load_sidecar_layers(
     tensors = load_safetensors(raw_bytes)
     if metadata is not None:
         metadata.update(load_sidecar_metadata(raw_bytes))
+    if validate_metadata is not None:
+        validate_metadata(metadata if metadata is not None else load_sidecar_metadata(raw_bytes))
     layer_indices: set[int] = set()
     for key in tensors:
         match = key_re.match(key)
@@ -152,9 +155,7 @@ def load_sidecar_layers(
 
 
 def _validate_values(condition: torch.Tensor, message: str) -> None:
-    if torch.compiler.is_compiling() or isinstance(condition, torch._subclasses.FakeTensor):
-        torch._assert_async(condition, message)
-    elif not condition:
+    if not condition:
         raise ValueError(message)
 
 
@@ -164,7 +165,7 @@ def _finite_matrix(tensor, shape, name):
     _validate_values(torch.isfinite(tensor).all(), f"{name} must be finite")
 
 
-@weight_container(("basis", "read_basis", "strength", "attention_gain_delta"))
+@weight_container(("basis", "read_basis", "strength"))
 @dataclass(frozen=True)
 class LayerSteeringV2:
     """Replicated write directions and optional reduced-output read directions for one layer."""
@@ -172,7 +173,6 @@ class LayerSteeringV2:
     basis: torch.Tensor
     strength: float | torch.Tensor
     read_basis: torch.Tensor | None = None
-    attention_gain_delta: torch.Tensor | None = None
 
 
 @weight_container(("layers",))
@@ -183,11 +183,14 @@ class SteeringSidecarV2:
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device, *, hidden_size: int,
-             layer_count: int | None = None, label: str = "v2",
-             allow_legacy_keys: bool = True) -> SteeringSidecarV2:
+             layer_count: int | None = None, label: str = "v2") -> SteeringSidecarV2:
         """Validate full-width CPU weights before allocating their persistent device copies."""
         metadata = {}
         effective = False
+
+        def check_read_site(metadata):
+            if metadata.get("read_site") == "pre_o_proj":
+                raise ValueError("pre_o_proj steering is designed, not implemented; use post_o_proj")
 
         def store(value):
             tensor = persistent_empty(value.shape, torch.float32, device).copy_(value, non_blocking=False)
@@ -196,34 +199,22 @@ class SteeringSidecarV2:
 
         def parse(layer, tensors):
             nonlocal effective
-            if metadata.get("read_site") == "pre_o_proj":
-                raise ValueError("pre_o_proj steering is designed, not implemented; use post_o_proj")
             prefix = f"layers.{layer}."
-            basis = tensors.get(prefix + "basis")
-            direction = tensors.get(prefix + "direction")
-            if (basis is None) == (direction is None):
-                raise ValueError(f"layer {layer} requires exactly one of basis and direction")
-            if direction is not None:
-                _finite_matrix(direction, (hidden_size,), prefix + "direction")
-                basis = direction.unsqueeze(0)
-            elif basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
+            basis = tensors[prefix + "basis"]
+            if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
                 raise ValueError(f"{prefix}basis requires [R,H] with 1 <= rank <= {MAX_SUBSPACE_RANK}")
             rank = basis.shape[0]
             _finite_matrix(basis, (rank, hidden_size), prefix + "basis")
             basis = basis.float()
             norms = basis.norm(dim=1)
             nonzero = norms != 0
-            if (direction is not None and not nonzero[0]) or (nonzero & ((norms - 1).abs() >= 2e-3)).any():
+            if (nonzero & ((norms - 1).abs() >= 2e-3)).any():
                 raise ValueError(f"{prefix}basis rows must be zero or unit-norm")
             gram = basis @ basis.t()
             if (gram.fill_diagonal_(0).abs() >= 2e-3).any():
                 raise ValueError(f"{prefix}basis rows must be orthogonal")
 
-            strength = tensors.get(prefix + "strength")
-            alpha = tensors.get(prefix + "alpha")
-            if (strength is None) == (alpha is None):
-                raise ValueError(f"layer {layer} requires exactly one of strength and alpha")
-            strength = alpha if strength is None else strength
+            strength = tensors[prefix + "strength"]
             if (strength.dtype != torch.float32 or strength.shape not in ((), (rank,))
                     or not torch.isfinite(strength).all() or (strength < 0).any()):
                 raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
@@ -236,28 +227,18 @@ class SteeringSidecarV2:
 
             read = tensors.get(prefix + "read_basis")
             if read is not None:
-                if direction is not None and read.ndim == 1:
-                    read = read.unsqueeze(0)
                 if read.ndim != 2 or read.shape[1] != hidden_size:
                     raise ValueError(f"{prefix}read_basis requires [R,{hidden_size}] for post_o_proj")
                 _finite_matrix(read, (rank, hidden_size), prefix + "read_basis")
-            gain = tensors.get(prefix + "attn_row_gain")
-            if gain is not None:
-                _finite_matrix(gain, (hidden_size,), prefix + "attn_row_gain")
             return LayerSteeringV2(
                 basis=store(basis), strength=store(strength) if strength.ndim else float(strength),
                 read_basis=None if read is None else store(read),
-                attention_gain_delta=None if gain is None else store(gain.float() - 1.0),
             )
 
-        required = ("basis", "strength")
-        optional = ("read_basis",)
-        if allow_legacy_keys:
-            optional += (*required, "direction", "alpha", "attn_row_gain")
-            required = ()
         layers, digest = load_sidecar_layers(
-            path, re.compile(r"layers\.([0-9]+)\.([a-z_]+)\Z"), required, parse, label=label,
-            layer_count=layer_count, optional_names=optional, metadata=metadata,
+            path, re.compile(r"layers\.([0-9]+)\.([a-z_]+)\Z"), ("basis", "strength"), parse, label=label,
+            layer_count=layer_count, optional_names=("read_basis",), metadata=metadata,
+            validate_metadata=check_read_site,
         )
         if not effective:
             raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer with a unit basis")

@@ -17,18 +17,13 @@ from safetensors.torch import save_file
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.steering import STEERING_BUFFER, STEERING_PARAMETER
+from hyperflare_recipes.components.steering import MAX_SUBSPACE_RANK, STEERING_BUFFER, STEERING_PARAMETER
 from hyperflare_recipes.recipes.glm53 import contract as glm_contract
 from hyperflare_recipes.recipes.glm53 import decoder as glm_decoder
 from hyperflare_recipes.recipes.glm53 import stack as glm_stack
 from hyperflare_recipes.recipes.glm53.batch import BatchInputs, PreparedBatch
 from hyperflare_recipes.recipes.glm53.speculative import PreparedRound
-from hyperflare_recipes.recipes.glm53.steering import (
-    MAX_SUBSPACE_RANK,
-    LayerSteering,
-    SteeringSidecar,
-    steer_attention,
-)
+from hyperflare_recipes.recipes.glm53.steering import LayerSteering, SteeringSidecar, steer_attention
 from ignition.components.sampling import DeviceRequestState
 from ignition.components.state import StateLayout
 from ignition.errors import UsageError

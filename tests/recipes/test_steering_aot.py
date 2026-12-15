@@ -18,6 +18,10 @@ from hyperflare_recipes.recipes.deepseek41.steering import (
     steer_attention,
     steer_shared_expert,
 )
+from hyperflare_recipes.recipes.glm53.steering import (
+    LayerSteering as GlmLayerSteering,
+    steer_attention as steer_glm_attention,
+)
 from ignition.preparation.aot import aot_forward
 
 
@@ -144,6 +148,14 @@ class _CudaSteeringStage(_SteeringStage):
         return attention, shared, scalar
 
 
+class _GlmSteeringStage:
+    def __init__(self, steering):
+        self.steering = steering
+
+    def __call__(self, output, token_scale):
+        return steer_glm_attention(output, self.steering, token_scale)
+
+
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
 @torch.no_grad()
 def test_compiled_steering_cuda_graph_rebinds_layer_alpha(tmp_path):
@@ -180,6 +192,63 @@ def test_compiled_steering_cuda_graph_rebinds_layer_alpha(tmp_path):
             assert torch.equal(attention.view(torch.uint16), expected.view(torch.uint16))
             expected[:2, 0] = 2.0 * (1.0 - s * 1.75)
             assert torch.equal(scalar.view(torch.uint16), expected.view(torch.uint16))
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
+@torch.no_grad()
+def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monkeypatch):
+    device = torch.device("cuda")
+    hidden = 4096
+    generator = torch.Generator(device=device).manual_seed(941)
+
+    def make_layer(strength):
+        basis = torch.linalg.qr(
+            torch.randn(hidden, 3, generator=generator, device=device, dtype=torch.float32), mode="reduced"
+        ).Q.t().contiguous()
+        read_basis = torch.randn(3, hidden, generator=generator, device=device, dtype=torch.float32)
+        return GlmLayerSteering(torch.tensor(strength, device=device, dtype=torch.float32), basis, read_basis)
+
+    layers = (
+        make_layer((0.5, 1.0, 1.5)),
+        make_layer((1.25, 0.75, 0.25)),
+    )
+    stages = tuple(_GlmSteeringStage(layer) for layer in layers)
+    output = torch.randn(4, hidden, generator=generator, device=device, dtype=torch.bfloat16)
+    output[0, :2] = torch.tensor([0x8000, 0x7FC1], device=device, dtype=torch.uint16).view(torch.bfloat16)
+    original = output.clone()
+    token_scale = torch.zeros(4, 1, device=device, dtype=torch.float32)
+    args = (output, token_scale)
+
+    def forbid_torch_fallback(*args, **kwargs):
+        raise AssertionError("compiled GLM steering must use wrap_triton")
+
+    monkeypatch.setattr("hyperflare_recipes.components.steering._project_subspace_steering_torch", forbid_torch_fallback)
+    compiled = aot_forward(stages[0], example_args=args, options={"compile_threads": 1, "max_autotune": False})
+    for stage in (*stages, stages[0]):
+        assert compiled.guard_check(stage, args)
+        compiled(stage, args)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [compiled(stage, args) for stage in stages]
+
+    scenarios = (
+        ((0.0, 0.5, 1.0, 0.0), ((1.5, 0.5, 0.25), (0.25, 1.0, 1.5))),
+        ((0.0, 1.0, 0.5, -0.0), ((0.75, 1.25, 0.5), (1.5, 0.25, 1.0))),
+    )
+    for scales, strengths in scenarios:
+        token_scale.copy_(torch.tensor(scales, device=device, dtype=torch.float32).unsqueeze(1))
+        for layer, values in zip(layers, strengths, strict=True):
+            layer.strength.copy_(torch.tensor(values, device=device, dtype=torch.float32))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(output.view(torch.uint16), original.view(torch.uint16))
+        for actual, layer in zip(outputs, layers, strict=True):
+            coefficients = original.float() @ layer.read_basis.t()
+            expected = (original.float() - (coefficients * token_scale * layer.strength) @ layer.basis).to(output.dtype)
+            expected = torch.where(token_scale != 0.0, expected, original)
+            torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2, equal_nan=True)
+            assert torch.equal(actual[0].view(torch.uint16), original[0].view(torch.uint16))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

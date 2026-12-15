@@ -12,11 +12,7 @@ from types import MappingProxyType
 
 import torch
 
-from hyperflare_recipes.components.steering import (
-    MAX_SUBSPACE_RANK,
-    SteeringSidecarV2,
-    project_subspace_steering,
-)
+from hyperflare_recipes.components.steering import SteeringSidecarV2, project_subspace_steering
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -49,7 +45,6 @@ class SteeringSidecar:
             hidden_size=hidden_size,
             layer_count=layer_count,
             label="GLM-5.3",
-            allow_legacy_keys=False,
         )
         layers = {
             index: LayerSteering(layer.strength, layer.basis, layer.read_basis)
