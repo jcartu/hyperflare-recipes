@@ -788,6 +788,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "InPtr": "*bf16",
         "OutPtr": "*bf16",
         "BasisPtr": "*fp32",
+        "ReadBasisPtr": "*fp32",
         "GainPtr": "*fp32",
         "ScalePtr": "*fp32",
         "StrengthPtr": "*fp32",
@@ -795,6 +796,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "in_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
+        "read_basis_row_stride": "i32",
         "scale_row_stride": "i32",
         "strength_stride": "i32",
     }
@@ -810,24 +812,32 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         (4096, 3, True, False, False),
         (4096, 3, True, False, True),
     ):
-        src = ASTSource(
-            fn=_project_subspace_steering_kernel,
-            signature=signature,
-            constexprs={
+        for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
+            variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
+            constexprs = {
                 "HIDDEN": hidden,
                 "RANK": rank,
                 "HAS_STRENGTH": has_strength,
                 "STRENGTH_IS_TENSOR": tensor_strength,
                 "HAS_GAIN": has_gain,
                 "BLOCK_D": 1024,
-            },
-        )
-        compiled = triton.compile(src, target=target, options={"num_warps": 8})
-        assert compiled.asm.get("ptx")
+            }
+            if in_ptr == "constexpr":
+                constexprs["InPtr"] = None
+            src = ASTSource(
+                fn=_project_subspace_steering_kernel,
+                signature=variant_signature,
+                constexprs=constexprs,
+            )
+            compiled = triton.compile(src, target=target, options={"num_warps": 8})
+            assert compiled.asm.get("ptx")
 
 
+@pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton parity check")
-def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_triton_subspace_steering_cuda_matches_torch_reference(
+    monkeypatch: pytest.MonkeyPatch, inplace: bool,
+) -> None:
     import hyperflare_recipes.components.steering as st_mod
 
     ref_fn = st_mod._project_subspace_steering_torch
@@ -837,13 +847,14 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     def _forbid_fallback(*args, **kwargs):
         raise AssertionError("CUDA BF16 Triton test unexpectedly fell back to PyTorch reference")
 
-    for hidden, rank, strength, has_gain in (
-        (5120, 1, 1.35, True),
-        (5120, 1, 1.35, False),
-        (5120, 1, 0.0, True),
-        (2560, 2, 1.35, False),
-        (4096, 3, 1.35, False),
-        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False),
+    for hidden, rank, strength, has_gain, asymmetric in (
+        (5120, 1, 1.35, True, False),
+        (5120, 1, 1.35, False, False),
+        (5120, 1, 0.0, True, False),
+        (2560, 2, 1.35, False, False),
+        (4096, 3, 1.35, False, False),
+        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, False),
+        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), True, True),
     ):
         # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
         backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)
@@ -853,6 +864,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         raw_b = torch.randn((rank, hidden), generator=g, device=dev, dtype=torch.float32)
         basis, _ = torch.linalg.qr(raw_b.t(), mode="reduced")
         basis = basis.t().contiguous()
+        read_basis = torch.randn((rank, hidden), generator=g, device=dev, dtype=torch.float32) if asymmetric else None
         gain = torch.randn((hidden,), generator=g, device=dev, dtype=torch.float32) * 0.05 if has_gain else None
         scales = torch.tensor(
             [[0.0], [-0.0], [0.25], [0.5], [1.0]] + [[float(i % 3) * 0.5] for i in range(12)],
@@ -860,12 +872,20 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
             dtype=torch.float32,
         )
         basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
-        x_orig = x.clone()
-        out_torch = ref_fn(x_orig, basis_2d, strength, scales, gain_delta=gain, inplace=False)
+        x_orig = backing.clone()[::2]
+        out_torch = ref_fn(
+            x_orig, basis_2d, strength, scales, gain_delta=gain,
+            read_input=x_orig if asymmetric else None, read_basis=read_basis, inplace=False,
+        )
         with monkeypatch.context() as mp:
             mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
-            out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, inplace=True)
-        assert out_triton is x
+            out_triton = project_subspace_steering(
+                x, basis, strength, scales, gain_delta=gain,
+                read_input=x if asymmetric else None, read_basis=read_basis, inplace=inplace,
+            )
+        assert (out_triton is x) == inplace
+        if not inplace:
+            assert torch.equal(x.view(torch.uint16), x_orig.view(torch.uint16))
         if rank == 1 and strength != 0.0:
             alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
             with monkeypatch.context() as mp:
@@ -878,21 +898,23 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x_orig[nz_rows].view(torch.uint16))
         assert torch.allclose(out_triton[nz_rows].float(), out_torch[nz_rows].float(), atol=1e-4, rtol=2 * (2**-7))
 
-    # CUDA graph capture + replay toggling live scales in-place (0.0 <-> 1.0)
+    # Capture rank-3 vector-strength projection and replay live scales in both ownership modes.
     x_g = torch.randn((4, 5120), generator=g, device=dev, dtype=torch.bfloat16)
     x_g_orig = x_g.clone()
-    b_g = torch.randn((1, 5120), generator=g, device=dev, dtype=torch.float32)
-    b_g = b_g / b_g.norm()
+    b_g = torch.randn((3, 5120), generator=g, device=dev, dtype=torch.float32)
+    b_g = torch.linalg.qr(b_g.t(), mode="reduced").Q.t().contiguous()
+    strength_g = torch.tensor([0.5, 1.0, 1.5], device=dev, dtype=torch.float32)
     gd_g = torch.randn((5120,), generator=g, device=dev, dtype=torch.float32) * 0.05
     s_g = torch.zeros((4, 1), device=dev, dtype=torch.float32)
     # Warmup before capture
-    _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g, inplace=True)
+    _ = project_subspace_steering(x_g, b_g, strength_g, s_g, gain_delta=gd_g, inplace=inplace)
     torch.cuda.synchronize()
     x_g.copy_(x_g_orig)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g, inplace=True)
-    assert out_g is x_g
+        out_g = project_subspace_steering(x_g, b_g, strength_g, s_g, gain_delta=gd_g, inplace=inplace)
+    assert (out_g is x_g) == inplace
+    x_g.copy_(x_g_orig)
     s_g.fill_(0.0)
     graph.replay()
     torch.cuda.synchronize()
@@ -901,7 +923,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     s_g.copy_(torch.tensor([[0.0], [1.0], [0.5], [1.0]], device=dev, dtype=torch.float32))
     graph.replay()
     torch.cuda.synchronize()
-    ref_g = ref_fn(x_g_orig, b_g, 1.2, s_g, gain_delta=gd_g, inplace=False)
+    ref_g = ref_fn(x_g_orig, b_g, strength_g, s_g, gain_delta=gd_g, inplace=False)
     assert torch.equal(out_g[0].view(torch.uint16), x_g_orig[0].view(torch.uint16))
     assert not torch.equal(out_g[1].view(torch.uint16), x_g_orig[1].view(torch.uint16))
     assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))

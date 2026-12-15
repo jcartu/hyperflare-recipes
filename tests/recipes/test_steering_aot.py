@@ -207,7 +207,7 @@ def test_single_profile_explicit_mutation_and_default_copy(dtype, rank):
     version = out._version
     project_subspace_steering(out, basis, 1.0, torch.zeros_like(scales), gain_delta=gain)
     assert out._version == version
-    assert project_subspace_steering(out, basis, 0.0, scales, inplace=False).data_ptr() != out.data_ptr()
+    assert project_subspace_steering(out, basis, 0.0, scales, inplace=False) is out
 
 
 @pytest.mark.parametrize("dtype,rank,strength,with_gain,inplace", [

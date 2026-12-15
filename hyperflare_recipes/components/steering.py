@@ -269,6 +269,7 @@ def _project_subspace_steering_kernel(
     InPtr,
     OutPtr,
     BasisPtr,
+    ReadBasisPtr,
     GainPtr,
     ScalePtr,
     StrengthPtr,
@@ -276,6 +277,7 @@ def _project_subspace_steering_kernel(
     in_row_stride,
     out_row_stride,
     basis_row_stride,
+    read_basis_row_stride,
     scale_row_stride,
     strength_stride,
     HIDDEN: tl.constexpr,
@@ -312,12 +314,12 @@ def _project_subspace_steering_kernel(
             cols = start + tl.arange(0, BLOCK_D)
             mask = cols < HIDDEN
             x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
-            c0 += tl.sum(x * tl.load(BasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
+            c0 += tl.sum(x * tl.load(ReadBasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
             if RANK >= 2:
-                b1 = tl.load(BasisPtr + basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                b1 = tl.load(ReadBasisPtr + read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
                 c1 += tl.sum(x * b1, 0)
             if RANK == 3:
-                b2 = tl.load(BasisPtr + 2 * basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                b2 = tl.load(ReadBasisPtr + 2 * read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
                 c2 += tl.sum(x * b2, 0)
         if STRENGTH_IS_TENSOR:
             c0 *= s * tl.load(StrengthPtr).to(tl.float32)
@@ -458,7 +460,7 @@ def project_subspace_steering(
     else:
         strength = float(strength)
         if strength == 0.0 and gain_delta is None:
-            return output if inplace else output.clone()
+            return output
     if inplace:
         protected = [basis_2d, token_scale]
         if read_basis is not None:
@@ -470,9 +472,12 @@ def project_subspace_steering(
         check_projection_storage(output, tuple(protected),
                                  "in-place steering output must not overlap steering operands")
 
+    fused_read = read_input is None or (
+        read_input is output and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
+    )
     if (output.device.type == "cuda" and output.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and output.stride(1) == 1 and basis_2d.dtype == torch.float32 and basis_2d.stride(1) == 1
-            and rank in (1, 2, 3) and read_input is None
+            and rank in (1, 2, 3) and fused_read
             and (gain_delta is None or (gain_delta.dtype == torch.float32 and gain_delta.is_contiguous()))):
         tokens, hidden = output.shape
         out = output if inplace else torch.empty_like(output, memory_format=torch.contiguous_format)
@@ -482,11 +487,12 @@ def project_subspace_steering(
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
         strength_ptr = strength if tensor_strength else basis_2d
+        fused_read_basis = basis_2d if read_basis is None else read_basis
         torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
-            None if inplace else output, out, basis_2d, gain_ptr, token_scale,
+            None if inplace else output, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
             strength_ptr, 0.0 if tensor_strength else strength,
-            output.stride(0), out.stride(0), basis_2d.stride(0), token_scale.stride(0),
-            strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
+            output.stride(0), out.stride(0), basis_2d.stride(0), fused_read_basis.stride(0),
+            token_scale.stride(0), strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
             HIDDEN=hidden, RANK=rank, HAS_STRENGTH=tensor_strength or strength != 0.0,
             STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=gain_delta is not None,
             BLOCK_D=block_d, num_warps=num_warps,
