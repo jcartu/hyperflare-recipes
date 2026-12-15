@@ -169,11 +169,7 @@ def supports_fused_mhc_allreduce(
     if sentinel_cap is None or payload_bytes > sentinel_cap:
         return False
 
-    target_device = (
-        device
-        if device is not None
-        else getattr(channel, "device", getattr(runtime, "device", None))
-    )
+    target_device = device if device is not None else getattr(channel, "device", None)
     if (target_device is None or target_device != getattr(channel, "device", None)
             or target_device != getattr(runtime, "device", None)):
         return False
@@ -1116,7 +1112,7 @@ class PreparedFusedMhcAllReducePostYNorm:
                 f"PreparedFusedMhcAllReducePostYNorm payload ({payload_bytes} bytes) "
                 f"exceeds runtime max_size ({int(runtime_max)} bytes)"
             )
-        if (channel.rank, channel.world_size, channel.device) != (self.rank, self.world_size, self.device):
+        if (getattr(channel, "rank", None), getattr(channel, "world_size", None), getattr(channel, "device", None)) != (self.rank, self.world_size, self.device):
             raise ValueError("fused mHC channel does not match the prepared rank and device")
         required_phases = ((False, 0), (True, 0), (True, 1))
         if any(phase not in self._runners for phase in required_phases):

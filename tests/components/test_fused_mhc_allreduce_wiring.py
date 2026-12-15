@@ -1408,6 +1408,13 @@ def test_launch_rejects_incomplete_phases_and_channel_mismatch_without_advancing
             fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
     assert runtime.channel._state.eager_slot == 0
 
+    for attribute in ("rank", "world_size", "device"):
+        with monkeypatch.context() as patch:
+            patch.delattr(runtime.channel, attribute)
+            with pytest.raises(ValueError, match="channel does not match the prepared rank and device"):
+                fused(x, residual, prev_post, prev_comb, pre_mix=pre_mix)
+        assert runtime.channel._state.eager_slot == 0
+
 
 def test_runtime_operand_validation_rejects_bad_layout_dtype_and_alignment(monkeypatch):
     """_cluster_mhc_allreduce_post_y_norm rejects non-contiguous, mistyped, or misaligned operands before slot consumption."""
