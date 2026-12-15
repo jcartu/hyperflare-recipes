@@ -303,10 +303,9 @@ def _materialize_unbacked_pools(pools, *, primary_exc: BaseException | None = No
     """Re-materialize every ScratchPool with unbacked VMM segments independently."""
     first_error: Exception | None = None
     for sp in pools:
-        if sp is None or not getattr(sp, "unbacked", None):
-            continue
         try:
-            sp.materialize()
+            if sp is not None and sp.unbacked:
+                sp.materialize()
         except Exception as cleanup_exc:
             if primary_exc is not None:
                 primary_exc.add_note(f"ScratchPool materialize cleanup failed: {cleanup_exc!r}")
@@ -1943,6 +1942,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         pool.clear_for_preparation()
 
     if feature_pool is not None:
+        torch.cuda.synchronize(device)
         feature_pool.release_backing()
     try:
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
@@ -2468,9 +2468,51 @@ def _is_tight_integrated_preparation(device, *, is_exl3: bool, world_size: int) 
     )
 
 
-def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int):
+def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
+                               offload_params, is_exl3, tmx_source, vision):
+    """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
+    if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
+            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+        return (), None
+    decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
+    vision_scratch_pool = core_storage.scratch_pool() if vision else None
+    return decoder_scratch_pools, vision_scratch_pool
+
+
+def _allocate_vision_scratch(device, vision_scratch_pool, *, shared_slab=False):
+    with vision_scratch_pool if vision_scratch_pool is not None else contextlib.nullcontext():
+        return VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120, shared_slab=shared_slab)
+
+
+@contextlib.contextmanager
+def _defer_declaration_scratch(device, decoder_scratch_pools, vision_scratch_pool):
+    """Drop backing during tuning, then retire after the declaration owners are gone."""
+    pools = decoder_scratch_pools
+    if vision_scratch_pool is not None:
+        pools = (*pools, vision_scratch_pool)
+    try:
+        if pools and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        for pool in pools:
+            pool.release_backing()
+        yield
+        if pools and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        for pool in pools:
+            pool.retire(discard_unbacked=True)
+    except BaseException as error:
+        _materialize_unbacked_pools(pools, primary_exc=error)
+        raise
+
+
+def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int,
+                         tight_tp3_resident=False, tuning_growth_mib=None):
     if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
         return tuning_growth_bytes_override(0)
+    if tuning_growth_mib is not None:
+        return tuning_growth_bytes_override(int(tuning_growth_mib) << 20)
+    if tight_tp3_resident:
+        return tuning_growth_bytes_override(640 << 20)
     return contextlib.nullcontext()
 
 
@@ -2996,12 +3038,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 )
         else:
             scored_storage = None
+        has_vision = weights.vision is not None and config.image_concurrency > 0
+        decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
+            core_storage, world_size=shard.world_size, total_memory=total_memory,
+            spans_hosts=coordinator is not None and coordinator.spans_hosts,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+        )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
-            **scratch_options,
+            deferred_pools=decoder_scratch_pools, **scratch_options,
         )
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = None
-        if weights.vision is not None and config.image_concurrency > 0:
+        if has_vision:
             vision_inputs = VisionInputs.allocate(
                 device, patches=max(PATCH_CAPACITIES),
                 host_allocator=(
@@ -3314,15 +3362,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     progress("policy.memory.vision_stage ignored: vision tower is resident")
                 stage_vision = False
             use_shared_vision_slab = bool(policy is not None and policy.memory.shared_vision_slab)
-            largest = max(PATCH_CAPACITIES)
-            if split_count > 1 and not use_shared_vision_slab:
+            if deferred_vision_pool is None and split_count > 1 and not use_shared_vision_slab:
                 vision_scratch_pool = core_storage.scratch_pool()
-                with vision_scratch_pool:
-                    vision_max = VisionScratch.allocate(largest, device, hidden=5120)
-            else:
-                vision_max = VisionScratch.allocate(
-                    largest, device, hidden=5120, shared_slab=use_shared_vision_slab or tight_tp3_resident
-                )
+            # Shared slabs exclude scratch views from the donors for staged weight examples.
+            vision_max = _allocate_vision_scratch(
+                device, deferred_vision_pool or vision_scratch_pool,
+                shared_slab=(use_shared_vision_slab or tight_tp3_resident
+                             or (stage_vision and deferred_vision_pool is not None)),
+            )
             for capacity in reversed(PATCH_CAPACITIES):
                 name = f"vision{capacity}"
                 vision_storage[capacity] = vision_max.rows(capacity)
@@ -3386,72 +3433,73 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 _sp.materialize()
         pool.clear_for_preparation()
 
-    if feature_pool is not None:
-        feature_pool.release_backing()
-    if examples_pools and not examples_released:
-        for _ep in examples_pools:
-            if _ep.pool is not None and not _ep.unbacked:
-                _ep.release_backing()
-        release_unused()
-        torch.cuda.empty_cache()
-
-    if tight_tp3_resident and policy.memory.tuning_growth_mib is not None:
-        growth_scope = tuning_growth_bytes_override(int(policy.memory.tuning_growth_mib) << 20)
-    else:
-        growth_scope = _tuning_growth_scope(
-            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
-        )
-    if tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None:
-        compile_scope = worker_device_bytes_override(int(policy.memory.compiler_worker_device_bytes))
-    else:
-        compile_scope = _compile_worker_scope(
-            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
-        )
     try:
-        with (
-            growth_scope,
-            phase(progress, "Prepare and tune kernels") as stage,
-            core_storage.transient(),
-        ):
-            tuning = session.tune(
-                show_progress=progress is not None and rank == 0,
-                console=stage.console,
-            )
-        # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
-        # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
-        try:
-            from weakref import finalize
-            from cuda.bindings import driver as cuda
+        if feature_pool is not None:
+            torch.cuda.synchronize(device)
+            feature_pool.release_backing()
+        if examples_pools and not examples_released:
+            for _ep in examples_pools:
+                if _ep.pool is not None and not _ep.unbacked:
+                    _ep.release_backing()
+            release_unused()
+            torch.cuda.empty_cache()
 
-            with torch.cuda.device(device):
-                _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
-                if _st != cuda.CUresult.CUDA_SUCCESS:
-                    raise RuntimeError(f"cannot create capture stream: {_st}")
-                stream = torch.cuda.ExternalStream(int(_sh), device=device)
-            finalize(stream, cuda.cuStreamDestroy, _sh).atexit = False
-        except Exception:
-            stream = torch.cuda.Stream(device=device)
-        graph_pool = core_storage.graph_pool.id
-        if speculation is not None:
-            speculation.release_examples()
-        metadata.clear()
-        scratch.clear()
-        examples.clear()
-        vision_max = vision_storage = None
-        prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
-        _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
-        arena.release_preparation()
-        _release_core_storage_preparation_caches(
-            core_storage, device, tight_tp3_resident=tight_tp3_resident
+        growth_scope = _tuning_growth_scope(
+            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+            tight_tp3_resident=bool(decoder_scratch_pools),
+            tuning_growth_mib=policy.memory.tuning_growth_mib if tight_tp3_resident else None,
         )
-        release_unused()
-        import gc as _gc
+        if tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None:
+            compile_scope = worker_device_bytes_override(int(policy.memory.compiler_worker_device_bytes))
+        else:
+            compile_scope = _compile_worker_scope(
+                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
+            )
+        with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
+            with (
+                growth_scope,
+                phase(progress, "Prepare and tune kernels") as stage,
+                core_storage.transient(),
+            ):
+                tuning = session.tune(
+                    show_progress=progress is not None and rank == 0,
+                    console=stage.console,
+                )
+            # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
+            # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
+            try:
+                from weakref import finalize
+                from cuda.bindings import driver as cuda
 
-        _gc.collect()
-        _clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
-        if callable(_clear_ws):
-            _clear_ws()
-        torch.cuda.empty_cache()
+                with torch.cuda.device(device):
+                    _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+                    if _st != cuda.CUresult.CUDA_SUCCESS:
+                        raise RuntimeError(f"cannot create capture stream: {_st}")
+                    stream = torch.cuda.ExternalStream(int(_sh), device=device)
+                finalize(stream, cuda.cuStreamDestroy, _sh).atexit = False
+            except Exception:
+                stream = torch.cuda.Stream(device=device)
+            graph_pool = core_storage.graph_pool.id
+            if speculation is not None:
+                speculation.release_examples()
+            metadata.clear()
+            scratch.clear()
+            examples.clear()
+            vision_max = vision_storage = None
+            prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+            _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
+            arena.release_preparation()
+            _release_core_storage_preparation_caches(
+                core_storage, device, tight_tp3_resident=tight_tp3_resident
+            )
+            release_unused()
+            import gc as _gc
+
+            _gc.collect()
+            _clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+            if callable(_clear_ws):
+                _clear_ws()
+            torch.cuda.empty_cache()
         if retire_declaration_pools is not None:
             retire_declaration_pools(examples)
         for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
