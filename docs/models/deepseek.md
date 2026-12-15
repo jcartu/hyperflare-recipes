@@ -47,12 +47,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `--embedding-table-storage ram` loads full tables into host RAM. Engram
   n-grams do not cross image boundaries.
 - **Precision, scales, and MLA:** Target vocabulary head stays BF16 weights with
-  FP32 logits. Each rank loads a 64-aligned hidden-column shard of the token
-  embedding (zero-filling the last TP3/TP6 rank's tail) and gathers columns
-  after lookup. The offload predictor's early expert prefetch from draft tokens
-  (`prefetch_early_from_draft`) reads complete 5120-column embedding rows before
-  any TP gather, so it runs only at TP1; at TP > 1 the column-sharded embedding
-  disables it. `--expert-scale-compression` defaults to `csf` (shared expansion
+  FP32 logits. `--expert-scale-compression` defaults to `csf` (shared expansion
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).
@@ -84,16 +79,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
     when cross-host SM121 RoCE or PCIe `DcpAllToAll` TP3 support is available.
-    At TP3 and TP4, row-sharded attention gathers normalized input rows and
-    reduce-scatters head-sharded outputs instead of retaining full encoder
-    projections on every rank; `--no-zero-rep-attention` retains the full
-    projections. Reduction order differs between the two layouts.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
     and `--row-shard-attention` while resident entries retain them. Qualified for
-    text serving at TP4 on single-host SM120 PCIe with full encoder projections;
-    gathered input rows, SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored
-    prefill remain open in [docs/TODO.txt](../TODO.txt).
+    text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
+    RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local

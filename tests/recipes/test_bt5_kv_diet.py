@@ -20,8 +20,6 @@ from hyperflare_recipes.components.analytical_rope import cos_sin, inverse_frequ
 from hyperflare_recipes.components.collectives import _restore_gather_rows, serial_gather_shape
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes import recipes, resolve
-from hyperflare_recipes.recipes.deepseek41.config import replicated_attention_bytes
-from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as DEEPSEEK
 from hyperflare_recipes.recipes.kimi3.config import DSAConfig, ModelConfig
 from hyperflare_recipes.recipes.kimi3.contract import checkpoint_encoding
 from hyperflare_recipes.recipes.kimi3.dcp import ContextShards
@@ -33,27 +31,6 @@ from hyperflare_recipes.recipes.qwen38.attention import RotaryTables
 from hyperflare_recipes.recipes.qwen38.dflash import draft_embedding
 from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY
 from hyperflare_recipes.recipes.qwen38.weights import embedding_extent
-
-
-@pytest.mark.parametrize("world", [3, 4])
-def test_attention_opt_out_charges_only_the_full_projections(world):
-    checkpoint = DEEPSEEK.checkpoints[0]
-    args = parse_args(["export", checkpoint.alias, "--row-shard-prefill", "--row-shard-attention",
-                       "--no-zero-rep-attention"], recipes=recipes())
-    context = ParameterContext(recipe=DEEPSEEK, checkpoint=checkpoint)
-    replicated = DEEPSEEK.parameters.resolve(args, None, checkpoint.alias, context)
-    sharded = replace(DEEPSEEK.parameters, row_shard_prefill=True, row_shard_attention=True)
-    assert replicated_attention_bytes(world) == 0
-    assert (DEEPSEEK.weights_bytes(checkpoint, world, replicated)
-            - DEEPSEEK.weights_bytes(checkpoint, world, sharded)) == 20 * 124_780_800
-    # The final TP3 group is padded. Only the eight live groups contribute.
-    x = torch.arange(24, dtype=torch.float64).view(3, 8)
-    weight = torch.arange(40, dtype=x.dtype).view(8, 5)
-    partials = []
-    for rank in range(world):
-        first, last = TensorParallelShard(rank, world).padded_partition(8)
-        partials.append(x[:, first:last] @ weight[first:last])
-    assert torch.equal(sum(partials), x @ weight)
 
 
 @pytest.mark.parametrize("geometry", [QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY])

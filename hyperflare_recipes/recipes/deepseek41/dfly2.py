@@ -23,7 +23,7 @@ import triton.language as tl
 
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
-from hyperflare_recipes.components.embedding import PreparedEmbedding, bind_embedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -240,7 +240,6 @@ class PreparedDFly2Correction:
         name,
         workspace,
         mla_compute_mode="bf16",
-        embedding_runtime=None,
     ):
         c = weights.draft.correction
         text = weights.config.text
@@ -287,8 +286,7 @@ class PreparedDFly2Correction:
         angles_tpl = torch.zeros((batch, 64), dtype=torch.float32, device=device)
 
         self.embed = PreparedEmbedding(
-            bind_embedding(weights.embedding, embedding_runtime, coordinator), tok_tpl, emb_tpl,
-            session=session, name=name + ".embed"
+            weights.embedding, tok_tpl, emb_tpl, session=session, name=name + ".embed"
         ).functional(session=session, dynamic_inputs=True)
         self.embed_norm = PreparedRMSNorm(
             emb_tpl, self.embed_norm_w, enorm_tpl, eps=self.eps, session=session, name=name + ".embed_norm"
@@ -448,7 +446,6 @@ class PreparedDFly2Draft:
         mla_compute_mode="bf16",
         vocabulary_parallel=False,
         examples=None,
-        embedding_runtime=None,
     ):
         del vocabulary_runtime
         if not vocabulary_parallel:
@@ -467,7 +464,7 @@ class PreparedDFly2Draft:
         self.target_kv_layers = draft_cfg.target_kv_layers
 
         self.embedding = PreparedEmbedding(
-            bind_embedding(weights.embedding, embedding_runtime, coordinator), metadata.token_ids, scratch.embedding,
+            weights.embedding, metadata.token_ids, scratch.embedding,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding",
         ).functional(session=session, dynamic_inputs=True)
 
@@ -522,7 +519,6 @@ class PreparedDFly2Draft:
             weights, batch, metadata.page_table.shape[1], pool, rotary,
             runtime=runtime, coordinator=coordinator, session=session,
             name=name + ".corr", workspace=workspace, mla_compute_mode=mla_compute_mode,
-            embedding_runtime=embedding_runtime,
         )
 
         self.head_hidden_shape = (tokens, self.hidden_size)

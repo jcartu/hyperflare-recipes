@@ -223,6 +223,7 @@ def test_recipe_routes_multihost_preparation_through_shared_rank_group(monkeypat
     from types import SimpleNamespace
     from hyperflare_recipes.parameters import NativeDenseActivationsParameters
     from hyperflare_recipes.recipes.minimax_m3.recipe import RECIPE, prepare
+    from ignition.parameters import ParameterContext
     import ignition.preparation.rank_group as rank_group
 
     rendezvous = SimpleNamespace(hosts=("rank0", "rank1", "rank2", "rank3"))
@@ -251,6 +252,9 @@ def test_recipe_routes_multihost_preparation_through_shared_rank_group(monkeypat
         headroom_bytes=8 << 30,
         reserve_bytes=4 << 30,
         checkpoint=RECIPE.checkpoints[0],
+        parameter_context=ParameterContext(
+            recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=4, root=params,
+        ),
     )
     captured = {}
     def prepare_group(snapshot, config, prepare_rank, **kwargs):

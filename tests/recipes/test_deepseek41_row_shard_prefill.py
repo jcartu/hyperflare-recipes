@@ -2324,8 +2324,7 @@ def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_
     assert plan.parameters.row_shard_prefill is True
     assert plan.parameters.row_shard_attention is True
     assert plan.parameters.vocabulary_parallel_sampling is True
-    assert ds_config.replicated_attention_bytes(3) == 0
-    assert ds_config.replicated_attention_bytes(3, zero_rep_attention=False) > 0
+    assert ds_config.replicated_attention_bytes(3) > 0
 
     captured = {}
 
