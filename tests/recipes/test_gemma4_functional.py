@@ -241,15 +241,21 @@ def test_assistant_returns_recurrent_projection_and_runtime_logits(ordered):
     assert not torch.equal(changed, projected)
 
 
-def test_resume_softcaps_runtime_projection():
-    resume = SoftcappedResume.__new__(SoftcappedResume)
-    resume.state = SimpleNamespace(validate=lambda: (torch.ones(1), torch.ones(1, dtype=torch.bool)),
-                                   gather=lambda totals, *, present: totals.reshape(1, 1))
-    resume.validation = lambda source: source
-    resume.projection = lambda hidden: hidden * 100
+def test_resume_softcaps_runtime_projection(monkeypatch):
+    from hyperflare_recipes.components.paged_resume import PreparedResume
+
     observed = []
-    resume.completion = SimpleNamespace(run=observed.append)
-    resume.softcap = 2
+
+    def prepare(resume):
+        resume.state = SimpleNamespace(validate=lambda: (torch.ones(1), torch.ones(1, dtype=torch.bool)),
+                                       gather=lambda totals, *, present: totals.reshape(1, 1))
+        resume.validation = lambda source: source
+        resume.projection = lambda hidden: hidden * 100
+        resume.completion = SimpleNamespace(run=observed.append)
+        resume.grammar_delivery = None
+
+    monkeypatch.setattr(PreparedResume, "__init__", prepare)
+    resume = SoftcappedResume(softcap=2)
     resume()
     assert torch.equal(observed[0], torch.tensor([[2.]]))
 

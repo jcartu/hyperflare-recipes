@@ -513,6 +513,7 @@ def _make_parallel_draft_owner(batch: int, width: int, vocab: int, *, logit_offs
     return SimpleNamespace(
         requests=requests,
         inputs=inputs,
+        completion=None,
         pool=SimpleNamespace(backing=torch.empty(0)),
         weights=weights,
         scratch=SimpleNamespace(local_logits=torch.empty((batch * width, vocab), dtype=torch.bfloat16)),
