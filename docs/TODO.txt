@@ -356,6 +356,13 @@
     0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
     Close when replay matches the reference and no stale weights are reused.
 
+[ ] Qualify Ergo attention and shared-expert steering on TP4, TP8 and TP16
+    for both checkpoints. Compare GPU replay and native serving with and
+    without DSpark against branch references at request scales 0, 0.5 and 1.
+    Close when disabled rows preserve their bits, active rows match the
+    reference, and replacing sidecar contents prevents stale weight and
+    forward reuse across export and prefix restore.
+
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
     TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;

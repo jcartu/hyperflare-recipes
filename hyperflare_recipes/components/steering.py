@@ -173,15 +173,12 @@ def load_sidecar_layers(
     return MappingProxyType(layers), digest
 
 
-def _validate_values(condition: torch.Tensor, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
-
-
 def _finite_matrix(tensor, shape, name):
     if tensor.shape != shape or tensor.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(f"{name} must be FP32 or BF16 with shape {shape}")
-    _validate_values(torch.isfinite(tensor).all(), f"{name} must be finite")
+    if not torch.isfinite(tensor).all():
+        raise ValueError(f"{name} must be finite")
+    return tensor.float()
 
 
 @weight_container(("basis", "read_basis", "strength"))
@@ -192,6 +189,64 @@ class LayerSteeringV2:
     basis: torch.Tensor
     strength: float | torch.Tensor
     read_basis: torch.Tensor | None = None
+
+    def persist(self, device: torch.device) -> LayerSteeringV2:
+        """Copy validated directions directly into the persistent FP32 weight arena."""
+        def store(value):
+            if not isinstance(value, torch.Tensor):
+                return value
+            tensor = persistent_empty(value.shape, torch.float32, device).copy_(value)
+            record_numeric_tensor(tensor)
+            return tensor
+
+        return LayerSteeringV2(store(self.basis), store(self.strength), store(self.read_basis))
+
+
+def validate_steering_branch(
+    tensors: Mapping[str, torch.Tensor],
+    prefix: str,
+    *,
+    hidden_size: int,
+    read_width: int,
+    metadata: Mapping[str, str],
+    v1_legacy: bool | None = None,
+    read_site: str = "post_o_proj",
+) -> tuple[LayerSteeringV2, bool]:
+    """Validate one CPU branch and report whether any direction can affect the output."""
+    basis = tensors.get(prefix + "basis")
+    strength = tensors.get(prefix + "strength")
+    if basis is None or strength is None:
+        raise ValueError(f"steering requires both {prefix}basis and {prefix}strength")
+    if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
+        raise ValueError(f"{prefix}basis requires [R,H] with 1 <= rank <= {MAX_SUBSPACE_RANK}")
+    rank = basis.shape[0]
+    basis = _finite_matrix(basis, (rank, hidden_size), prefix + "basis")
+    norms = basis.norm(dim=1)
+    nonzero = (basis != 0).any(dim=1)
+    if (nonzero & ((norms - 1).abs() >= 2e-3)).any():
+        raise ValueError(f"{prefix}basis rows must be zero or unit-norm")
+    gram = basis @ basis.t()
+    if (gram.fill_diagonal_(0).abs() >= 2e-3).any():
+        raise ValueError(f"{prefix}basis rows must be orthogonal")
+
+    if (strength.dtype != torch.float32 or strength.shape not in ((), (rank,))
+            or not torch.isfinite(strength).all() or (strength < 0).any()):
+        raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
+                         "negative-strength directions are invalid")
+    read = tensors.get(prefix + "read_basis")
+    v2 = metadata.get("schema_version") == "2" or metadata.get("format") == "flare-runtime-steering-v2"
+    cap_strength = (strength.ndim or v1_legacy is False) if v1_legacy is not None else (v2 or strength.ndim or read is not None)
+    if cap_strength and (strength > 2.0).any():
+        raise ValueError(f"{prefix}strength must be at most 2.0 for vectors and schema v2")
+    if not nonzero.any() and (strength > 0).any():
+        raise ValueError(f"{prefix}basis has positive-strength directions with an all-zero basis")
+    effective = nonzero & (strength > 0)
+    if read_site == "pre_o_proj" or read is not None:
+        if read is None or read.ndim != 2 or read.shape[1] != read_width:
+            raise ValueError(f"{prefix}read_basis requires [R,{read_width}] for {read_site}")
+        read = _finite_matrix(read, (rank, read_width), prefix + "read_basis")
+        effective &= (read != 0).any(dim=1)
+    return LayerSteeringV2(basis, strength if strength.ndim else float(strength), read), bool(effective.any())
 
 
 def _is_v1_sidecar(metadata, tensors, rank):
@@ -240,52 +295,18 @@ class SteeringSidecarV2:
                 if pre_o_proj_widths is None:
                     raise ValueError("pre_o_proj steering requires checkpoint projection widths")
 
-        def store(value):
-            tensor = persistent_empty(value.shape, torch.float32, device).copy_(value, non_blocking=False)
-            record_numeric_tensor(tensor)
-            return tensor
-
         def parse(layer, tensors):
             nonlocal effective, legacy
             if v1_rank is not None and legacy is None:
                 legacy = _is_v1_sidecar(metadata, tensors, v1_rank)
-            prefix = f"layers.{layer}."
-            basis = tensors[prefix + "basis"]
-            if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
-                raise ValueError(f"{prefix}basis requires [R,H] with 1 <= rank <= {MAX_SUBSPACE_RANK}")
-            rank = basis.shape[0]
-            _finite_matrix(basis, (rank, hidden_size), prefix + "basis")
-            basis = basis.float()
-            norms = basis.norm(dim=1)
-            nonzero = norms != 0
-            if (nonzero & ((norms - 1).abs() >= 2e-3)).any():
-                raise ValueError(f"{prefix}basis rows must be zero or unit-norm")
-            gram = basis @ basis.t()
-            if (gram.fill_diagonal_(0).abs() >= 2e-3).any():
-                raise ValueError(f"{prefix}basis rows must be orthogonal")
-
-            strength = tensors[prefix + "strength"]
-            if (strength.dtype != torch.float32 or strength.shape not in ((), (rank,))
-                    or not torch.isfinite(strength).all() or (strength < 0).any()):
-                raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
-                                 "negative-strength directions are invalid")
-            if (strength.ndim or legacy is False) and (strength > 2.0).any():
-                raise ValueError(f"{prefix}strength must be at most 2.0 per direction")
-            if not nonzero.any() and (strength > 0).any():
-                raise ValueError(f"layer {layer} has positive-strength directions with an all-zero basis")
-            effective |= bool((nonzero & (strength > 0)).any())
-
-            read = tensors.get(prefix + "read_basis")
             site = metadata["read_site"]
-            if site == "pre_o_proj" or read is not None:
-                width = pre_o_proj_widths[layer] if site == "pre_o_proj" else hidden_size
-                if read is None or read.ndim != 2 or read.shape[1] != width:
-                    raise ValueError(f"{prefix}read_basis requires [R,{width}] for {site}")
-                _finite_matrix(read, (rank, width), prefix + "read_basis")
-            return LayerSteeringV2(
-                basis=store(basis), strength=store(strength) if strength.ndim else float(strength),
-                read_basis=None if read is None else store(read),
+            read_width = pre_o_proj_widths[layer] if site == "pre_o_proj" else hidden_size
+            branch, active = validate_steering_branch(
+                tensors, f"layers.{layer}.", hidden_size=hidden_size, read_width=read_width, metadata=metadata,
+                v1_legacy=legacy, read_site=site,
             )
+            effective |= active
+            return branch
 
         layers, digest = load_sidecar_layers(
             path, re.compile(r"layers\.([0-9]+)\.([a-z_]+)\Z"), ("basis", "strength"), parse, label=label,
@@ -293,8 +314,9 @@ class SteeringSidecarV2:
             validate_metadata=check_read_site, allow_legacy_format=(v1_rank is not None),
         )
         if not effective:
-            raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer with a unit basis")
-        return cls(layers, digest, metadata["read_site"])
+            raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer "
+                             "with nonzero read and write directions")
+        return cls(MappingProxyType({i: branch.persist(device) for i, branch in layers.items()}), digest, metadata["read_site"])
 
 
 @triton.jit
