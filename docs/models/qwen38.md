@@ -76,9 +76,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with
     `--steering-sidecar`).
-  - `--steering-sidecar PATH`: removes up to two orthonormal directions from
-    attention outputs scaled per request by `core_parameters.steering_scale` in
-    `[0, 1]`.
+  - `--steering-sidecar PATH`: loads a safetensors file for attention-output
+    steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
+    Zero leaves the output unchanged. GPU export and native serving with
+    schema v2 remain unqualified (see [docs/TODO.txt](../TODO.txt)).
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -117,6 +118,27 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
+
+### Attention-output steering
+
+Set `schema_version` to `"2"` in the safetensors metadata. For each selected
+layer `i`, supply `layers.i.basis` as an FP32 or BF16 matrix of shape `[R, H]`.
+`R` is 1, 2, or 3. `H` is 2,560 for Qwen3.8 Flash Next and 2,048 for
+Qwen4-35B-A3B. Nonzero rows must be orthonormal. `layers.i.strength` is an
+FP32 scalar or an FP32 vector of length `R`, with each value in `[0, 2]`.
+At least one nonzero direction must have positive strength.
+
+The decoder reads the reduced attention output (`read_site="post_o_proj"`).
+By default it measures each component along the corresponding write direction.
+For oblique steering, provide `layers.i.read_basis` of the same shape in FP32
+or BF16. The decoder uses those rows without normalization, then subtracts
+components along `basis` weighted by strength and request scale. Preparation
+rejects `read_site="pre_o_proj"`.
+
+Schema v1 retains rank 2, a nonnegative finite scalar without an upper bound,
+and no separate read basis. Without a version or format tag, a file matching
+that layout in every layer uses v1 rules. Replacing the sidecar at the same
+path changes the target weight identity for `--reuse-weights`.
 
 ### Qwen4 Tether on one GPU
 

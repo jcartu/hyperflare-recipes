@@ -175,6 +175,22 @@ class LayerSteeringV2:
     read_basis: torch.Tensor | None = None
 
 
+def _is_v1_sidecar(metadata, tensors, rank):
+    """Only an entire scalar-only sidecar of the legacy rank can omit the v2 strength bound."""
+    version = metadata.get("schema_version")
+    fmt = metadata.get("format")
+    if version == "2" or fmt == "flare-runtime-steering-v2":
+        return False
+    legacy = all(
+        (name.endswith(".strength") and tensor.ndim == 0)
+        or (name.endswith(".basis") and tensor.ndim == 2 and tensor.shape[0] == rank)
+        for name, tensor in tensors.items()
+    )
+    if not legacy and (version == "1" or fmt == "flare-runtime-steering-v1"):
+        raise ValueError(f"schema v1 requires rank {rank}, scalar strength and no read_basis")
+    return legacy
+
+
 @weight_container(("layers",))
 @dataclass(frozen=True)
 class SteeringSidecarV2:
@@ -183,10 +199,11 @@ class SteeringSidecarV2:
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device, *, hidden_size: int,
-             layer_count: int | None = None, label: str = "v2") -> SteeringSidecarV2:
+             layer_count: int | None = None, label: str = "v2", v1_rank: int | None = None) -> SteeringSidecarV2:
         """Validate full-width CPU weights before allocating their persistent device copies."""
         metadata = {}
         effective = False
+        legacy = None
 
         def check_read_site(metadata):
             if metadata.get("read_site") == "pre_o_proj":
@@ -198,7 +215,9 @@ class SteeringSidecarV2:
             return tensor
 
         def parse(layer, tensors):
-            nonlocal effective
+            nonlocal effective, legacy
+            if v1_rank is not None and legacy is None:
+                legacy = _is_v1_sidecar(metadata, tensors, v1_rank)
             prefix = f"layers.{layer}."
             basis = tensors[prefix + "basis"]
             if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
@@ -219,8 +238,8 @@ class SteeringSidecarV2:
                     or not torch.isfinite(strength).all() or (strength < 0).any()):
                 raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
                                  "negative-strength directions are invalid")
-            if strength.ndim and (strength > 2.0).any():
-                raise ValueError(f"{prefix}strength vector entries must be at most 2.0")
+            if (strength.ndim or legacy is False) and (strength > 2.0).any():
+                raise ValueError(f"{prefix}strength must be at most 2.0 per direction")
             if not nonzero.any() and (strength > 0).any():
                 raise ValueError(f"layer {layer} has positive-strength directions with an all-zero basis")
             effective |= bool((nonzero & (strength > 0)).any())

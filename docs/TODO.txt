@@ -330,6 +330,13 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
+[ ] Qualify schema-v2 `post_o_proj` steering for Qwen3.8 Flash Next and
+    Qwen4-35B-A3B at TP1, TP2 and TP4. Export rank-3 sidecars with vector
+    strengths and unnormalized read bases, then compare native `flare run`
+    prefill and decode against reference projections at request scales 0,
+    0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
+    Close when replay matches the reference and no stale weights are reused.
+
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
     TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;

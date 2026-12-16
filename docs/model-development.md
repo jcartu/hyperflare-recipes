@@ -114,6 +114,11 @@ independently without a shared model framework:
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
   Projection-input reads through `pre_o_proj` are designed, not implemented.
+  [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
+  bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
+  uncapped scalar for rank-2 v1 files. Declare the sidecar tensors as weights
+  and include the file digest in target weight identity so a rebuild cannot
+  reuse different directions from the same path.
   `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
   `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
   `max_packed_rows` across recipe speculative shape catalogs and attaches
