@@ -25,6 +25,7 @@ from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA
 from ignition.preparation.tuning import register_finalizer
 
 from .indexer import IndexMetadata, IndexScratch, IndexState, PreparedGlmIndexer
+from .steering import project_attention_output
 
 
 @dataclass(frozen=True)
@@ -531,9 +532,12 @@ class PreparedGlmMLA:
     Physical model pages contain 256 tokens, or four 64-record latent pages.
     """
 
+    steering = None
+
     def __init__(self, module, weights, source, scratch: MLAScratch, state: MLAState,
                  metadata: IndexMetadata, *, mode, session, name, workspace, max_cache_pages=None, context=None,
-                 row_shard_rows=None, replicated_weights=None, runtime_weights=False):
+                 row_shard_rows=None, replicated_weights=None, runtime_weights=False, steering=None):
+        self.steering = steering
         rows, heads = scratch.query.shape[:2]
         self.row_shard = row_shard_rows is not None
         self.runtime_weights = bool(runtime_weights) if self.row_shard else False
@@ -816,11 +820,11 @@ class PreparedGlmMLA:
     def _release_runtime_templates(self):
         self.absorb_weights = self.expand_weights = None
 
-    def __call__(self, source, metadata):
-        output, _ = self.forward(source, metadata)
+    def __call__(self, source, metadata, *, token_scale=None):
+        output, _ = self.forward(source, metadata, token_scale=token_scale)
         return output
 
-    def forward(self, source, metadata):
+    def forward(self, source, metadata, *, token_scale=None):
         # A prefill forward allocates records only for a gather that packs them: its selected ring windows.
         gather = self.context_gather
         s = MLAScratch.allocate(source.shape[0], self.heads, self.blocks, self.mode, self.device,
@@ -879,7 +883,7 @@ class PreparedGlmMLA:
                 attended = combine(partial, lse)
                 expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
                 s.expanded[start:end].copy_(expanded)
-        output = p["o_proj"](s.expanded.view(source.shape[0], -1))
+        output = project_attention_output(p["o_proj"], s.expanded, self.steering, token_scale)
         return output, replace(s, output=output)
 
 
@@ -997,8 +1001,7 @@ class PreparedGlmMLA:
         return self.indexer.select_shard(idx_query_sh, weight_in_sh, positions_sh, global_index_cache, metadata=metadata)
 
     def _attend_prepared_slice(self, absorbed_s, physical_s, selected_lengths_s, positions_s, cache, *,
-                               weights=None, attach_o=None):
-        rows = absorbed_s.shape[0]
+                               weights=None, attach_o=None, token_scale=None):
         visible = (positions_s + 1).clamp_min(0).to(torch.int32)
         if (isinstance(self.value_expansion, BatchedUnquantizedProjection)
                 and self.attention.output is None and not self.attention.return_lse):
@@ -1012,28 +1015,31 @@ class PreparedGlmMLA:
         if attach_o is not None:
             weights = attach_o(expanded)
         o_w = None if weights is None else weights.o_proj
-        return self.projections["o_proj"](expanded.reshape(rows, -1), weight=o_w), weights
+        output = project_attention_output(self.projections["o_proj"], expanded, self.steering, token_scale, weight=o_w)
+        return output, weights
 
-    def attend_prepared_shard(self, absorbed_sh, physical, selected_lengths, positions_sh, slab, *, weights=None):
+    def attend_prepared_shard(self, absorbed_sh, physical, selected_lengths, positions_sh, slab, *,
+                              weights=None, token_scale=None):
         """Run 64-head sparse MLA, value expansion, and output projection on owned rows."""
         rows = absorbed_sh.shape[0]
         step = self.row_shard_slice
         cache = slab.view(-1, 64, 528)
         if rows == step:
             out, _ = self._attend_prepared_slice(
-                absorbed_sh, physical, selected_lengths, positions_sh, cache, weights=weights)
+                absorbed_sh, physical, selected_lengths, positions_sh, cache, weights=weights, token_scale=token_scale)
             return out
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=absorbed_sh.device)
         for start in range(0, rows, step):
             end = start + step
             out_s, _ = self._attend_prepared_slice(
                 absorbed_sh[start:end], physical[start:end], selected_lengths[start:end],
-                positions_sh[start:end], cache, weights=weights)
+                positions_sh[start:end], cache, weights=weights,
+                token_scale=None if token_scale is None else token_scale[start:end])
             output[start:end].copy_(out_s)
         return output
 
     def attend_selected_shard(self, query_res_sh, physical, selected_lengths, positions_sh, slab, *,
-                              weights=None, attach_o=None):
+                              weights=None, attach_o=None, token_scale=None):
         """Run 64-head sparse MLA and output projection using pre-selected top-k positions."""
         rows = query_res_sh.shape[0]
         step = self.row_shard_slice
@@ -1042,7 +1048,7 @@ class PreparedGlmMLA:
             absorbed = self._prepare_query_slice(query_res_sh, weights=weights)
             out, _ = self._attend_prepared_slice(
                 absorbed, physical, selected_lengths, positions_sh, cache,
-                weights=weights, attach_o=attach_o)
+                weights=weights, attach_o=attach_o, token_scale=token_scale)
             return out
         # Fused per-slice execution avoids materializing full-shard query/absorbed/attended/expanded.
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=query_res_sh.device)
@@ -1052,6 +1058,7 @@ class PreparedGlmMLA:
             out_s, weights = self._attend_prepared_slice(
                 absorbed_s, physical[start:end], selected_lengths[start:end],
                 positions_sh[start:end], cache, weights=weights,
-                attach_o=attach_o if start == 0 else None)
+                attach_o=attach_o if start == 0 else None,
+                token_scale=None if token_scale is None else token_scale[start:end])
             output[start:end].copy_(out_s)
         return output

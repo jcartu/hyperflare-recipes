@@ -118,7 +118,13 @@ independently without a shared model framework:
   `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
-  Projection-input reads through `pre_o_proj` are designed, not implemented.
+  GLM-5.3 also accepts `pre_o_proj` with a required input-width `read_basis`.
+  For each head partition, read the BF16 projection input with the matching
+  columns of `read_basis` and subtract the FP32 correction from the partial
+  output before reduction. The write basis stays replicated. Row-sharded
+  attention uses all read columns and only its own token scales. Neither
+  layout requires a scale collective. See [GLM-5.3](models/glm53.md) for
+  checkpoint dimensions and qualification limits.
   [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
   bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
   uncapped scalar for rank-2 v1 files. Declare the sidecar tensors as weights
