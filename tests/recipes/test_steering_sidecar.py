@@ -935,6 +935,8 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         (4096, 2, True, False, False),
         (4096, 3, True, False, False),
         (4096, 3, True, False, True),
+        (8192, 1, True, False, False),
+        (8192, 3, True, False, True),
     ):
         for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
             variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
@@ -955,6 +957,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
             )
             compiled = triton.compile(src, target=target, options={"num_warps": 8})
             assert compiled.asm.get("ptx")
+            assert compiled.asm.get("cubin")
 
 
 @pytest.mark.parametrize("inplace", [False, True])
@@ -979,6 +982,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(
         (4096, 3, 1.35, False, False),
         (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, False),
         (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), True, True),
+        (8192, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, True),
     ):
         # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
         backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)
