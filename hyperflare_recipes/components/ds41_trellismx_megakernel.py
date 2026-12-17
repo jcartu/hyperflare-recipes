@@ -34,11 +34,15 @@ import torch
 
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
+    _LAYER_STEER_LAUNCH_PARAMS,
     _allowed_shared_down_strides,
     _as_uint8_view_if_e8m0,
     _extract_wo_parts,
     _fallback_oa_for_intermediate,
+    _fn_accepts_kwarg,
+    _prepare_steer_scale,
     _reject,
+    _validate_steering_tensors,
 )
 from hyperflare_recipes.components.moe import _is_trellismx_p8_experts
 from ignition.preparation.persistent import persistent_zeros
@@ -88,6 +92,22 @@ _LOGGED_ACTIVATIONS: set[tuple] = set()
 def has_trellismx_persistent_layer() -> bool:
     """Return True when ``b12x.moe.persistent`` provides the TrellisMX Pre/Post-FFN persistent megakernels."""
     return _HAS_TRELLISMX_PERSISTENT_LAYER
+
+
+def trellismx_layer_megakernel_supports_steering() -> bool:
+    """Return True when installed ``b12x`` TrellisMX Pre-FFN megakernel supports inline rank-1 steering."""
+    return bool(
+        _HAS_TRELLISMX_PERSISTENT_LAYER
+        and _fn_accepts_kwarg(
+            compile_trellismx_pre_ffn, "steer_enabled", allow_var_keyword=False
+        )
+        and all(
+            _fn_accepts_kwarg(
+                launch_trellismx_pre_ffn, name, allow_var_keyword=False
+            )
+            for name in _LAYER_STEER_LAUNCH_PARAMS
+        )
+    )
 
 
 def supported_trellismx_layer_world_sizes() -> tuple[int, ...]:
@@ -204,6 +224,10 @@ def _run_ds41_trellismx_layer_megakernel(
     ffn_pre: torch.Tensor,
     ffn_post: torch.Tensor,
     ffn_comb: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     handle: int,
 ) -> None:
     owner: PreparedDS41TrellisMXLayerMegakernel = _OWNERS[handle]  # type: ignore[assignment]
@@ -243,6 +267,10 @@ def _run_ds41_trellismx_layer_megakernel(
         ffn_pre=ffn_pre,
         ffn_post=ffn_post,
         ffn_comb=ffn_comb,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
     )
 
 
@@ -283,6 +311,10 @@ def _fake_ds41_trellismx_layer_megakernel(
     ffn_pre,
     ffn_post,
     ffn_comb,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     handle,
 ):
     pass
@@ -345,6 +377,10 @@ def _run_ds41_trellismx_layer_post_norm(
     ffn_comb: torch.Tensor,
     pm_next_resid: torch.Tensor,
     pm_next_norm_out: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     pm_norm_eps: float,
     pm_min_amax: float,
     handle: int,
@@ -391,6 +427,10 @@ def _run_ds41_trellismx_layer_post_norm(
         pm_next_norm_out=pm_next_norm_out,
         pm_next_a_vals=None,
         pm_next_a_smma=None,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
         pm_norm_eps=pm_norm_eps,
         pm_min_amax=pm_min_amax,
     )
@@ -436,6 +476,10 @@ def _fake_ds41_trellismx_layer_post_norm(
     ffn_comb,
     pm_next_resid,
     pm_next_norm_out,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     pm_norm_eps,
     pm_min_amax,
     handle,
@@ -504,6 +548,10 @@ def _run_ds41_trellismx_layer_post_norm_mxfp8(
     pm_next_norm_out: torch.Tensor,
     pm_next_a_vals: torch.Tensor,
     pm_next_a_smma: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     pm_norm_eps: float,
     pm_min_amax: float,
     handle: int,
@@ -550,6 +598,10 @@ def _run_ds41_trellismx_layer_post_norm_mxfp8(
         pm_next_norm_out=pm_next_norm_out,
         pm_next_a_vals=pm_next_a_vals,
         pm_next_a_smma=pm_next_a_smma,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
         pm_norm_eps=pm_norm_eps,
         pm_min_amax=pm_min_amax,
     )
@@ -597,6 +649,10 @@ def _fake_ds41_trellismx_layer_post_norm_mxfp8(
     pm_next_norm_out,
     pm_next_a_vals,
     pm_next_a_smma,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     pm_norm_eps,
     pm_min_amax,
     handle,
@@ -612,6 +668,11 @@ class PreparedDS41TrellisMXLayerMegakernel:
     :func:`link_cute_megakernel_post_norm_layers` integrate without special-casing.
     """
 
+    steer_enabled: bool = False
+    steer_alpha: torch.Tensor | None = None
+    steer_dir: torch.Tensor | None = None
+    steer_gain_delta: torch.Tensor | None = None
+
     @staticmethod
     def fits(
         source: torch.Tensor,
@@ -625,9 +686,18 @@ class PreparedDS41TrellisMXLayerMegakernel:
         allreduce_peer_ptrs=None,
         enabled: bool = True,
         max_rows: int = TRELLISMX_LAYER_MAX_ROWS,
+        steering=None,
     ) -> bool:
         if not enabled or not has_trellismx_persistent_layer():
             return False
+        tag = "DS41-TRELLISMX-MEGA"
+        if steering is not None and not trellismx_layer_megakernel_supports_steering():
+            return _reject(
+                source.device,
+                int(source.shape[0]) if source.ndim >= 1 else 0,
+                "b12x trellismx_pre_ffn lacks inline steering support",
+                tag=tag,
+            )
         if (
             source.device.type != "cuda"
             or source.ndim != 2
@@ -639,7 +709,6 @@ class PreparedDS41TrellisMXLayerMegakernel:
         row_limit = min(int(max_rows), TRELLISMX_LAYER_MAX_ROWS)
         if not (1 <= tokens <= row_limit):
             return False
-        tag = "DS41-TRELLISMX-MEGA"
         if int(world_size) not in TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES:
             return _reject(source.device, tokens, f"unsupported world_size={world_size}", tag=tag)
         if int(world_size) > 1 and allreduce_peer_ptrs is None:
@@ -649,6 +718,15 @@ class PreparedDS41TrellisMXLayerMegakernel:
             return _reject(source.device, tokens, f"cap={cap}", tag=tag)
         if hidden != TRELLISMX_LAYER_HIDDEN:
             return _reject(source.device, tokens, f"hidden={hidden}", tag=tag)
+        if steering is not None:
+            ok_steer, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=TRELLISMX_LAYER_HIDDEN,
+                device=source.device,
+                require_gain_delta=True,
+            )
+            if not ok_steer:
+                return _reject(source.device, tokens, steer_reason, tag=tag)
         if score_func not in ("sqrtsoftplus", "sigmoid") or not renormalize or swiglu_limit is None:
             return _reject(
                 source.device,
@@ -788,10 +866,33 @@ class PreparedDS41TrellisMXLayerMegakernel:
         hc_eps: float = 1e-6,
         score_func: str = "sqrtsoftplus",
         use_pdl: bool = True,
+        steering=None,
     ):
         self.device = source.device
         self.tokens = int(source.shape[0])
         self.hidden = int(source.shape[1])
+        self.steer_enabled = steering is not None
+        if self.steer_enabled:
+            if not trellismx_layer_megakernel_supports_steering():
+                raise ValueError(
+                    "PreparedDS41TrellisMXLayerMegakernel(steering=...) requires a "
+                    "FlashInfer/b12x build with inline TrellisMX Pre-FFN steering support"
+                )
+            ok_steer, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=self.hidden,
+                device=self.device,
+                require_gain_delta=True,
+            )
+            if not ok_steer:
+                raise ValueError(steer_reason)
+            self.steer_alpha: torch.Tensor | None = steering.alpha_tensor
+            self.steer_dir: torch.Tensor | None = steering.direction
+            self.steer_gain_delta: torch.Tensor | None = steering.attention_gain_delta
+        else:
+            self.steer_alpha = None
+            self.steer_dir = None
+            self.steer_gain_delta = None
         self.max_rows = _resolve_trellismx_regime(self.tokens)
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -865,6 +966,9 @@ class PreparedDS41TrellisMXLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
+            self.steer_alpha,
+            self.steer_dir,
+            self.steer_gain_delta,
         ):
             if t is not None:
                 record_numeric_tensor(t)
@@ -886,6 +990,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
         self._compiled_pre = None
         self._compiled_post = None
         self._compiled_fuse_post_mhc = False
+        self._compiled_steer_enabled = False
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 
@@ -901,13 +1006,14 @@ class PreparedDS41TrellisMXLayerMegakernel:
             self.intermediate,
             self.oa,
             self.world_size,
+            self.steer_enabled,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
             print(
                 f"[DS41-TRELLISMX-MEGA] Activated native CuTe 3-stage PDL TrellisMX megakernel: "
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} oa={self.oa} "
-                f"TP={self.world_size} E={self.experts} K={self.top_k}",
+                f"TP={self.world_size} E={self.experts} K={self.top_k} steer={self.steer_enabled}",
                 flush=True,
             )
 
@@ -959,6 +1065,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
         self._p8_supports_prepacked = bool(views["supports_prepacked_input"])
 
     def _compile_pre(self):
+        steer_kwargs = {"steer_enabled": True} if self.steer_enabled else {}
         return compile_trellismx_pre_ffn(
             mode="full_tail",
             num_experts=self.experts,
@@ -974,6 +1081,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
             p8_input_mode=self._p8_input_mode,
             inbox_max_rows=self._inbox_max_rows(),
             device=int(self.device.index or 0),
+            **steer_kwargs,
         )
 
     def _compile_post(self, *, fuse_post_mhc: bool | None = None):
@@ -1004,12 +1112,35 @@ class PreparedDS41TrellisMXLayerMegakernel:
         self._compiled_pre = compiled_pre
         self._compiled_post = compiled_post
         self._compiled_fuse_post_mhc = bool(self.fuse_post_mhc)
+        self._compiled_steer_enabled = bool(self.steer_enabled)
 
     def functional(self, *, session=None):
         del session
         return self
 
     def _launch_3stage(self, **kwargs) -> None:
+        steer_scale = kwargs.get("steer_scale")
+        steer_alpha = kwargs.get("steer_alpha")
+        steer_dir = kwargs.get("steer_dir")
+        steer_gain_delta = kwargs.get("steer_gain_delta")
+        if self.steer_enabled:
+            if (
+                steer_scale is None
+                or steer_alpha is None
+                or steer_dir is None
+                or steer_gain_delta is None
+            ):
+                raise ValueError(
+                    "steering-enabled TrellisMX persistent layer megakernel launch requires "
+                    "steer_scale, steer_alpha, steer_dir, and steer_gain_delta"
+                )
+        elif any(
+            t is not None
+            for t in (steer_scale, steer_alpha, steer_dir, steer_gain_delta)
+        ):
+            raise ValueError(
+                "unsteered TrellisMX persistent layer megakernel launch does not accept steering tensors"
+            )
         self._resolve_p8_state()
         runtime = self._p8_runtime
         assert runtime is not None
@@ -1023,6 +1154,24 @@ class PreparedDS41TrellisMXLayerMegakernel:
 
         views = runtime.scratch_views(m_tokens, p8_scratch, config=self._p8_config)
         inbox_max_rows = self._inbox_max_rows()
+        compiled_pre = (
+            self._compiled_pre
+            if (
+                self._compiled_pre is not None
+                and getattr(self, "_compiled_steer_enabled", False) == self.steer_enabled
+            )
+            else None
+        )
+        steer_kwargs: dict[str, object] = {}
+        if self.steer_enabled:
+            steer_kwargs["steer_scale"] = steer_scale
+            steer_kwargs["steer_alpha"] = steer_alpha
+            steer_kwargs["steer_dir"] = steer_dir
+            steer_kwargs["steer_gain_delta"] = steer_gain_delta
+            if _fn_accepts_kwarg(
+                launch_trellismx_pre_ffn, "steer_enabled", allow_var_keyword=False
+            ):
+                steer_kwargs["steer_enabled"] = True
 
         # Stage 1: Attn tail + Push-v2 J_XA + mHC + Pre-FFN Norm + Router/TopK
         #          + Early MXFP8 Shared Expert + P8 H512->suh->H128->MXFP8 input packing
@@ -1082,7 +1231,8 @@ class PreparedDS41TrellisMXLayerMegakernel:
             rank=self.rank,
             world_size=self.world_size,
             inbox_max_rows=inbox_max_rows,
-            compiled=self._compiled_pre,
+            compiled=compiled_pre,
+            **steer_kwargs,
         )
 
         # Stage 2: Native TrellisMX P8 Routed MoE FC1 + FC2 (zero-copy via p8_scratch)
@@ -1185,12 +1335,17 @@ class PreparedDS41TrellisMXLayerMegakernel:
         workspace: torch.Tensor | None = None,
     ):
         """Run Pre-FFN -> TrellisMX P8 FC1/FC2 -> Post-FFN + fused Post-FFN mHC + next Pre-Attn RMSNorm."""
-        _ = workspace
-        if token_scale is not None:
-            raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=m,
+            device=dev,
+            steer_enabled=self.steer_enabled,
+            label="TrellisMX persistent layer megakernel",
+        )
+        ws = self.workspace if workspace is None else workspace
         p8_scratch, topk_ids, topk_weights, shared_out, y_norm_buf = self._alloc_transient_buffers(m, dev)
         combined_out = torch.empty((m, self.hidden), dtype=torch.bfloat16, device=dev)
         resid1 = torch.empty_like(residual)
@@ -1244,7 +1399,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 p8_scratch,
                 topk_ids,
                 topk_weights,
@@ -1260,6 +1415,10 @@ class PreparedDS41TrellisMXLayerMegakernel:
                 next_norm_out,
                 a_values,
                 a_scales_mma,
+                steer_scale,
+                self.steer_alpha,
+                self.steer_dir,
+                self.steer_gain_delta,
                 eff_eps,
                 float(min_amax),
                 self.handle,
@@ -1291,7 +1450,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 p8_scratch,
                 topk_ids,
                 topk_weights,
@@ -1305,6 +1464,10 @@ class PreparedDS41TrellisMXLayerMegakernel:
                 ffn_comb,
                 next_resid,
                 next_norm_out,
+                steer_scale,
+                self.steer_alpha,
+                self.steer_dir,
+                self.steer_gain_delta,
                 eff_eps,
                 float(min_amax),
                 self.handle,
@@ -1328,12 +1491,17 @@ class PreparedDS41TrellisMXLayerMegakernel:
         token_scale=None,
         workspace: torch.Tensor | None = None,
     ):
-        _ = workspace
-        if token_scale is not None:
-            raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=m,
+            device=dev,
+            steer_enabled=self.steer_enabled,
+            label="TrellisMX persistent layer megakernel",
+        )
+        ws = self.workspace if workspace is None else workspace
         p8_scratch, topk_ids, topk_weights, shared_out, y_norm_buf = self._alloc_transient_buffers(m, dev)
         if out is not None:
             combined_out, resid1, ffn_post, ffn_comb, ffn_pre = out
@@ -1374,7 +1542,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
-            self.workspace,
+            ws,
             p8_scratch,
             topk_ids,
             topk_weights,
@@ -1385,6 +1553,10 @@ class PreparedDS41TrellisMXLayerMegakernel:
             ffn_pre,
             ffn_post,
             ffn_comb,
+            steer_scale,
+            self.steer_alpha,
+            self.steer_dir,
+            self.steer_gain_delta,
             self.handle,
         )
         return combined_out, (resid1, ffn_post, ffn_comb), ffn_pre
