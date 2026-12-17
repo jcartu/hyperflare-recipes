@@ -211,7 +211,8 @@ class _FunctionalPromptReduction:
 
 class PreparedPromptScoring:
     def __init__(self, source, weight, outputs, frame, *, vocabulary, valid_vocabulary=None, rank=0,
-                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16):
+                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16,
+                 workspace=None):
         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=source.device)
@@ -227,7 +228,7 @@ class PreparedPromptScoring:
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:
-            projection_type, options = QuantizedProjection, dict(activation_mode="auto")
+            projection_type, options = QuantizedProjection, dict(activation_mode="auto", workspace=workspace)
         for start in range(0, source.shape[0], rows):
             count = min(rows, source.shape[0] - start)
             view = source[start:start + count]
@@ -258,10 +259,11 @@ class _FunctionalPromptScoring:
 class PromptScoring:
     """Prompt-logprob outputs and their prepared communication channel."""
 
-    def __init__(self, capacity, device, *, frame, group=None, ipc=None, remote_runtime=None):
+    def __init__(self, capacity, device, *, frame, group=None, ipc=None, remote_runtime=None, workspace=None):
         self.outputs = PromptOutputs(capacity, device)
         self.frame = frame
         self.runtime = remote_runtime
+        self.workspace = workspace
         self.owns_runtime = False
         self.rank = 0
         if group is not None:
@@ -275,15 +277,18 @@ class PromptScoring:
                     columns=128 * dist.get_world_size(group), ipc=ipc)
 
     def close(self):
+        self.workspace = None
         if self.owns_runtime:
             self.runtime.close()
 
     @classmethod
-    def allocate(cls, config, device, buffers, *, frame, group=None, ipc=None, runtime=None, coordinator=None):
+    def allocate(cls, config, device, buffers, *, frame, group=None, ipc=None, runtime=None, coordinator=None,
+                 workspace=None):
         if not config.prompt_logprobs:
             return None
         scoring = cls(config.prefill_chunk_size, device, frame=frame, group=group, ipc=ipc,
-            remote_runtime=runtime if coordinator is not None and coordinator.spans_hosts else None)
+            remote_runtime=runtime if coordinator is not None and coordinator.spans_hosts else None,
+            workspace=workspace)
         buffers.update(scoring.outputs.buffers())
         return scoring
 
@@ -296,11 +301,12 @@ class PromptScoring:
         return storage_ranges(self.outputs.buffers())
 
     def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
-                logits_dtype=torch.bfloat16):
+                logits_dtype=torch.bfloat16, workspace=None):
         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
             valid_vocabulary=valid_vocabulary,
             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
-            name=name, logits_dtype=logits_dtype)
+            name=name, logits_dtype=logits_dtype,
+            workspace=getattr(self, "workspace", None) if workspace is None else workspace)
         return operation.functional(session=session)
 
 

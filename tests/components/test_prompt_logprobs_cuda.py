@@ -271,3 +271,79 @@ def test_prompt_reported_value_ties_and_negative_infinity_targets():
         assert actual[3:3 + 2 * min(20, logits.shape[1]):2].tolist() == list(range(min(20, logits.shape[1])))
         if target == 2:
             assert actual[1:2].view(torch.float32).isneginf().all()
+
+
+@torch.no_grad()
+def test_mxfp8_blocked_prompt_scoring_uses_shared_scratch_arena():
+    from b12x.gemm.blockscaled import pack_weight
+    from hyperflare_recipes.components.prompt_logprobs import BLOCK_ROWS, PromptScoring
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device('cuda')
+    rows, vocab, hidden = BLOCK_ROWS * 2 + 1, 4096, 256
+    gen = torch.Generator(device=device).manual_seed(1234)
+    source = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16, generator=gen) * 0.125
+    w_q = (torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16, generator=gen) * 0.125).to(
+        torch.float8_e4m3fn
+    )
+    w_s = torch.full((vocab, hidden // 32), 127, dtype=torch.uint8, device=device)
+    weight = pack_weight(w_q, w_s, recipe='mxfp8')
+
+    frame = torch.ones(1, dtype=torch.int32, device=device)
+    arena = ScratchArena(device, overlap=False)
+    scoring = PromptScoring(rows, device, frame=frame, workspace=arena)
+    scoring.outputs.targets.copy_(torch.arange(rows, device=device, dtype=torch.int32) % vocab)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint='prompt-mxfp8-workspace-test',
+        workload_schema='prompt-mxfp8-v1',
+        numerical_policy='default',
+    ) as session:
+        session.register_scratch(arena)
+        op = scoring.prepare(
+            source, weight, vocabulary=vocab, session=session, coordinator=None, name='score_mxfp8'
+        )
+        # Every QuantizedProjection chunk must bind its preparation_arena to the shared ScratchArena.
+        assert len(op.parts) == 3
+        for _, _, proj, _ in op.parts:
+            assert proj.preparation_arena is arena
+        session.tune()
+        call = compile_forward(lambda: op(source))
+        call()
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph, stream=stream):
+            call()
+        torch.cuda.current_stream().wait_stream(stream)
+        gc.collect()
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_stats()['allocation.all.allocated']
+        torch.cuda.reset_peak_memory_stats()
+        baseline = torch.cuda.memory_allocated()
+        for _ in range(10):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()['allocation.all.allocated'] == allocated
+        assert torch.cuda.max_memory_allocated() == baseline
+
+    # Verify numerical parity against a standalone workspace=None run on the exact same inputs.
+    scoring_ref = PromptScoring(rows, device, frame=frame, workspace=None)
+    scoring_ref.outputs.targets.copy_(scoring.outputs.targets)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint='prompt-mxfp8-workspace-ref',
+        workload_schema='prompt-mxfp8-v1',
+        numerical_policy='default',
+    ) as session_ref:
+        op_ref = scoring_ref.prepare(
+            source, weight, vocabulary=vocab, session=session_ref, coordinator=None, name='score_mxfp8_ref'
+        )
+        session_ref.tune()
+        op_ref(source)
+        torch.cuda.synchronize()
+    assert torch.equal(scoring.outputs.values[1].cpu(), scoring_ref.outputs.values[1].cpu())
