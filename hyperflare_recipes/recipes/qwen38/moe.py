@@ -366,7 +366,8 @@ class PreparedQwenMoe:
                  num_valid_tokens: torch.Tensor | None = None, reserve_sms: int = 0,
                  shard_source: torch.Tensor | None = None, allow_row_shard_a4: bool = False,
                  local_shared_scratch: SharedExpertScratch | None = None,
-                 shared_encoding=None, dense_activation_mode: str = "auto"):
+                 shared_encoding=None, dense_activation_mode: str = "auto",
+                 deterministic_output: bool = False):
         num_experts, hidden_size = weights.experts.num_experts, weights.experts.hidden_size
         if (num_experts, hidden_size) not in ((512, 2560), (256, 2048)):
             raise ValueError("Qwen MoE requires all 512 experts (hidden 2560) or all 256 experts (hidden 2048)")
@@ -441,11 +442,17 @@ class PreparedQwenMoe:
             encoded=None if dense_activation_mode == "a16" else shared_encoding,
             include_gate=not self._packed_router_gate, dense_activation_mode=dense_activation_mode)
         use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
+        self.deterministic_output = bool(deterministic_output)
+        routing_kwargs = (
+            {"routing": fused_moe.RoutingSpec(deterministic_output=True)}
+            if self.deterministic_output
+            else {}
+        )
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=use_a4_prefill,
             a4_prefill_terms=weights.experts_a4_prefill_terms if use_a4_prefill else None,
-            reserve_sms=reserve_sms)
+            reserve_sms=reserve_sms, **routing_kwargs)
         tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(
             allow_row_shard_a4

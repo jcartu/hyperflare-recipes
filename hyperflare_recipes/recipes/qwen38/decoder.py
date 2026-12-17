@@ -106,6 +106,7 @@ class ModelWeights:
     steering: SteeringSidecar | None = None
     lm_head: object | None = None
     dense_activation_mode: str = "auto"
+    deterministic_moe: bool = False
 
     @property
     def target_lm_head(self):
@@ -118,6 +119,7 @@ class ModelWeights:
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
              moe_prefill_activation: str | None = None,
              force_dense_a16: bool = False,
+             deterministic_moe: bool = False,
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
              steering_sidecar: str | None = None,
@@ -135,6 +137,11 @@ class ModelWeights:
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
         if force_dense_a16 and capability not in ((12, 0), (12, 1)):
             raise ValueError("force_dense_a16 requires SM120/121 GPUs")
+        if deterministic_moe:
+            if capability not in ((12, 0), (12, 1)):
+                raise ValueError("deterministic_moe requires SM120/121 GPUs")
+            if tiered_packer is not None:
+                raise ValueError("deterministic_moe cannot accompany tiered MoE offloading")
         if expert_scale_compression is not None:
             if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
@@ -262,7 +269,8 @@ class ModelWeights:
         )
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard, g, steering, packed_head,
-                   "a16" if force_dense_a16 else "auto")
+                   "a16" if force_dense_a16 else "auto",
+                   deterministic_moe=deterministic_moe)
 
 
 @dataclass(frozen=True)
@@ -600,6 +608,7 @@ class PreparedDecoder:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
         self.dense_activation_mode = dense_activation_mode = getattr(weights, "dense_activation_mode", "auto")
+        self.deterministic_moe = deterministic_moe = bool(getattr(weights, "deterministic_moe", False))
         self.tether_ple_inactive = tether_ple_inactive
         self.geometry = g = getattr(weights, "geometry", QWEN38_GEOMETRY)
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
@@ -1128,7 +1137,8 @@ class PreparedDecoder:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
                     workspace=workspaces, projection_workspace=workspaces, prefill=False,
-                    num_valid_tokens=None, dense_activation_mode=dense_activation_mode)
+                    num_valid_tokens=None, dense_activation_mode=dense_activation_mode,
+                    deterministic_output=deterministic_moe)
             else:
                 # Pipelined prefill overlaps cooperative routed experts on the main
                 # stream with auxiliary-stream collectives; reserving SMs keeps the
@@ -1145,7 +1155,8 @@ class PreparedDecoder:
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
                     local_shared_scratch=local_shared_scratch if layer_sharded else None,
-                    shared_encoding=shared_encoding, dense_activation_mode=dense_activation_mode)
+                    shared_encoding=shared_encoding, dense_activation_mode=dense_activation_mode,
+                    deterministic_output=deterministic_moe)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if is_single_row_tail:
                 self.row_shard_ffn_pack.append("bf16_routes")
