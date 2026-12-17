@@ -41,6 +41,7 @@ from ignition.parameters import (
     VisionParameters,
 )
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
@@ -2777,7 +2778,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             _dcp_cleanup=dcp_cleanup,
         )
     except BaseException:
-        _close_dcp_cleanup(dcp_cleanup)
+        if dcp_cleanup:
+            devices = getattr(config, "devices", None)
+            drain_device = (
+                torch.device("cuda", devices[rank])
+                if devices is not None and rank < len(devices)
+                else None
+            )
+            reset_failed_preparation_graphs((), device=drain_device, owners=(), outer_cleanup=dcp_cleanup)
+            _close_dcp_cleanup(dcp_cleanup)
         raise
 
 
@@ -3801,6 +3810,9 @@ def _prepare_rank_impl(
                 _sp.materialize()
         pool.clear_for_preparation()
 
+    graphs = {}
+    repack_tuning_graphs = None
+    stream = None
     try:
         if feature_pool is not None:
             torch.cuda.synchronize(device)
@@ -3945,9 +3957,10 @@ def _prepare_rank_impl(
         )
     except BaseException as exc:
         primary_exc = exc
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+        _close_failed_preparation(
+            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered,
+            repack_tuning_graphs=repack_tuning_graphs, dcp_cleanup=_dcp_cleanup, session=session, stream=stream,
+        )
         raise
     finally:
         if unbacked_dynamic:
@@ -4073,3 +4086,17 @@ def _prepare_rank_impl(
     if rank == 0 and policy is not None:
         model.package_sidecars = {"tp3-policy.json": policy.to_metadata()}
     return model
+
+
+def _close_failed_preparation(
+    graphs, *, device, grammar_delivery, tiered, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
+):
+    if repack_tuning_graphs:
+        graphs = (*graphs.values(), *(tuner.graph for tuner in repack_tuning_graphs.values()))
+    # The outer rank handler may close only the DCP owners left in its list.
+    reset_failed_preparation_graphs(
+        graphs, device=device, owners=(grammar_delivery, tiered, session, stream), outer_cleanup=dcp_cleanup,
+    )
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    tiered.close()

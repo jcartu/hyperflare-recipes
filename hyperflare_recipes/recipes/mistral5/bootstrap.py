@@ -95,6 +95,7 @@ from ignition.components.state_transfer import PreparedStateTransfer, StateComma
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.compile_pool import worker_device_bytes_override
@@ -3072,10 +3073,14 @@ class _RankCleanup:
         self.tiered: TieredMoeAttachment | None = None
 
     def close(self) -> None:
-        if torch.cuda.is_available() and self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        drain_device = (
+            self.device if torch.cuda.is_available() and self.device.type == "cuda" else None
+        )
+        reset_failed_preparation_graphs(
+            self.graphs,
+            device=drain_device,
+            owners=(tuple(self.decoders), self.session, self.grammar_delivery, tuple(self.collectives), self.tiered),
+        )
         for decoder in dict.fromkeys(self.decoders):
             try:
                 decoder.close()

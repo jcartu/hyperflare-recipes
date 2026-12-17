@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from hyperflare_recipes.components.collectives import (
     DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
@@ -424,6 +426,33 @@ def _dedupe_close_resources(*resources) -> tuple[object, ...]:
     return tuple(ordered)
 
 
+@dataclass
+class _RankPreparation:
+    trials: dict = field(default_factory=dict)
+    serving: dict = field(default_factory=dict)
+    session: RecordedPreparationSession | None = None
+    grammar_delivery: object | None = None
+
+
+@contextmanager
+def _close_failed_preparation(*, device, rank_resources):
+    """Keep both catalogs and their owners until preparation succeeds or the device drains."""
+    rank = _RankPreparation()
+    try:
+        yield rank
+    except BaseException:
+        # Trial and serving graphs can have identical names on the same stream.
+        graphs = (*rank.trials.values(), *rank.serving.values())
+        owners = _dedupe_close_resources(rank.session, *rank_resources(), rank.grammar_delivery)
+        reset_failed_preparation_graphs(graphs, device=device, owners=owners)
+        for owner in owners:
+            try:
+                owner.close()
+            except Exception:
+                pass
+        raise
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(
@@ -555,11 +584,22 @@ def prepare_rank(
     # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
     page_tokens = config.page_tokens
     virtual_pages = None
-    session = None
     collective = prefill_collective = vocabulary_collective = None
     scoring = None
 
-    try:
+    def rank_resources():
+        host_embedding = weights.host_embedding_owner
+        return (
+            scoring,
+            *tiered.close_resources(),
+            host_embedding if hasattr(host_embedding, "close") else None,
+            virtual_pages,
+            prefill_collective,
+            vocabulary_collective,
+            collective,
+        )
+
+    with _close_failed_preparation(device=device, rank_resources=rank_resources) as preparation:
         with phase(progress, "Allocate model state and collectives"):
             layout = continuation_layout(
                 weights.config,
@@ -622,7 +662,7 @@ def prepare_rank(
                 (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
                 device=device,
             )
-            grammar_delivery = attach_recipe_grammar_delivery(
+            preparation.grammar_delivery = attach_recipe_grammar_delivery(
                 requests,
                 config,
                 completion,
@@ -736,6 +776,7 @@ def prepare_rank(
                 headroom_bytes=config.headroom_bytes,
                 benchmark_storage=core_storage,
             )
+            preparation.session = session
             session.__enter__()
             register_benchmark_state(
                 session,
@@ -1145,7 +1186,7 @@ def prepare_rank(
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
-        trials = _capture_trial_graphs(
+        preparation.trials = _capture_trial_graphs(
             forwards,
             signatures,
             session=session,
@@ -1224,15 +1265,15 @@ def prepare_rank(
                     f"{pages * per_page_bytes / (1 << 30):.2f} GiB per GPU · "
                     f"{pages * page_tokens:,} tokens"
                 )
-                if trials:
-                    reset_captured_graphs(trials, drain_device=device)
-                    trials.clear()
+                if preparation.trials:
+                    reset_captured_graphs(preparation.trials, drain_device=device)
+                    preparation.trials.clear()
                 torch.cuda.empty_cache()
             memory("after KV allocation")
 
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-        graphs, compiled = capture_forwards(
+        preparation.serving, compiled = capture_forwards(
             forwards,
             signatures,
             session=session,
@@ -1251,6 +1292,7 @@ def prepare_rank(
             compile_kinds=_COMPILED_KINDS,
             retain_forwards=True,
         )
+        graphs = preparation.serving
         tiered_export = tiered.export_kwargs(
             stream=stream,
             graph_pool=graph_pool,
@@ -1422,14 +1464,6 @@ def prepare_rank(
             "mtp": "mtp",
             "vision": "vision",
         }
-        host_embed_close = (
-            weights.host_embedding_owner
-            if (
-                weights.host_embedding_owner is not None
-                and hasattr(weights.host_embedding_owner, "close")
-            )
-            else None
-        )
         return PreparedRank(
             rebuild_weights=declare_weights(weights, components=rebuild_components),
             device=config.devices[rank],
@@ -1437,7 +1471,7 @@ def prepare_rank(
             buffers=buffers,
             signatures=signatures,
             max_active=config.max_active,
-            grammar_delivery=grammar_delivery,
+            grammar_delivery=preparation.grammar_delivery,
             resources=resources,
             session=session,
             **tiered_export,
@@ -1447,45 +1481,10 @@ def prepare_rank(
                 *completion.zero_ranges(),
                 *tiered.zero_ranges(),
             ),
-            close_resources=_dedupe_close_resources(
-                scoring,
-                *tiered.close_resources(),
-                host_embed_close,
-                virtual_pages,
-                prefill_collective,
-                vocabulary_collective,
-                collective,
-            ),
+            close_resources=_dedupe_close_resources(*rank_resources()),
             server_config=server_config,
             memory_report=memory_report,
         )
-    except BaseException:
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
-        for resource in _dedupe_close_resources(
-            scoring,
-            *tiered.close_resources(),
-            (
-                weights.host_embedding_owner
-                if (
-                    weights.host_embedding_owner is not None
-                    and hasattr(weights.host_embedding_owner, "close")
-                )
-                else None
-            ),
-            virtual_pages,
-            prefill_collective,
-            vocabulary_collective,
-            collective,
-        ):
-            try:
-                resource.close()
-            except Exception:
-                pass
-        raise
 
 
 __all__ = [

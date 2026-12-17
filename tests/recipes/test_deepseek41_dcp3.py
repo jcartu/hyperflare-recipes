@@ -3611,6 +3611,7 @@ def test_bootstrap_forward_factories_composite_capture_cleanup_and_fail_closed(m
         raise RuntimeError("boom during capture")
 
     monkeypatch.setattr(ds41_boot, "_prepare_rank_impl", _failing_impl)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: order.append(f"sync:{device}"))
     dcp_fail_cfg = ds41_boot.PreparationConfig(
         parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
         devices=(0, 1, 2),
@@ -3628,7 +3629,7 @@ def test_bootstrap_forward_factories_composite_capture_cleanup_and_fail_closed(m
     assert owned_topk_512.close_calls == 1
     assert owned_topk_2048.close_calls == 1
     assert borrowed_collective.close_calls == 0
-    assert order == ["owned_kv", "owned_topk_512", "owned_topk_2048", "pg:dcp_sub"]
+    assert order == ["sync:cuda:0", "owned_kv", "owned_topk_512", "owned_topk_2048", "pg:dcp_sub"]
 
     # 5c. Subgroup DCP fails closed when PeerStorage.for_group or coordinator.register_group is absent.
     with pytest.raises(RuntimeError, match="PeerStorage\\.for_group"):
