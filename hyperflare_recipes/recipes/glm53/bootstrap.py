@@ -30,7 +30,7 @@ from ignition.components.capacity import (
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from .contract import prepare as prepare_contract
 from .frontend import chat_template_asset
 from ignition.preparation.contract import history_region
@@ -119,6 +119,13 @@ def _capture_trial_graphs(
         warmup_storage=None,
     )
     return trials
+
+
+def _release_trial_graphs(trials, *, device):
+    if trials:
+        reset_captured_graphs(trials, drain_device=device)
+        trials.clear()
+    torch.cuda.empty_cache()
 
 
 def races_context_transport(config, world_size, device):
@@ -891,10 +898,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 rebind_pages()
             pool.memory_capacity[1] = pages
             stage.update(f"{pages * page_bytes / (1 << 30):.2f} GiB per GPU · {pages * config.page_tokens:,} tokens")
-            for graph in trials.values():
-                graph.reset()
-            trials.clear()
-            torch.cuda.empty_cache()
+            _release_trial_graphs(trials, device=device)
         memory("after KV allocation")
 
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,

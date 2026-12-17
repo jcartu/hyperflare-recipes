@@ -40,7 +40,7 @@ from ignition.parameters import (
     SpeculationParameters,
     VisionParameters,
 )
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
@@ -3336,6 +3336,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         compile_scope = _compile_worker_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
         )
+    graphs = {}
+    repack_tuning_graphs = None
     try:
         with (
             growth_scope,
@@ -3446,6 +3448,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     except BaseException as exc:
         primary_exc = exc
+        cleanup_graphs = [*graphs.values()]
+        if repack_tuning_graphs:
+            cleanup_graphs.extend(tuner.graph for tuner in repack_tuning_graphs.values())
+        if cleanup_graphs:
+            reset_captured_graphs(cleanup_graphs, drain_device=device)
         if grammar_delivery is not None:
             grammar_delivery.close()
         tiered.close()
