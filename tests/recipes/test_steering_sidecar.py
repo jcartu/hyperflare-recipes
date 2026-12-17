@@ -496,7 +496,12 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
 
 
 @pytest.mark.parametrize("hidden", [QW_HIDDEN, 2048])
-@pytest.mark.parametrize("metadata", [None, {"schema_version": "1"}, {"format": "flare-runtime-steering-v1"}])
+@pytest.mark.parametrize("metadata", [
+    None,
+    {"schema_version": "1"},
+    {"format": "flare-runtime-steering-v1"},
+    {"format": "warmind-qwen4-duo-steering-sidecar", "model": "Qwen4-35B-A3B"},
+])
 def test_qwen_v1_preserves_uncapped_scalar_strength(tmp_path, hidden, metadata):
     path = tmp_path / "legacy.safetensors"
     basis = torch.zeros(2, hidden, dtype=torch.bfloat16)
@@ -572,6 +577,9 @@ def test_qwen_v2_projection_and_rebuild_views(tmp_path, rank, hidden, oblique):
     ({"read_site": "pre_o_proj"}, 2, 1.0, None, "pre_o_proj"),
     ({"schema_version": "2", "read_site": "pre_o_proj"}, 3, 1.0, (3, 8), "pre_o_proj"),
     ({"schema_version": "1"}, 2, [1.0, 1.0], None, "schema v1"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, [1.0, 1.0], None, "steering format"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, 1.0, (2, 8), "steering format"),
+    ({"format": "flare-runtime-steering-v99"}, 2, 1.0, None, "steering format"),
 ])
 def test_qwen_sidecar_rejects_invalid_directions(tmp_path, metadata, rank, strength, read_shape, error):
     path = tmp_path / "invalid.safetensors"

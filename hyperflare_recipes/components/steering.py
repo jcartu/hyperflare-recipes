@@ -80,7 +80,12 @@ def gather_token_steering_scale(
     return token_scales.unsqueeze(1)
 
 
-def validate_sidecar_metadata(raw_metadata: Mapping[str, str] | None) -> dict[str, str]:
+_STANDARD_FORMATS = ("flare-runtime-steering-v1", "flare-runtime-steering-v2")
+
+
+def validate_sidecar_metadata(
+    raw_metadata: Mapping[str, str] | None, *, allow_legacy_format: bool = False
+) -> dict[str, str]:
     """Validate optional safetensors header metadata fields for steering sidecars."""
     metadata = dict(raw_metadata or {})
     if "read_site" in metadata and metadata["read_site"] not in ("pre_o_proj", "post_o_proj"):
@@ -89,7 +94,14 @@ def validate_sidecar_metadata(raw_metadata: Mapping[str, str] | None) -> dict[st
     if version is not None and version not in ("1", "2"):
         raise ValueError("steering schema_version must be '1' or '2'")
     fmt = metadata.get("format")
-    if fmt is not None and fmt not in ("flare-runtime-steering-v1", "flare-runtime-steering-v2"):
+    legacy_fmt_ok = (
+        allow_legacy_format
+        and version is None
+        and "read_site" not in metadata
+        and fmt is not None
+        and not fmt.startswith("flare-runtime-steering-")
+    )
+    if fmt is not None and fmt not in _STANDARD_FORMATS and not legacy_fmt_ok:
         raise ValueError("steering format must be flare-runtime-steering-v1 or flare-runtime-steering-v2")
     if fmt == "flare-runtime-steering-v2" and version is not None and version != "2":
         raise ValueError("flare-runtime-steering-v2 requires schema_version '2'")
@@ -98,10 +110,11 @@ def validate_sidecar_metadata(raw_metadata: Mapping[str, str] | None) -> dict[st
     return metadata
 
 
-def load_sidecar_metadata(raw_bytes: bytes) -> dict[str, str]:
+def load_sidecar_metadata(raw_bytes: bytes, *, allow_legacy_format: bool = False) -> dict[str, str]:
     """Read the header of the same safetensors image used for weights and identity."""
     header_size = int.from_bytes(raw_bytes[:8], "little")
-    return validate_sidecar_metadata(json.loads(raw_bytes[8:8 + header_size]).get("__metadata__"))
+    raw_meta = json.loads(raw_bytes[8:8 + header_size]).get("__metadata__")
+    return validate_sidecar_metadata(raw_meta, allow_legacy_format=allow_legacy_format)
 
 
 def load_sidecar_layers(
@@ -115,6 +128,7 @@ def load_sidecar_layers(
     optional_names: tuple[str, ...] = (),
     metadata: dict[str, str] | None = None,
     validate_metadata: Callable[[dict[str, str]], None] | None = None,
+    allow_legacy_format: bool = False,
 ) -> tuple[Mapping[int, T], bytes]:
     """Load, hash, structurally validate, and parse per-layer steering sidecar tensors."""
     resolved = Path(path).expanduser().resolve()
@@ -123,10 +137,15 @@ def load_sidecar_layers(
     raw_bytes = resolved.read_bytes()
     digest = hashlib.sha256(raw_bytes).digest()
     tensors = load_safetensors(raw_bytes)
-    if metadata is not None:
-        metadata.update(load_sidecar_metadata(raw_bytes))
-    if validate_metadata is not None:
-        validate_metadata(metadata if metadata is not None else load_sidecar_metadata(raw_bytes))
+    parsed_meta = (
+        load_sidecar_metadata(raw_bytes, allow_legacy_format=allow_legacy_format)
+        if (metadata is not None or validate_metadata is not None)
+        else None
+    )
+    if metadata is not None and parsed_meta is not None:
+        metadata.update(parsed_meta)
+    if validate_metadata is not None and parsed_meta is not None:
+        validate_metadata(metadata if metadata is not None else parsed_meta)
     layer_indices: set[int] = set()
     for key in tensors:
         match = key_re.match(key)
@@ -188,6 +207,8 @@ def _is_v1_sidecar(metadata, tensors, rank):
     )
     if not legacy and (version == "1" or fmt == "flare-runtime-steering-v1"):
         raise ValueError(f"schema v1 requires rank {rank}, scalar strength and no read_basis")
+    if not legacy and fmt is not None and fmt not in _STANDARD_FORMATS:
+        raise ValueError("steering format must be flare-runtime-steering-v1 or flare-runtime-steering-v2")
     return legacy
 
 
@@ -257,7 +278,7 @@ class SteeringSidecarV2:
         layers, digest = load_sidecar_layers(
             path, re.compile(r"layers\.([0-9]+)\.([a-z_]+)\Z"), ("basis", "strength"), parse, label=label,
             layer_count=layer_count, optional_names=("read_basis",), metadata=metadata,
-            validate_metadata=check_read_site,
+            validate_metadata=check_read_site, allow_legacy_format=(v1_rank is not None),
         )
         if not effective:
             raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer with a unit basis")
