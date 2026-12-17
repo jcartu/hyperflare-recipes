@@ -647,8 +647,8 @@ def test_resolve_cute_megakernel_selection_gating_and_trellismx_fail_closed(
     seen_calls: list[tuple[str, object]] = []
     fit_flags = {"full": True, "trellis": True, "ffn": True}
 
-    def _fake_trellis_fits(*args, **kwargs):
-        seen_calls.append(("trellis", None))
+    def _fake_trellis_fits(*args, steering=None, **kwargs):
+        seen_calls.append(("trellis", steering))
         return fit_flags["trellis"]
 
     monkeypatch.setattr(decoder.PreparedDS41TrellisMXLayerMegakernel, "fits", staticmethod(_fake_trellis_fits))
@@ -674,8 +674,8 @@ def test_resolve_cute_megakernel_selection_gating_and_trellismx_fail_closed(
             push_v2_peer_ptrs=object(),
         )
 
-    # Real fits() probe path: without inline steering support, each W4A8 fits() probes
-    # its capability once and rejects steered layers before weight validation or TrellisMX.
+    # Real fits() probe path: without inline steering support, each W4A8/TrellisMX fits()
+    # probes its capability once and rejects steered layers before weight validation.
     probe_calls: list[str] = []
     probe_flags = {"layer": False, "ffn": False}
     weight_checks = 0
@@ -699,21 +699,23 @@ def test_resolve_cute_megakernel_selection_gating_and_trellismx_fail_closed(
         mp.setattr(mega, "w4a8_layer_megakernel_supports_steering", _probe_layer)
         mp.setattr(mega, "w4a8_ffn_megakernel_supports_steering", _probe_ffn)
         mp.setattr(mega, "_validate_ffn_weights", _stub_validate_ffn_weights)
+        fit_flags["trellis"] = False
 
         assert _select(mode="decode", steering=layer_steering) == (False, False, False)
         assert probe_calls == ["layer", "ffn"]
-        assert seen_calls == []
+        assert seen_calls == [("trellis", layer_steering)]
         assert weight_checks == 0
 
-        # When only FFN-only steering is supported, real fits() skips TrellisMX and admits FFN-only.
+        # When only FFN-only steering is supported, real fits() rejects full-layer/TrellisMX and admits FFN-only.
         probe_calls.clear()
         probe_flags["ffn"] = True
         assert _select(mode="decode", steering=layer_steering) == (False, False, True)
         assert probe_calls == ["layer", "ffn"]
-        assert seen_calls == []
+        assert seen_calls == [("trellis", layer_steering)]
         assert weight_checks == 1
+        fit_flags["trellis"] = True
 
-    # Selection dispatch & TrellisMX fail-closed gating when fits() delegates are stubbed.
+    # Selection dispatch & TrellisMX inline steering gating when fits() delegates are stubbed.
     def _fake_full_fits(*args, steering=None, **kwargs):
         seen_calls.append(("full", steering))
         return fit_flags["full"]
@@ -733,20 +735,24 @@ def test_resolve_cute_megakernel_selection_gating_and_trellismx_fail_closed(
     assert _select(mode="decode", steering=layer_steering) == (True, False, False)
     assert seen_calls == [("full", layer_steering)]
 
-    # When W4A8 full-layer does not fit (e.g. TrellisMX weights or FFN-only policy):
-    # - unsteered selects TrellisMX
-    # - steered MUST keep TrellisMX disabled (never even probing TrellisMX!) and try W4A8 FFN-only.
+    # When W4A8 full-layer does not fit (e.g. TrellisMX weights):
+    # - unsteered and steered both probe TrellisMX with steering forwarded
+    # - when TrellisMX does not fit (e.g. legacy backend), steered falls through to W4A8 FFN-only.
     fit_flags["full"] = False
     assert _select(mode="decode", steering=None) == (False, True, False)
     assert seen_calls == [("full", None), ("trellis", None)]
 
+    assert _select(mode="decode", steering=layer_steering) == (False, True, False)
+    assert seen_calls == [("full", layer_steering), ("trellis", layer_steering)]
+
+    fit_flags["trellis"] = False
     fit_flags["ffn"] = False
     assert _select(mode="decode", steering=layer_steering) == (False, False, False)
-    assert seen_calls == [("full", layer_steering), ("ffn", layer_steering)]
+    assert seen_calls == [("full", layer_steering), ("trellis", layer_steering), ("ffn", layer_steering)]
 
     fit_flags["ffn"] = True
     assert _select(mode="decode", steering=layer_steering) == (False, False, True)
-    assert seen_calls == [("full", layer_steering), ("ffn", layer_steering)]
+    assert seen_calls == [("full", layer_steering), ("trellis", layer_steering), ("ffn", layer_steering)]
 
     # FFN-only policy (cute_megakernel_full_layer=False) works for both unsteered and steered.
     ffn_only_pol = SimpleNamespace(

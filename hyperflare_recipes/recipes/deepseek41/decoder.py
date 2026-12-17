@@ -3208,9 +3208,9 @@ def _resolve_cute_megakernel_selection(
     """Select ``(full_layer, trellismx_layer, ffn_only)`` CuTe megakernel mode for one layer.
 
     Unsteered layers always use ``steer_enabled=False``. Steered layers enable
-    inline-steered W4A8 megakernels only when the installed ``b12x`` backend
-    exposes ``steer_enabled`` support; TrellisMX stays fail-closed
-    (``steering is None``) until it gains its own steering hook.
+    inline-steered W4A8 or TrellisMX megakernels only when the installed
+    ``b12x`` backend exposes ``steer_enabled`` support; otherwise they stay
+    fail-closed and fall back to the unfused path.
     """
     mega_max_rows = int(decode_pol.cute_megakernel_max_rows)
     mega_prefill_ok = bool(
@@ -3247,7 +3247,6 @@ def _resolve_cute_megakernel_selection(
     )
     fits_trellis_layer = (
         mega_enabled
-        and steering is None
         and not fits_full_layer
         and bool(decode_pol.cute_megakernel_full_layer)
         and boundary is None
@@ -3263,6 +3262,7 @@ def _resolve_cute_megakernel_selection(
             allreduce_peer_ptrs=push_v2_peer_ptrs,
             enabled=True,
             max_rows=mega_max_rows,
+            steering=steering,
         )
     )
     fits_ffn = (
@@ -5417,6 +5417,7 @@ class PreparedLayer:
                     hc_eps=text["hc_eps"],
                     score_func=text["scoring_func"],
                     use_pdl=True,
+                    steering=steering,
                 )
                 self.cute_megakernel_full_layer = True
                 self.ffn_hc = None
