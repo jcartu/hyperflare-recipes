@@ -37,7 +37,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
-from .tp3_policy import DeepSeek41TP3Policy
+from .tp3_policy import DeepSeek41TP3Policy, TRELLISMX_DUO_LAYOUTS
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -238,6 +238,15 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
     )
+    trellismx_duo_layout: str | None = param(
+        None,
+        flag="--trellismx-duo-layout",
+        choices=TRELLISMX_DUO_LAYOUTS,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="share TrellisMX weights across LCM=2 deployments with 512-row local Engram projection",
+        status_label=lambda v: f"TrellisMX DUO layout ({v})" if v is not None else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -296,6 +305,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or self.resident_max_concurrency < 1
         ):
             raise ValueError("resident_max_concurrency must be a positive integer")
+        if self.trellismx_duo_layout is not None and self.trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+            raise ValueError(
+                f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {self.trellismx_duo_layout!r}"
+            )
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -331,6 +344,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 and _trellismx_sidecar_bytes(context.checkpoint) is not None
             )
         )
+        if self.trellismx_duo_layout is not None and not is_trellismx:
+            raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
         multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
@@ -354,6 +369,7 @@ class DeepSeek41Parameters(RecipeParameters):
             shared_extents=shared_extents,
             multi_tp=multi_tp,
             trellismx=is_trellismx,
+            trellismx_duo_layout=self.trellismx_duo_layout,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
@@ -409,6 +425,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
+        if self.trellismx_duo_layout is not None:
+            allow_tp1 = self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
+            allowed_duo = (1, 2) if allow_tp1 else (2,)
+            sizes = tuple(size for size in sizes if size in allowed_duo)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -486,6 +506,47 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
             raise UsageError("--resident-max-concurrency cannot accompany --offload-max-concurrency")
+        if self.trellismx_duo_layout is not None:
+            if _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError("--trellismx-duo-layout is not supported for DeepSeek V4.1 EXL3 checkpoints")
+            if _trellismx_sidecar_bytes(context.checkpoint) is None:
+                raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
+            if self.speculation is not None and self.speculation.method == "dfly2":
+                raise UsageError("--trellismx-duo-layout is not supported with --speculative-method dfly2")
+            if self.multi_host or (
+                context.gpus
+                and not all(
+                    gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+                    for gpu in context.gpus
+                )
+            ):
+                raise UsageError(
+                    "--trellismx-duo-layout is supported only on single-host discrete SM120 GPUs"
+                )
+            duo_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if duo_world is not None:
+                if duo_world > 2 or (
+                    duo_world == 1
+                    and not self.tiered_moe_offload.enabled
+                    and not self._is_unified_offload_export(context)
+                ):
+                    raise UsageError(
+                        f"--trellismx-duo-layout supports TP=1 offload or TP=2 (got TP={duo_world})"
+                    )
+            lcm_shards = getattr(context, "lcm_shards", None)
+            if lcm_shards is not None and int(lcm_shards) != 2:
+                raise UsageError(
+                    f"--trellismx-duo-layout requires LCM=2 when unified LCM sharding is set (got lcm_shards={lcm_shards})"
+                )
+            if self.row_shard_prefill or self.row_shard_attention:
+                raise UsageError(
+                    "--trellismx-duo-layout local512 cannot accompany --row-shard-prefill or --row-shard-attention"
+                )
+            if self.prefill_chunk > 512 and self.prefill_chunk % 512 != 0:
+                raise UsageError(
+                    "--trellismx-duo-layout local512 requires --prefill-chunk-size <= 512 or a multiple of 512 "
+                    f"(got {self.prefill_chunk})"
+                )
         if _preencoded_mxfp4_csf(context.checkpoint):
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
@@ -701,8 +762,14 @@ class DeepSeek41Parameters(RecipeParameters):
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
         policy = self.resolve_policy(context) if context.world_size is not None else None
-        if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
-            weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
+        if exl3_estimate is None and policy is not None:
+            if self.trellismx_duo_layout is not None and context.world_size is not None:
+                # base_weights_bytes() divides checkpoint device_bytes by world_size; credit
+                # only the parked checkpoint share per rank (excluding runtime vision arena).
+                parked_share = policy.memory.checkpoint_host_offload_bytes // context.world_size
+                weights_bytes = max(0, weights_bytes - parked_share)
+            elif policy.memory.host_offload_bytes:
+                weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
