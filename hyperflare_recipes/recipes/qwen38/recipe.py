@@ -38,6 +38,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
+    IsoIndexParameters,
     NativeDenseActivationsParameters,
     mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
@@ -98,6 +99,19 @@ def _geometry_for_context(context: ParameterContext):
     return QWEN38_GEOMETRY
 
 
+def _isoindex_layer_counts(context: ParameterContext) -> tuple[int, int]:
+    """Return (page_layers, boundary_layers) whose QSA selector pools use IsoIndex."""
+    g = _geometry_for_context(context)
+    target_layers = len(g.qsa_layers)
+    root = context.root
+    has_mtp = (
+        root is not None
+        and root.speculation is not None
+        and (root.speculation.method or "mtp") == "mtp"
+    )
+    return target_layers + int(has_mtp), target_layers + (2 if has_mtp else 0)
+
+
 def _target_head_mxfp8_savings(geometry) -> int:
     bf16_bytes = geometry.vocab_size * geometry.hidden_size * 2
     return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
@@ -154,6 +168,7 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    isoindex: IsoIndexParameters = IsoIndexParameters(layer_counts_fn=_isoindex_layer_counts)
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         requires_speculation=True,
         default_scope="draft",

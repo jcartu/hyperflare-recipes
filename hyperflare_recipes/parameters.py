@@ -1184,3 +1184,188 @@ class KvCacheDtypeParameters(ParameterGroup):
             state_row_bytes=costs.state_row_bytes - saved,
             page_bytes=costs.page_bytes - saved,
         )
+
+
+@dataclass(frozen=True)
+class IsoIndexParameters(ParameterGroup):
+    """Isotropic bit-plane indexing (IsoIndex) for sparse attention selector caches on SM120/SM121.
+
+    Full credit for the IsoIndex formulation, Centered Bures gauge, nested bit-plane
+    codecs (2+2b / 2+4b), and CuTeDSL kernels belongs to Antonio Fiumano
+    (repne / repne_00603_12051, https://github.com/repne/isoindex, Apache-2.0).
+    """
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+    PRESET_CHOICES: ClassVar[tuple[str, ...]] = ("fast", "balanced", "accurate")
+
+    enabled: bool = param(
+        False,
+        flag="--isoindex",
+        boolean_optional=True,
+        manifest_key="isoindex",
+        dict_key="isoindex",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="compress sparse attention selector keys with IsoIndex isotropic bit-planes (2+2b / 2+4b)"
+             " on SM120/SM121 (credits: Antonio Fiumano / repne, Apache-2.0)",
+    )
+    preset: str = param(
+        "balanced",
+        flag="--isoindex-preset",
+        metavar="PRESET",
+        choices=PRESET_CHOICES,
+        manifest_key="isoindex_preset",
+        dict_key="isoindex_preset",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="balanced",
+        help="IsoIndex bit-plane preset: fast (2+2b, z=1.0, 3.88x selector compression),"
+             " balanced (2+4b, z=1.0, 2.61x), or accurate (2+4b, z=1.5, 2.61x)",
+    )
+    epsilon: float | None = param(
+        None,
+        flag="--isoindex-epsilon",
+        metavar="FLOAT",
+        value_type=float,
+        manifest_key="isoindex_epsilon",
+        dict_key="isoindex_epsilon",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="preset default",
+        help="optional one-sided Gaussian tail probability in [0.0, 0.5) overriding the preset"
+             " z_param threshold via z = Phi^-1(1 - epsilon); smaller epsilon is more conservative",
+    )
+    gauge_path: str | None = param(
+        None,
+        flag="--isoindex-gauge",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="isoindex_gauge",
+        dict_key="isoindex_gauge",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="identity",
+        help="optional path to a calibrated Centered Bures IsoIndex gauge (.pt or .safetensors)",
+    )
+    # Picklable callback mapping ParameterContext -> (page_layers, boundary_layers).
+    layer_counts_fn: Callable[[ParameterContext], tuple[int, int]] | None = None
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("isoindex enabled must be a boolean")
+        if self.preset not in self.PRESET_CHOICES:
+            raise ValueError(f"isoindex preset must be one of {self.PRESET_CHOICES}, got {self.preset!r}")
+        if self.epsilon is not None:
+            import math
+
+            if isinstance(self.epsilon, bool) or not isinstance(self.epsilon, (int, float)):
+                raise TypeError("isoindex epsilon must be a float or None")
+            if not math.isfinite(float(self.epsilon)) or not (0.0 <= float(self.epsilon) < 0.5):
+                raise ValueError(f"isoindex epsilon must be finite and in [0.0, 0.5), got {self.epsilon!r}")
+        if self.gauge_path is not None and (not isinstance(self.gauge_path, str) or not self.gauge_path):
+            raise TypeError("isoindex gauge_path must be a nonempty path string or None")
+        if self.layer_counts_fn is not None and not callable(self.layer_counts_fn):
+            raise TypeError("isoindex layer_counts_fn must be callable or None")
+
+    def resolve_config(self, *, page_size_groups: int = 16):
+        """Return a resolved ``b12x.attention.isoindex.IsoIndexConfig`` or ``None`` when disabled."""
+        if not self.enabled:
+            return None
+        from b12x.attention.isoindex.presets import resolve_isoindex_config
+
+        return resolve_isoindex_config(
+            preset=self.preset,
+            epsilon=self.epsilon,
+            page_size_groups=page_size_groups,
+        )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            if self.preset != "balanced" or self.epsilon is not None or self.gauge_path is not None:
+                raise UsageError(
+                    "--isoindex-preset, --isoindex-epsilon, and --isoindex-gauge require --isoindex"
+                )
+            return
+        if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--isoindex requires SM120 or SM121 GPUs")
+        if context.recipe is not None and context.recipe.page_tokens not in (64, 128):
+            raise UsageError(
+                f"--isoindex requires 64-token or 128-token KV pages ({context.alias} uses {context.recipe.page_tokens})"
+            )
+        if self.gauge_path is not None:
+            from pathlib import Path
+
+            gauge_file = Path(self.gauge_path).expanduser()
+            if not gauge_file.is_file():
+                raise UsageError(f"--isoindex-gauge file does not exist: {gauge_file}")
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if not self.enabled or self.layer_counts_fn is None:
+            return costs
+        page_tokens = 64 if context.recipe is None else int(context.recipe.page_tokens)
+        page_size_groups = page_tokens // 4
+        if page_size_groups not in (16, 32):
+            return costs
+        page_layers, boundary_layers = self.layer_counts_fn(context)
+        bf16_selector_bytes = page_size_groups * 128 * 2
+        lsb_bytes_per_group = 32 if self.preset == "fast" else 64
+        msb_bytes = page_size_groups * 32
+        scale_bytes = page_size_groups * 2
+        lsb_bytes = page_size_groups * lsb_bytes_per_group
+        iso_page_bytes = msb_bytes + scale_bytes + lsb_bytes
+        saved_per_page_layer = bf16_selector_bytes - iso_page_bytes
+        # StateLayout aligns each continuation-row region to 256 bytes, so the
+        # 32B/64B boundary_isoindex_scale region occupies 256 bytes per layer.
+        align256 = lambda n: ((n + 255) // 256) * 256
+        iso_boundary_aligned = align256(msb_bytes) + align256(scale_bytes) + align256(lsb_bytes)
+        saved_per_boundary_layer = align256(bf16_selector_bytes) - iso_boundary_aligned
+        return replace(
+            costs,
+            state_row_bytes=max(1, costs.state_row_bytes - boundary_layers * saved_per_boundary_layer),
+            page_bytes=max(1, costs.page_bytes - page_layers * saved_per_page_layer),
+        )
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        entries: list[tuple[str, ParameterScope, Any]] = [
+            ("isoindex", ParameterScope.DEPLOYMENT, bool(self.enabled)),
+            ("isoindex_preset", ParameterScope.DEPLOYMENT, self.preset if self.enabled else None),
+            ("isoindex_epsilon", ParameterScope.DEPLOYMENT, self.epsilon if self.enabled else None),
+        ]
+        if self.enabled and self.gauge_path is not None:
+            from hashlib import file_digest
+            from pathlib import Path
+
+            path = Path(self.gauge_path).expanduser()
+            try:
+                with path.open("rb") as fh:
+                    digest = file_digest(fh, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --isoindex-gauge file {path}: {exc}") from exc
+            entries.append(("isoindex_gauge_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--isoindex"]
+        if self.preset != "balanced":
+            args.extend(["--isoindex-preset", self.preset])
+        if self.epsilon is not None:
+            args.extend(["--isoindex-epsilon", str(self.epsilon)])
+        if self.gauge_path is not None:
+            args.extend(["--isoindex-gauge", self.gauge_path])
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        return {
+            "isoindex": self.enabled,
+            "isoindex_preset": self.preset if self.enabled else None,
+            "isoindex_epsilon": self.epsilon if self.enabled else None,
+            "isoindex_gauge": self.gauge_path if self.enabled else None,
+        }
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        if self.epsilon is not None:
+            return [f"IsoIndex {self.preset} (eps={self.epsilon:g})"]
+        return [f"IsoIndex {self.preset}"]

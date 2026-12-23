@@ -575,7 +575,8 @@ class PreparedDecoder:
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
                  lookahead_inputs=None, vocabulary_parallel: bool = False,
-                 tether_ple_inactive=None, grammar_delivery=None):
+                 tether_ple_inactive=None, grammar_delivery=None,
+                 isoindex_runtime=None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -1007,7 +1008,8 @@ class PreparedDecoder:
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     cache_only=True, shard=shard, coordinator=coordinator,
                     input_encoded=layer_input_encoded,
-                    dense_activation_mode=dense_activation_mode)
+                    dense_activation_mode=dense_activation_mode,
+                    isoindex_runtime=isoindex_runtime)
             elif is_qsa:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -1016,7 +1018,8 @@ class PreparedDecoder:
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
                     input_encoded=layer_input_encoded,
-                    dense_activation_mode=dense_activation_mode)
+                    dense_activation_mode=dense_activation_mode,
+                    isoindex_runtime=isoindex_runtime)
             else:
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
                     layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
@@ -1959,7 +1962,7 @@ class PreparedDecoder:
                 attention(attn_a_full, qsa_a, input_encoded_bases=bases_a)
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.primary_selector_tensor)
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
@@ -1976,7 +1979,7 @@ class PreparedDecoder:
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 attention(attn_b_full, qsa_b, input_encoded_bases=bases_b)
                 self._finish_sharded_context_capture(
-                    capture, sharded_ctx_slots, dependencies=(attn_b_full, attention.state.compressed_k_cache),
+                    capture, sharded_ctx_slots, dependencies=(attn_b_full, attention.state.primary_selector_tensor),
                 )
                 return residual, None
 
@@ -2353,7 +2356,7 @@ class PreparedDecoder:
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
                 attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.primary_selector_tensor)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer(capture, index - 1, res_a, res_b)

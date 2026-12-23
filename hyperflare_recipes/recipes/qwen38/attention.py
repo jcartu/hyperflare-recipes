@@ -122,6 +122,7 @@ class RotaryTables:
     cos: torch.Tensor
     sin: torch.Tensor
     axes: torch.Tensor
+    isoindex_runtime: object | None = None
 
     @classmethod
     def allocate(cls, config, capacity: int, device: torch.device) -> RotaryTables:
@@ -178,9 +179,26 @@ class QSAState:
     raw_rope_positions: torch.Tensor
     raw_interval_start_positions: torch.Tensor
 
+    @property
+    def uses_isoindex(self) -> bool:
+        return False
+
+    @property
+    def primary_selector_tensor(self) -> torch.Tensor:
+        return self.compressed_k_cache
+
+    def page_fields(self) -> tuple[tuple[str, str, int], ...]:
+        """Return ``(attr_name, storage_suffix, tokens_per_record)`` for all paged KV tensors."""
+        return (
+            ("main_k_cache", "key", 1),
+            ("main_v_cache", "value", 1),
+            ("compressed_k_cache", "selector", 4),
+        )
+
     @classmethod
     def allocate(cls, *, pages: int, slots: int, device: torch.device,
-                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2) -> QSAState:
+                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2,
+                 isoindex_config=None) -> QSAState | IsoIndexQSAState:
         if pages <= 0 or slots <= 0:
             raise ValueError("QSA page and state capacities must be positive")
         geometry = qsa.cache_requirements(main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
@@ -189,6 +207,21 @@ class QSAState:
             return torch.zeros(shape, device=device, dtype=dtype)
         def invalid(shape):
             return torch.full(shape, -1, device=device, dtype=torch.int64)
+        if isoindex_config is not None:
+            from b12x.attention import isoindex as b12x_isoindex
+
+            iso_req = b12x_isoindex.cache_requirements(main_page_size=page_size, config=isoindex_config)
+            return IsoIndexQSAState(
+                main_k_cache=zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
+                main_v_cache=zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
+                isoindex_msb=zeros((pages, *iso_req.msb_page_shape), iso_req.msb_dtype),
+                isoindex_scale=zeros((pages, *iso_req.scale_page_shape), iso_req.scale_dtype),
+                isoindex_lsb=zeros((pages, *iso_req.lsb_page_shape), iso_req.lsb_dtype),
+                raw_k_ring=zeros((slots, *geometry.raw_k_ring_shape)),
+                raw_logical_positions=invalid((slots, *geometry.raw_logical_positions_shape)),
+                raw_rope_positions=invalid((slots, *geometry.raw_rope_positions_shape)),
+                raw_interval_start_positions=invalid((slots,)),
+            )
         return cls(zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
                    zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
                    zeros((pages, *geometry.compressed_page_shape)),
@@ -218,6 +251,70 @@ class QSAState:
         return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
             pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
             self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
+
+
+@dataclass(frozen=True)
+class IsoIndexQSAState:
+    """Dedicated QSA paged state for IsoIndex bit-plane selector compression (no None fields)."""
+
+    main_k_cache: torch.Tensor
+    main_v_cache: torch.Tensor
+    isoindex_msb: torch.Tensor
+    isoindex_scale: torch.Tensor
+    isoindex_lsb: torch.Tensor
+    raw_k_ring: torch.Tensor
+    raw_logical_positions: torch.Tensor
+    raw_rope_positions: torch.Tensor
+    raw_interval_start_positions: torch.Tensor
+
+    @property
+    def compressed_k_cache(self) -> None:
+        return None
+
+    @property
+    def uses_isoindex(self) -> bool:
+        return True
+
+    @property
+    def primary_selector_tensor(self) -> torch.Tensor:
+        return self.isoindex_msb
+
+    def page_fields(self) -> tuple[tuple[str, str, int], ...]:
+        """Return ``(attr_name, storage_suffix, tokens_per_record)`` for all paged KV tensors."""
+        return (
+            ("main_k_cache", "key", 1),
+            ("main_v_cache", "value", 1),
+            ("isoindex_msb", "isoindex_msb", 4),
+            ("isoindex_scale", "isoindex_scale", 4),
+            ("isoindex_lsb", "isoindex_lsb", 4),
+        )
+
+    def resize_pages_for_preparation(
+        self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None
+    ) -> IsoIndexQSAState:
+        if type(pages) is not int or pages <= 0:
+            raise ValueError("QSA page capacity must be positive")
+        def pages_like(value, name, **options):
+            if metadata_mode is not None:
+                from ignition.preparation.deferred import deferred_tensor
+
+                return deferred_tensor((pages, *value.shape[1:]), dtype=value.dtype,
+                                       device=value.device, mode=metadata_mode)
+            if storage is not None:
+                return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
+                    group="KV_PAGES", maximum=pages, units=backed_pages, **options)
+            return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
+        return IsoIndexQSAState(
+            main_k_cache=pages_like(self.main_k_cache, "key"),
+            main_v_cache=pages_like(self.main_v_cache, "value"),
+            isoindex_msb=pages_like(self.isoindex_msb, "isoindex_msb", pin_in_device=True),
+            isoindex_scale=pages_like(self.isoindex_scale, "isoindex_scale", pin_in_device=True),
+            isoindex_lsb=pages_like(self.isoindex_lsb, "isoindex_lsb", pin_in_device=True),
+            raw_k_ring=self.raw_k_ring,
+            raw_logical_positions=self.raw_logical_positions,
+            raw_rope_positions=self.raw_rope_positions,
+            raw_interval_start_positions=self.raw_interval_start_positions,
+        )
 
 
 @dataclass(frozen=True)
@@ -403,9 +500,15 @@ class PreparedAttention:
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, input_encoded=None,
-                 dense_activation_mode: str = "auto") -> None:
+                 dense_activation_mode: str = "auto",
+                 isoindex_runtime=None) -> None:
         if dense_activation_mode not in ("auto", "a16", "quantized"):
             raise ValueError("QSA dense_activation_mode must be 'auto', 'a16', or 'quantized'")
+        if isoindex_runtime is None:
+            isoindex_runtime = getattr(rotary, "isoindex_runtime", None)
+        if (isoindex_runtime is not None) != bool(getattr(state, "uses_isoindex", False)):
+            raise ValueError("isoindex_runtime must match QSAState IsoIndex allocation")
+        self.isoindex_runtime = isoindex_runtime
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
@@ -438,12 +541,14 @@ class PreparedAttention:
             raise ValueError("planned QSA page capacity must cover the bound page pools")
         self.cache_page_capacity = cache_pages
         use_sharded = (
-            not cache_only
+            isoindex_runtime is None
+            and not cache_only
             and qsa_gather_runtime is not None
             and qsa_shard_mode is not None
             and shard is not None
             and shard.world_size > 1
         )
+        self._max_batch = batch
         # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
         # unsharded selection and keeps the default 128 MiB score workspace.
         score_workspace = (
@@ -543,31 +648,37 @@ class PreparedAttention:
             "index_k_norm_weight": persistent_copy(module.indexer.k_layernorm.weight.detach().float()),
             "rope_cos": rotary.cos, "rope_sin": rotary.sin,
         }
-        operands = {**self.binding_kwargs, "request_ids": metadata.request_ids,
-                    "rope_positions": metadata.rope_positions, "index_query": self.index_query,
-                    "raw_index_key": self.index_key}
-        self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
         k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
         v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
-        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
-            k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
+        if isoindex_runtime is not None:
+            self.plan = None
+            self.binding = None
+            self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
+                k_descale=k_descale, v_descale=v_descale)
+        else:
+            operands = {**self.binding_kwargs, "request_ids": metadata.request_ids,
+                        "rope_positions": metadata.rope_positions, "index_query": self.index_query,
+                        "raw_index_key": self.index_key}
+            self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
+            self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
+                k_descale=k_descale, v_descale=v_descale)
 
-        def prepare(materialized):
-            storage = planned_scratch(materialized.scratch_specs(), workspace)
-            binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
-            return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
-                                owners=prime_owners(workspace, storage, binding))
+            def prepare(materialized):
+                storage = planned_scratch(materialized.scratch_specs(), workspace)
+                binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
+                return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
+                                    owners=prime_owners(workspace, storage, binding))
 
-        benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
-            storage=getattr(session, "benchmark_storage", None), session=session)
-        declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
-            benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
-        def refresh():
-            self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)
-            self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+            benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
+                storage=getattr(session, "benchmark_storage", None), session=session)
+            declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
+                benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
+            def refresh():
+                self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)
+                self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
 
-        register_finalizer(session, refresh, workspace=workspace)
+            register_finalizer(session, refresh, workspace=workspace)
         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
             num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
             kv_dtype=state.main_k_cache.dtype))
@@ -583,7 +694,8 @@ class PreparedAttention:
                              "v_scale": self.binding_kwargs["v_descale"]}
         declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
-        concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
+        concurrent = (isoindex_runtime is None and not cache_only and self.tokens <= 16
+                      and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
                       and ParallelProjections.supports(
                           self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
@@ -638,9 +750,9 @@ class PreparedAttention:
         for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
             if getattr(state, name).data_ptr() != getattr(self.state, name).data_ptr():
                 raise ValueError("page rebinding must preserve raw selector state storage")
-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+        for name, _, _ in self.state.page_fields():
             before, after = getattr(self.state, name), getattr(state, name)
-            if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
+            if (after is None or before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
                     or before.dtype != after.dtype or before.device != after.device):
                 raise ValueError("page rebinding must preserve the prepared cache ABI")
             if self.binding_kwargs is None:
@@ -650,14 +762,23 @@ class PreparedAttention:
         if self.binding_kwargs is None:
             self.state = state
             return
-        self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+        if self.plan is not None:
+            self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
         if self.sharded is not None:
             self.sharded.rebind_pages_for_preparation(state)
         self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)
         self.state = state
 
     def functional(self, *, session):
-        self.functional_qsa = None if self.sharded is not None else FunctionalQSA(self)
+        if self.isoindex_runtime is not None:
+            from .isoindex import FunctionalIsoIndexQSA
+
+            self.functional_qsa = FunctionalIsoIndexQSA(
+                self, self.isoindex_runtime, max_batch=self._max_batch
+            )
+            register_finalizer(session, self._warmup_isoindex)
+        else:
+            self.functional_qsa = None if self.sharded is not None else FunctionalQSA(self)
         for projection in self.projections.values():
             projection.functional(session=session)
         if self.parallel_projections is not None:
@@ -671,8 +792,12 @@ class PreparedAttention:
         register_finalizer(session, self._finalize_functional)
         return self
 
+    def _warmup_isoindex(self):
+        if self.isoindex_runtime is not None and self.binding_kwargs is not None:
+            self.functional_qsa.warmup(self.binding_kwargs, self.dynamic())
+
     def _finalize_functional(self):
-        self.workspace_bytes = self.workspace.numel()
+        self.workspace_bytes = 0 if self.isoindex_runtime is not None else self.workspace.numel()
         self.constants = {name: value for name, value in self.binding_kwargs.items()
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
                             "output", "selected_positions")}

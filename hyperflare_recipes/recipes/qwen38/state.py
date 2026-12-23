@@ -43,6 +43,7 @@ class HybridStateLayout(StateLayout):
         world_size: int = 1,
         draft_config=None,
         geometry: QwenGeometry = QWEN38_GEOMETRY,
+        isoindex_config=None,
     ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
@@ -69,6 +70,11 @@ class HybridStateLayout(StateLayout):
             main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
             max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
         )
+        iso_req = None
+        if isoindex_config is not None:
+            from b12x.attention import isoindex as b12x_isoindex
+
+            iso_req = b12x_isoindex.cache_requirements(main_page_size=64, config=isoindex_config)
         for layer in g.qsa_layers:
             add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
             add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
@@ -76,7 +82,12 @@ class HybridStateLayout(StateLayout):
             add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
             add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+            if iso_req is not None:
+                add(f"qsa.{layer}.boundary_isoindex_msb", iso_req.msb_page_shape, iso_req.msb_dtype)
+                add(f"qsa.{layer}.boundary_isoindex_scale", iso_req.scale_page_shape, iso_req.scale_dtype)
+                add(f"qsa.{layer}.boundary_isoindex_lsb", iso_req.lsb_page_shape, iso_req.lsb_dtype)
+            else:
+                add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         from hyperflare_recipes.components.tether_geometry import TetherConfig
 
         is_tether = isinstance(draft_config, TetherConfig)
@@ -92,10 +103,20 @@ class HybridStateLayout(StateLayout):
             add("draft_raw_anchor", (1,), torch.int64)
             add("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+            if iso_req is not None:
+                add("draft_boundary_isoindex_msb", iso_req.msb_page_shape, iso_req.msb_dtype)
+                add("draft_boundary_isoindex_scale", iso_req.scale_page_shape, iso_req.scale_dtype)
+                add("draft_boundary_isoindex_lsb", iso_req.lsb_page_shape, iso_req.lsb_dtype)
+            else:
+                add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
             add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
+            if iso_req is not None:
+                add("draft_boundary_isoindex_msb_extra", iso_req.msb_page_shape, iso_req.msb_dtype)
+                add("draft_boundary_isoindex_scale_extra", iso_req.scale_page_shape, iso_req.scale_dtype)
+                add("draft_boundary_isoindex_lsb_extra", iso_req.lsb_page_shape, iso_req.lsb_dtype)
+            else:
+                add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
         if draft_config is not None and not is_tether:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
@@ -132,7 +153,8 @@ class HybridStatePool(StateStorage):
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
                  storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
-                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 isoindex_config=None) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -143,6 +165,7 @@ class HybridStatePool(StateStorage):
         layout = HybridStateLayout.build(
             speculative_tokens=speculative_tokens, world_size=world_size,
             draft_config=draft_config, geometry=geometry,
+            isoindex_config=isoindex_config,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate(
@@ -724,12 +747,27 @@ class PreparedCheckpointCaches:
             groups.append(((self.draft,), ("draft_",), True))
         for states, prefixes, draft in groups:
             ring = states[0].raw_k_ring.shape[1]
+            boundary_fields = (
+                (
+                    ("main_k_cache", "boundary_key"),
+                    ("main_v_cache", "boundary_value"),
+                    ("isoindex_msb", "boundary_isoindex_msb"),
+                    ("isoindex_scale", "boundary_isoindex_scale"),
+                    ("isoindex_lsb", "boundary_isoindex_lsb"),
+                )
+                if bool(getattr(states[0], "uses_isoindex", False))
+                else (
+                    ("main_k_cache", "boundary_key"),
+                    ("main_v_cache", "boundary_value"),
+                    ("compressed_k_cache", "boundary_selector"),
+                )
+            )
             for state in states:
                 if state.raw_k_ring.shape[0] < slots + 1 or state.raw_k_ring.shape[1] != ring:
                     raise ValueError("checkpoint raw-state geometry differs across layers")
-                for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+                for name, _ in boundary_fields:
                     value = getattr(state, name)
-                    if value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
+                    if value is None or value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
                         raise ValueError("checkpoint page pools must share capacity and contiguous device layout")
             for field, (name, suffix) in enumerate((("raw_k_ring", "raw_keys"),
                     ("raw_logical_positions", "raw_positions"), ("raw_rope_positions", "raw_rope"),
@@ -750,8 +788,7 @@ class PreparedCheckpointCaches:
                      metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes,
                      size, ring, field, draft, triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
             for part in ((0, 1) if draft else (-1,)):
-                for name, suffix in (("main_k_cache", "boundary_key"), ("main_v_cache", "boundary_value"),
-                                      ("compressed_k_cache", "boundary_selector")):
+                for name, suffix in boundary_fields:
                     pointers = []
                     for state, prefix in zip(states, prefixes, strict=True):
                         region = pool.layout.region(prefix + suffix + ("_extra" if part == 1 else ""))

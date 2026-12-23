@@ -192,6 +192,20 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def isoindex(self):
+        return self.parameters.isoindex
+
+    @property
+    def isoindex_config(self):
+        if not self.isoindex.enabled:
+            return None
+        from b12x.attention import isoindex as b12x_isoindex
+
+        return b12x_isoindex.resolve_isoindex_config(
+            self.isoindex.preset, epsilon=self.isoindex.epsilon, page_size_groups=16
+        )
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -301,13 +315,29 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
         active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
-        minimum_snapshot = (active_recipe.speculative_methods[self.speculative_method].ranks[world_size].state_row_bytes
-            if self.mtp and self.speculative_method in ("dflash2", "tether") else
-            HybridStateLayout.build(
+        if self.mtp and self.speculative_method in ("dflash2", "tether"):
+            spec_costs = active_recipe.speculative_methods[self.speculative_method].ranks[world_size]
+            if self.isoindex.enabled:
+                from ignition.parameters import ParameterContext
+
+                spec_costs = self.isoindex.adjust_rank_costs(
+                    spec_costs,
+                    ParameterContext(
+                        recipe=active_recipe,
+                        checkpoint=active_recipe.checkpoints[0],
+                        world_size=world_size,
+                        gpus=(),
+                        root=self.parameters,
+                    ),
+                )
+            minimum_snapshot = spec_costs.state_row_bytes
+        else:
+            minimum_snapshot = HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
                 world_size=world_size,
                 geometry=self.geometry,
-            ).row_bytes)
+                isoindex_config=self.isoindex_config,
+            ).row_bytes
         if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
             raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
         widths = self.speculative_widths
@@ -416,6 +446,16 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             **({"language_model_only": True} if config.image_concurrency == 0 else {}),
             **({} if config.target_head_quantization is None else {
                 "target_head_quantization": config.target_head_quantization}))
+        if config.isoindex.enabled:
+            iso_identity = {
+                "preset": config.isoindex.preset,
+                "epsilon": config.isoindex.epsilon,
+            }
+            if config.isoindex.gauge_path is not None:
+                iso_identity["gauge_sha256"] = hashlib.sha256(
+                    Path(config.isoindex.gauge_path).expanduser().read_bytes()
+                ).hexdigest()
+            value["isoindex"] = iso_identity
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -1032,9 +1072,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
+            isoindex_config = config.isoindex.resolve_config(page_size_groups=16)
             layout = HybridStateLayout.build(
                 speculative_tokens=speculative_tokens, world_size=shard.world_size,
                 draft_config=draft_config, geometry=g,
+                isoindex_config=isoindex_config,
             )
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
@@ -1045,7 +1087,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                 maximum_rows=state_maximum,
-                draft_config=draft_config, geometry=g)
+                draft_config=draft_config, geometry=g,
+                isoindex_config=isoindex_config)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -1067,10 +1110,21 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
             rotary = RotaryTables.allocate(text_config, config.context, device)
-            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
+            isoindex_runtime = None
+            if isoindex_config is not None:
+                from .isoindex import IsoIndexRuntime
+
+                isoindex_runtime = IsoIndexRuntime.allocate(
+                    config=isoindex_config,
+                    max_batch=max(config.token_capacity, slots),
+                    max_seq_len=config.context,
+                    device=device,
+                    gauge_path=config.isoindex.gauge_path,
+                )
+                rotary = replace(rotary, isoindex_runtime=isoindex_runtime)
+            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size), isoindex_config=isoindex_config)
                      for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}
-            page_bytes = sum(sum(getattr(value, name).nbytes for name in
-                ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
+            page_bytes = sum(sum(getattr(value, name).nbytes for name, _, _ in value.page_fields()) for value in cache.values())
             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
             admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
             transfer = StateTransferMetadata.allocate(slots, device)
@@ -1436,7 +1490,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "moe_prefill_activation": config.moe_prefill_activation,
             "force_dense_a16": config.force_dense_a16,
             "expert_scale_compression": config.expert_scale_compression,
-            "target_head_quantization": config.target_head_quantization}
+            "target_head_quantization": config.target_head_quantization,
+            "isoindex": config.isoindex.enabled,
+            "isoindex_preset": config.isoindex.preset if config.isoindex.enabled else None,
+            "isoindex_epsilon": config.isoindex.epsilon if config.isoindex.enabled else None}
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:
@@ -1452,9 +1509,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         tokenizer_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
         tokenizer_sha256 = manifest.metadata_sha256["tokenizer.json"]
         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
-            tokens_per_record=4 if name == "compressed_k_cache" else 1)
+            tokens_per_record=tokens_per_record)
             for layer, value in (final_cache or cache).items()
-            for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
+            for name, _, tokens_per_record in value.page_fields()]
         buffers["request_pending_token"] = requests.pending_token
         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
         video_spec = QWEN_VIDEO_SPEC if has_vision else None
@@ -1481,7 +1538,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_fixed_width=config.speculative_fixed_width)
-        resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
+        resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary, isoindex_runtime,
             cache, final_cache, admission, transfer, features, vision_inputs,
             functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
