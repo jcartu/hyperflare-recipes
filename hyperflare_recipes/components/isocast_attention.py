@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared pure-CuTeDSL IsoCast v3 global attention component for Ergo and Inkling 2.
+"""Shared pure-CuTeDSL IsoCast v3 page-local attention for Ergo and Inkling 2.
+
+Unlike upstream 512-token PCA bisection, each 128-token page uses four contiguous
+32-token cells, a Page-0 key-only gauge and a page-local ``v_ref``.
 
 Bridges Flare's 128-token Helios page tables (``PagedStateStorage`` with 4 IsoCast cells
 per 128-token page = 19,232 B/page/KV-head at D=128, 3.41x smaller than BF16 and 41.3%
@@ -335,6 +338,12 @@ def _isocast_global_attention_op(
     h_kv = int(k.shape[1])
     if t_max == 0:
         return
+    # Cover the full table before writing any pages. Shape metadata is capture-safe.
+    max_c_cap = int(page_table.shape[1]) * int(plane_p1.shape[2])
+    if max_far_cells < max_c_cap:
+        raise ValueError(
+            f"max_far_cells={max_far_cells} cannot cover the page table ({max_c_cap} cells required)"
+        )
     if q.device.type != "cuda":
         _run_isocast_attention_cpu_fallback(
             q=q, k=k, v=v, k_raw_state=k_raw_state, v_raw_state=v_raw_state,
@@ -430,8 +439,6 @@ def _isocast_global_attention_op(
     )
 
     # 4. Far packed pages via pure-CuTeDSL IsoCast paged_decode (zero host sync, static chunk loop)
-    max_pages = int(page_table.shape[1])
-    max_c_cap = max(4, min(int(max_far_cells), max_pages * pool.page_cells))
     pt_i32 = page_table.to(torch.int32).contiguous()
     rows_i32 = state_rows.to(torch.int32).contiguous()
 
@@ -446,7 +453,7 @@ def _isocast_global_attention_op(
         pt_sl = pt_i32.index_select(0, req_safe).contiguous()
         sq_sl = signs_q_state.index_select(0, rows_safe).contiguous()
         sk_sl = signs_k_state.index_select(0, rows_safe).contiguous()
-        nc_sl = (far_pages[s0:s1] * pool.page_cells).clamp(max=max_c_cap).to(torch.int32).contiguous()
+        nc_sl = far_pages[s0:s1] * pool.page_cells
 
         empty_ex = torch.empty((tc, h_kv, 0, d), device=q.device, dtype=torch.bfloat16)
         zero_tex = torch.zeros((tc,), device=q.device, dtype=torch.int32)
@@ -670,7 +677,7 @@ def _isocast_commit_accepted_fake(
 
 
 class PreparedIsoCastAttention(nn.Module):
-    """Prepared global-layer IsoCast v3 attention module for Ergo and Inkling 2."""
+    """Prepared IsoCast v3 page-local attention for global layers in Ergo and Inkling 2."""
 
     def __init__(
         self,
@@ -706,7 +713,9 @@ class PreparedIsoCastAttention(nn.Module):
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.q_scale = float(q_scale) if q_scale is not None else (head_dim ** -0.5)
-        self.max_far_cells = max(4, int(max_far_cells))
+        self.max_far_cells = int(max_far_cells)
+        if self.max_far_cells < page_tokens // 32:
+            raise ValueError("max_far_cells must cover at least one page")
 
         planes = pool.isocast_kv_views(
             prefix, page_tokens=page_tokens, kv_heads=num_kv_heads, head_dim=head_dim

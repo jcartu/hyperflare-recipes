@@ -323,6 +323,28 @@ def test_isocast_rank_cost_savings_and_pool_layouts_cpu():
     assert iso_bytes == 4 * 8 * 19_232
 
 
+def test_insufficient_far_capacity_rejected_before_commit_cpu():
+    pool = ErgoPool.allocate(
+        _ergo_tiny_config(), TensorParallelShard(0, 1), slots=2, pages=3,
+        device="cpu", kv_cache_dtype="isocast",
+    )
+    mod = PreparedIsoCastAttention(
+        pool=pool, prefix="layer3", page_tokens=ERGO_PAGE_TOKENS,
+        num_q_heads=16, num_kv_heads=2, head_dim=128, mode="decode",
+        max_far_cells=4, device="cpu",
+    )
+    # At token 383 two full pages precede the local window. Four cells cover only one.
+    out = torch.full((1, 16, 128), -1.0, dtype=torch.bfloat16)
+    kv = torch.ones((1, 2, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="max_far_cells=4.*12"):
+        mod(
+            torch.zeros_like(out), kv, kv, page_table=torch.arange(3, dtype=torch.int32)[None],
+            state_rows=torch.tensor([1]), starts=torch.tensor([383]), lengths=torch.tensor([1]),
+            query_start_loc=torch.tensor([0, 1]), out=out,
+        )
+    assert (out == -1).all()
+
+
 def test_prepared_isocast_attention_torch_export_cpu():
     cfg = _ergo_tiny_config(layers=4, heads=16, kv_heads=2, head_dim=128)
     shard = TensorParallelShard(0, 1)
@@ -378,19 +400,19 @@ def test_sm120_ergo_global_isocast_prefill_decode_cudagraph_and_verify():
         pool=pool, prefix="layer3", page_tokens=ERGO_PAGE_TOKENS,
         num_q_heads=16, num_kv_heads=2, head_dim=128, mode="prefill",
         preset="accurate", local_window=ERGO_LOCAL_WINDOW,
-        max_far_cells=64, max_active_tokens=640, device=device,
+        max_far_cells=96, max_active_tokens=640, device=device,
     )
     decode_mod = PreparedIsoCastAttention(
         pool=pool, prefix="layer3", page_tokens=ERGO_PAGE_TOKENS,
         num_q_heads=16, num_kv_heads=2, head_dim=128, mode="decode",
         preset="accurate", local_window=ERGO_LOCAL_WINDOW,
-        max_far_cells=64, max_active_tokens=1, device=device,
+        max_far_cells=96, max_active_tokens=1, device=device,
     )
     verify_mod = PreparedIsoCastAttention(
         pool=pool, prefix="layer3", page_tokens=ERGO_PAGE_TOKENS,
         num_q_heads=16, num_kv_heads=2, head_dim=128, mode="verify",
         preset="accurate", local_window=ERGO_LOCAL_WINDOW,
-        max_far_cells=64, max_active_tokens=4, device=device,
+        max_far_cells=96, max_active_tokens=4, device=device,
     )
 
     # Shuffled non-contiguous 128-token Helios physical page IDs
@@ -549,13 +571,13 @@ def test_sm120_inkling2_global_isocast_relative_bias_sink_gate_and_cudagraph():
         pool=pool, prefix=f"layer{global_layer}", page_tokens=INKLING2_PAGE_TOKENS,
         num_q_heads=geom.heads, num_kv_heads=geom.kv_heads, head_dim=geom.head_dim,
         mode="prefill", preset="accurate",
-        local_window=text.relative_extent, max_far_cells=64, max_active_tokens=2048, device=device,
+        local_window=text.relative_extent, max_far_cells=96, max_active_tokens=2048, device=device,
     )
     decode_mod = PreparedIsoCastAttention(
         pool=pool, prefix=f"layer{global_layer}", page_tokens=INKLING2_PAGE_TOKENS,
         num_q_heads=geom.heads, num_kv_heads=geom.kv_heads, head_dim=geom.head_dim,
         mode="decode", preset="accurate",
-        local_window=text.relative_extent, max_far_cells=64, max_active_tokens=1, device=device,
+        local_window=text.relative_extent, max_far_cells=96, max_active_tokens=1, device=device,
     )
 
     # Shuffled non-contiguous 128-token Helios pages
