@@ -163,8 +163,8 @@ class LayerCache:
     rewrites one request row at a time.
     """
 
-    key: torch.Tensor
-    value: torch.Tensor
+    key: torch.Tensor | None
+    value: torch.Tensor | None
     key_history: torch.Tensor
     value_history: torch.Tensor
     ring_row_pages: int = 0
@@ -172,6 +172,9 @@ class LayerCache:
     value_rings: torch.Tensor | None = None
     key_scales: torch.Tensor | None = None
     value_scales: torch.Tensor | None = None
+    isocast_pool: object | None = None
+    isocast_layer: int = -1
+    isocast_kv_heads: int = 0
 
     @classmethod
     def of(cls, pool, layer):
@@ -179,6 +182,10 @@ class LayerCache:
             return cls(pool.ring_pages(layer, "key"), pool.ring_pages(layer, "value"),
                        pool.history(layer, "key_convolution"), pool.history(layer, "value_convolution"),
                        pool.ring_row_pages, pool.ring_rows(layer, "key"), pool.ring_rows(layer, "value"))
+        if getattr(pool, "kv_cache_dtype", "fp8") == "isocast":
+            return cls(None, None, pool.history(layer, "key_convolution"),
+                       pool.history(layer, "value_convolution"),
+                       isocast_pool=pool, isocast_layer=layer, isocast_kv_heads=pool.geometry.kv_heads)
         return cls(pool.cache(layer, "key"), pool.cache(layer, "value"), pool.history(layer, "key_convolution"),
                    pool.history(layer, "value_convolution"),
                    key_scales=pool.cache_scales(layer, "key"), value_scales=pool.cache_scales(layer, "value"))
@@ -375,7 +382,9 @@ class PreparedAttention(torch.nn.Module):
             raise ValueError(f"unsupported Inkling attention mode: {mode}")
         self.layer, self.mode, self.text, self.cache = layer, mode, text, cache
         self.local = text.local(layer)
-        self.heads, self.kv_heads, self.dim = weights.query_clip_scale.shape[0], cache.key.shape[2], text.head_dim
+        self.use_isocast = (not self.local) and (cache.isocast_pool is not None)
+        kv_heads = cache.isocast_kv_heads if self.use_isocast else cache.key.shape[2]
+        self.heads, self.kv_heads, self.dim = weights.query_clip_scale.shape[0], kv_heads, text.head_dim
         self.window, self.ring = text.window, text.window + PAGE_TOKENS
         self.columns = Columns.of(self.local, self.heads, self.kv_heads, self.dim, text.convolution_width,
                                   separate_inputs=len(weights.projections) == 3)
@@ -435,6 +444,30 @@ class PreparedAttention(torch.nn.Module):
         self.use_sm120_decode = False
         self.use_sm120_prefill = False
         self.relative_projection = None
+        self.isocast_attention = None
+        if self.use_isocast:
+            from hyperflare_recipes.components.isocast_attention import (
+                PreparedIsoCastAttention,
+            )
+
+            max_far_cells = max(4, int(metadata.page_table.shape[1]) * (PAGE_TOKENS // 32))
+            self.isocast_attention = PreparedIsoCastAttention(
+                pool=cache.isocast_pool,
+                prefix=f"layer{cache.isocast_layer}",
+                page_tokens=PAGE_TOKENS,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=self.dim,
+                mode=mode,
+                preset=getattr(cache.isocast_pool, "isocast_preset", "balanced"),
+                epsilon=getattr(cache.isocast_pool, "isocast_epsilon", None),
+                local_window=text.relative_extent,
+                max_far_cells=max_far_cells,
+                max_active_tokens=tokens,
+                device=device,
+            )
+            self.gate = None
+            return
         if self.sm120 and cache.key_scales is None and cache.value_scales is None:
             requests = metadata.lengths.numel()
             extent = weights.relative_projection.shape[1]
@@ -752,6 +785,14 @@ class PreparedAttention(torch.nn.Module):
 
     def _prefill(self, v, m):
         key, value = v["key"], v["value"]
+        if self.use_isocast:
+            bias = self._relative_bias(v["relative"])
+            return self.isocast_attention(
+                v["query"], key, value,
+                page_table=m.page_table, state_rows=m.state_rows,
+                starts=m.starts, lengths=m.lengths, query_start_loc=m.query_start_loc,
+                relative_logits=bias, sink=v["sink"], gate=v["gate"],
+            )
         if self.use_sm120_prefill:
             bias = self._relative_bias(v["relative"])
             if self.local:
@@ -783,6 +824,14 @@ class PreparedAttention(torch.nn.Module):
                               cache_seqlens=lengths, page_table=m.page_table, cu_seqlens_q=m.query_start_loc)
 
     def _decode(self, v, m):
+        if self.use_isocast:
+            bias = self._relative_bias(v["relative"])
+            return self.isocast_attention(
+                v["query"], v["key"], v["value"],
+                page_table=m.page_table, state_rows=m.state_rows,
+                starts=m.starts, lengths=m.lengths, query_start_loc=m.query_start_loc,
+                relative_logits=bias, sink=v["sink"], gate=v["gate"],
+            )
         if self.use_sm120_decode:
             bias = self._relative_bias(v["relative"])
             return self.attention(
@@ -819,6 +868,14 @@ class PreparedAttention(torch.nn.Module):
         return tail_key, tail_value
 
     def _verify(self, v, m):
+        if self.use_isocast:
+            bias = self._relative_bias(v["relative"])
+            return self.isocast_attention(
+                v["query"], v["key"], v["value"],
+                page_table=m.page_table, state_rows=m.state_rows,
+                starts=m.starts, lengths=m.lengths, query_start_loc=m.query_start_loc,
+                relative_logits=bias, sink=v["sink"], gate=v["gate"],
+            )
         if self.use_sm120_decode:
             bias = self._relative_bias(v["relative"])
             return self.attention(
@@ -845,6 +902,17 @@ class PreparedAttention(torch.nn.Module):
         self.value_convolution.commit(values["value_previous"], values["value_raw"], metadata, counts=counts)
         if self.local:
             self._retain_kv(values["key"], values["value"], counts.int(), metadata)
+        elif self.use_isocast:
+            self.isocast_attention.commit(
+                values["key"],
+                values["value"],
+                counts,
+                page_table=metadata.page_table,
+                state_rows=metadata.state_rows,
+                starts=metadata.starts,
+                lengths=metadata.lengths,
+                query_start_loc=metadata.query_start_loc,
+            )
 
 
 @triton.jit

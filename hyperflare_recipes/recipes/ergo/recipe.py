@@ -22,6 +22,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    IsoCastParameters,
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -43,6 +44,11 @@ class ErgoParameters(RecipeParameters):
 
     kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
         nvfp4_global_page_bytes=((4, 1_048_576), (8, 524_288), (16, 524_288)),
+    )
+    isocast: IsoCastParameters = IsoCastParameters(
+        isocast_global_page_bytes=((4, 1_048_576), (8, 524_288), (16, 524_288)),
+        isocast_extra_row_bytes=((4, 4_234_240), (8, 2_117_120), (16, 2_117_120)),
+        isocast_workspace_bytes=((4, 469_762_048), (8, 234_881_024), (16, 234_881_024)),
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()

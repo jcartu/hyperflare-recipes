@@ -22,7 +22,7 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
-from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_kv_cache_dtype
+from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_isocast_kv_cache_dtype
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.steering import STEERING_BUFFER
 from hyperflare_recipes.components.prompt_logprobs import (
@@ -83,7 +83,21 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def kv_cache_dtype(self) -> str:
+        if self.parameters.isocast.enabled:
+            return "isocast"
         return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def isocast_enabled(self) -> bool:
+        return self.parameters.isocast.enabled
+
+    @property
+    def isocast_preset(self) -> str:
+        return self.parameters.isocast.preset
+
+    @property
+    def isocast_epsilon(self) -> float | None:
+        return self.parameters.isocast.epsilon
 
     @property
     def native_dense_activations(self) -> bool:
@@ -128,7 +142,11 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, ErgoParameters):
             raise TypeError("Ergo PreparationConfig requires ErgoParameters")
-        validate_kv_cache_dtype(self.kv_cache_dtype)
+        if self.parameters.isocast.enabled and self.parameters.kv_cache_dtype.dtype != "fp8":
+            raise ValueError(
+                f"Ergo --isocast cannot be combined with --kv-cache-dtype {self.parameters.kv_cache_dtype.dtype}"
+            )
+        validate_isocast_kv_cache_dtype(self.kv_cache_dtype)
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -206,8 +224,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     device_id = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_id)
     torch.cuda.set_device(device)
-    if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
-        raise ValueError("Ergo --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
+    if config.kv_cache_dtype in ("nvfp4", "isocast") and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        flag = "--isocast" if config.kv_cache_dtype == "isocast" else "--kv-cache-dtype nvfp4"
+        raise ValueError(f"Ergo {flag} requires SM120 or SM121 GPUs")
 
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -247,6 +266,18 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if config.kv_cache_dtype == "nvfp4" and weights.config.head_dim != NVFP4_HEAD_DIM:
         raise ValueError(f"Ergo --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {weights.config.head_dim}")
+    if config.kv_cache_dtype == "isocast":
+        from b12x.attention import isocast as b12x_isocast
+
+        if not b12x_isocast.supports(
+            num_q_heads=weights.config.text["num_attention_heads"],
+            num_kv_heads=weights.config.text["num_key_value_heads"],
+            head_dim=weights.config.head_dim,
+            page_cells=PAGE_TOKENS // 32,
+        ):
+            raise ValueError(
+                "Ergo --isocast requires head_dim in (64, 128, 256) and GQA group size in [1, 8]"
+            )
 
     layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -277,6 +308,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             maximum_rows=total_memory // layout.row_bytes,
             backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
             kv_cache_dtype=config.kv_cache_dtype,
+            isocast_preset=config.isocast_preset,
+            isocast_epsilon=config.isocast_epsilon,
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -352,7 +385,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     ipc=ipc,
                 )
 
-        kv_dtype_label = "nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn"
+        if config.kv_cache_dtype == "isocast":
+            kv_dtype_label = f"isocast_v3:{config.isocast_preset}:{config.parameters.isocast.effective_epsilon:.17g}"
+        elif config.kv_cache_dtype == "nvfp4":
+            kv_dtype_label = "nvfp4_4o6k"
+        else:
+            kv_dtype_label = "float8_e4m3fn"
         identity = _checkpoint_identity(weights, headers, kv_dtype_label)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

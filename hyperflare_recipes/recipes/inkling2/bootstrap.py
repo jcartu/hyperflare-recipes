@@ -26,7 +26,7 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
-from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_kv_cache_dtype
+from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_isocast_kv_cache_dtype
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
@@ -80,9 +80,23 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def kv_cache_dtype(self) -> str:
+        if self.parameters.isocast.enabled:
+            return "isocast"
         if self.parameters.kv_cache_dtype is None:
             return "fp8"
         return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def isocast_enabled(self) -> bool:
+        return self.parameters.isocast.enabled
+
+    @property
+    def isocast_preset(self) -> str:
+        return self.parameters.isocast.preset
+
+    @property
+    def isocast_epsilon(self) -> float | None:
+        return self.parameters.isocast.epsilon
 
     @property
     def native_dense_activations(self) -> bool:
@@ -160,7 +174,15 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Inkling2Parameters):
             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
-        validate_kv_cache_dtype(self.kv_cache_dtype)
+        if (
+            self.parameters.isocast.enabled
+            and self.parameters.kv_cache_dtype is not None
+            and self.parameters.kv_cache_dtype.dtype != "fp8"
+        ):
+            raise ValueError(
+                f"Inkling 2 --isocast cannot be combined with --kv-cache-dtype {self.parameters.kv_cache_dtype.dtype}"
+            )
+        validate_isocast_kv_cache_dtype(self.kv_cache_dtype)
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 4)
                 or len(set(placements)) != len(self.devices)
@@ -371,6 +393,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
     if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
         raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
+    if config.kv_cache_dtype == "isocast":
+        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            raise ValueError("Inkling 2 --isocast requires SM120 or SM121 GPUs")
+        from b12x.attention import isocast as b12x_isocast
+
+        if not b12x_isocast.supports(
+            num_q_heads=text.heads,
+            num_kv_heads=text.kv_heads,
+            head_dim=text.head_dim,
+            page_cells=PAGE_TOKENS // 32,
+        ):
+            raise ValueError(
+                "Inkling 2 --isocast requires head_dim in (64, 128, 256) and GQA group size in [1, 8]"
+            )
     with phase(progress, "Load weights"):
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
@@ -416,7 +452,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.allocate(text, geometry, state_rows + 1, pages, device, storage=core_storage,
             maximum_pages=total_memory // page_bytes, maximum_rows=total_memory // layout.row_bytes,
-            backed_slots=1 + slots, draft=draft, shard=shard, kv_cache_dtype=config.kv_cache_dtype)
+            backed_slots=1 + slots, draft=draft, shard=shard, kv_cache_dtype=config.kv_cache_dtype,
+            isocast_preset=config.isocast_preset, isocast_epsilon=config.isocast_epsilon)
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -449,7 +486,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             online_mxfp8_scope=config.online_mxfp8_scope,
             expert_scale_compression=config.expert_scale_compression,
             row_shard_prefill=config.row_shard_prefill,
-            kv_cache_dtype=config.kv_cache_dtype,
+            kv_cache_dtype=(
+                f"isocast:{config.isocast_preset}:{config.parameters.isocast.effective_epsilon:.17g}"
+                if config.kv_cache_dtype == "isocast"
+                else config.kv_cache_dtype
+            ),
         )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -678,7 +719,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         state_rows=state_rows, preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes, pages=pages,
         page_bytes=page_bytes, page_tokens=PAGE_TOKENS, kv_bytes=pages * page_bytes,
-        kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
+        kv_dtype=(
+            f"isocast_v3:{config.isocast_preset}:{config.parameters.isocast.effective_epsilon:.17g}"
+            if config.kv_cache_dtype == "isocast"
+            else ("nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn")
+        ),
         operator_scratch_bytes=arena.nbytes, graph_buffer_bytes=0, private_buffer_bytes=0, graphs=len(graphs),
         prefill_capacities=prefills, free_device_bytes=free, total_device_bytes=total,
         allocated_tensor_bytes=torch.cuda.memory_allocated(device),

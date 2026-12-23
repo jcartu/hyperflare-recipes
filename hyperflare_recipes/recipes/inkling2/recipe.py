@@ -19,6 +19,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
+    IsoCastParameters,
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
@@ -89,6 +90,11 @@ class Inkling2Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     kv_cache_dtype: KvCacheDtypeParameters | None = KvCacheDtypeParameters(
         nvfp4_global_page_bytes=((4, 524_288),),
+    )
+    isocast: IsoCastParameters = IsoCastParameters(
+        isocast_global_page_bytes=((4, 524_288),),
+        isocast_extra_row_bytes=((4, 9_457_152),),
+        isocast_workspace_bytes=((4, 335_544_320),),
     )
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
@@ -260,6 +266,11 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
     parameters=replace(RECIPE.parameters, max_concurrency_limit=32, prefill_chunk=8192,
         kv_cache_dtype=KvCacheDtypeParameters(nvfp4_global_page_bytes=((1, 2_097_152),)),
+        isocast=IsoCastParameters(
+            isocast_global_page_bytes=((1, 2_097_152),),
+            isocast_extra_row_bytes=((1, 37_828_608),),
+            isocast_workspace_bytes=((1, 671_088_640),),
+        ),
         row_shard_prefill_world_sizes=(),
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
                                           packed_verification=True, graph_budget=64,

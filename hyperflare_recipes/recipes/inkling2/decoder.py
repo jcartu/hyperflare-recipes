@@ -323,6 +323,7 @@ class PreparedDecoder:
     def _init_batched_verify_commit(self, pool, text, metadata, tokens, device, examples=None):
         """Build compile-time offset tables for 3-launch batched verify commit in pool.reserved_backing."""
         if (self.mode != "verify" or device.type != "cuda" or not self.layers
+                or getattr(pool, "kv_cache_dtype", "fp8") == "isocast"
                 or text.convolution_width != 4 or KV_DTYPE.itemsize != 1
                 or pool.reserved_backing.ndim != 2 or not pool.reserved_backing.is_contiguous()
                 or pool.reserved_backing.shape[1] != pool.layout.row_bytes

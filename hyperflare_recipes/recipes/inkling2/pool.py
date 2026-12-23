@@ -25,8 +25,10 @@ import torch
 
 from hyperflare_recipes.components.paged_state import (
     PagedStateStorage,
+    isocast_continuation_specs,
+    isocast_kv_page_specs,
     nvfp4_kv_page_specs,
-    validate_kv_cache_dtype,
+    validate_isocast_kv_cache_dtype,
 )
 from ignition.components.state import StateLayout
 
@@ -67,10 +69,17 @@ def _is_dflash2(draft) -> bool:
 
 
 def page_specs(text, geometry: RankGeometry, draft=None, *, kv_cache_dtype: str = "fp8"):
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     for layer in text.global_layers:
         if kv_cache_dtype == "nvfp4":
             yield from nvfp4_kv_page_specs(
+                f"layer{layer}",
+                page_tokens=PAGE_TOKENS,
+                kv_heads=geometry.kv_heads,
+                head_dim=geometry.head_dim,
+            )
+        elif kv_cache_dtype == "isocast":
+            yield from isocast_kv_page_specs(
                 f"layer{layer}",
                 page_tokens=PAGE_TOKENS,
                 kv_heads=geometry.kv_heads,
@@ -87,7 +96,7 @@ def page_specs(text, geometry: RankGeometry, draft=None, *, kv_cache_dtype: str 
 
 
 def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None, kv_cache_dtype: str = "fp8"):
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     if geometry.ring % PAGE_TOKENS:
         raise ValueError("sliding-window rings must hold whole pages")
     regions = []
@@ -95,6 +104,15 @@ def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None,
         if text.local(layer):
             for kind in ("key", "value"):
                 regions.append((f"layer{layer}.{kind}", (geometry.ring, geometry.kv_heads, geometry.head_dim), KV_DTYPE))
+        elif kv_cache_dtype == "isocast":
+            regions.extend(
+                isocast_continuation_specs(
+                    f"layer{layer}",
+                    kv_heads=geometry.kv_heads,
+                    head_dim=geometry.head_dim,
+                    exact_tail_tokens=text.relative_extent + PAGE_TOKENS,
+                )
+            )
     history = geometry.convolution_width - 1
     for layer in range(text.layers):
         for kind, channels in (("key_convolution", geometry.kv_heads * geometry.head_dim),
@@ -127,17 +145,21 @@ class ContinuationPool(PagedStateStorage):
     geometry: RankGeometry
     draft: object | None = None
     kv_cache_dtype: str = "fp8"
+    isocast_preset: str = "balanced"
+    isocast_epsilon: float | None = None
 
     @classmethod
     def allocate(cls, text, geometry, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, draft=None, shard=None, kv_cache_dtype: str = "fp8"):
-        kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+                 backed_slots=None, draft=None, shard=None, kv_cache_dtype: str = "fp8",
+                 isocast_preset: str = "balanced", isocast_epsilon: float | None = None):
+        kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
         layout = continuation_layout(text, geometry, draft, shard=shard, kv_cache_dtype=kv_cache_dtype)
         backing = PagedStateStorage.allocate(
             layout, page_specs(text, geometry, draft, kv_cache_dtype=kv_cache_dtype), slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots)
         return cls(backing.backing, backing.layout, backing.memory_capacity, backing.pages,
-                   backing.reserved_backing, text, geometry, draft, kv_cache_dtype)
+                   backing.reserved_backing, text, geometry, draft, kv_cache_dtype,
+                   isocast_preset, isocast_epsilon)
 
     def key(self, layer, *, draft=False):
         return self._history_cache(layer, "key", draft=draft)

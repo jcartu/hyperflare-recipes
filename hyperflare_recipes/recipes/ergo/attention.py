@@ -269,6 +269,33 @@ class PreparedAttention(torch.nn.Module):
             name=name + ".reduce",
         ).functional(session=session)
 
+        self.use_isocast = geometry.window < 0 and getattr(pool, "kv_cache_dtype", "fp8") == "isocast"
+        self.isocast_attention = None
+        if self.use_isocast:
+            from hyperflare_recipes.components.isocast_attention import (
+                ERGO_LOCAL_WINDOW,
+                PreparedIsoCastAttention,
+            )
+
+            max_far_cells = max(4, int(metadata.page_table.shape[1]) * (PAGE_TOKENS // 32))
+            self.isocast_attention = PreparedIsoCastAttention(
+                pool=pool,
+                prefix=f"layer{layer}",
+                page_tokens=PAGE_TOKENS,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=self.dim,
+                mode=mode,
+                preset=getattr(pool, "isocast_preset", "balanced"),
+                epsilon=getattr(pool, "isocast_epsilon", None),
+                local_window=ERGO_LOCAL_WINDOW,
+                max_far_cells=max_far_cells,
+                max_active_tokens=tokens,
+                device=device,
+            )
+            self.commit_writer = None
+            return
+
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")
         key_scales = pool.cache_scales(layer, "key")
@@ -395,13 +422,27 @@ class PreparedAttention(torch.nn.Module):
         q, k, v = self.qk_norm_rope(qkv, m.positions)
         retained = None
         if a.window < 0:
-            columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
-            rows = torch.arange(m.positions.numel(), device=m.positions.device)
-            pages = m.token_page_table[rows, columns]
-            slots = torch.where((m.positions >= 0) & (pages >= 0), pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS), -1)
-            lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
-            self.writer(k, v, slots)
-            attended = self.attention(q, page_table=m.page_table, cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
+            if self.use_isocast:
+                attended = self.isocast_attention(
+                    q,
+                    k,
+                    v,
+                    page_table=m.page_table,
+                    state_rows=m.state_rows,
+                    starts=m.starts,
+                    lengths=m.lengths,
+                    query_start_loc=m.query_start_loc,
+                )
+                if self.mode == "verify":
+                    retained = (k, v)
+            else:
+                columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+                rows = torch.arange(m.positions.numel(), device=m.positions.device)
+                pages = m.token_page_table[rows, columns]
+                slots = torch.where((m.positions >= 0) & (pages >= 0), pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS), -1)
+                lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
+                self.writer(k, v, slots)
+                attended = self.attention(q, page_table=m.page_table, cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
         elif self.mode == "decode":
             page_table = (m.state_rows[:, None] * self.window_row_stride + self.window_columns[None]).int()
             lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).clamp(max=a.window).int(), 0)
@@ -434,6 +475,20 @@ class PreparedAttention(torch.nn.Module):
         return self.reduce(partial), retained
 
     def commit(self, retained, counts, metadata):
+        if self.use_isocast and retained is not None:
+            key, value = retained
+            m = metadata
+            self.isocast_attention.commit(
+                key,
+                value,
+                counts,
+                page_table=m.page_table,
+                state_rows=m.state_rows,
+                starts=m.starts,
+                lengths=m.lengths,
+                query_start_loc=m.query_start_loc,
+            )
+            return
         if self.commit_writer is not None and retained is not None:
             key, value = retained
             m, window = metadata, self.geometry.window

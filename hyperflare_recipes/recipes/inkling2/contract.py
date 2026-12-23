@@ -6,7 +6,7 @@
 from functools import partial
 import math
 
-from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
+from hyperflare_recipes.components.paged_state import validate_isocast_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from .frontend import frontend
@@ -15,11 +15,11 @@ from .pool import PAGE_TOKENS
 
 def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
     """Lossless KV codec encoding for one contiguous Inkling 2 checkpoint field."""
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     base = name.removeprefix('cache.')
     dtype_name = str(dtype)
     dims = tuple(shape)
-    if dtype_name == 'torch.uint8' and base.startswith('layer') and kv_cache_dtype == 'nvfp4':
+    if dtype_name == 'torch.uint8' and base.startswith('layer') and kv_cache_dtype in ('nvfp4', 'isocast'):
         return c.CodecEncoding.BYTES
     if base.startswith(('layer', 'draft')) and base.endswith(('.key', '.value')):
         if dtype_name == 'torch.uint8' and dims == (PAGE_TOKENS * 512,):

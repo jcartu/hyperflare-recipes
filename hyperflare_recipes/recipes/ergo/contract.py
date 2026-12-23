@@ -7,7 +7,7 @@
 from functools import partial
 import math
 
-from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
+from hyperflare_recipes.components.paged_state import validate_isocast_kv_cache_dtype
 from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
@@ -18,14 +18,14 @@ from .pool import PAGE_TOKENS
 
 def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
     """Lossless KV codec encoding for one contiguous Ergo checkpoint field."""
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     base = name.removeprefix("cache.")
     dtype_name = str(dtype)
     dims = tuple(shape)
     if dtype_name == "torch.uint8":
         if base.startswith("draft") and base.endswith((".key", ".value")) and math.prod(dims) > 0 and math.prod(dims) % 2 == 0:
             return c.CodecEncoding.BFLOAT16
-        if base.startswith("layer") and kv_cache_dtype == "nvfp4":
+        if base.startswith("layer") and kv_cache_dtype in ("nvfp4", "isocast"):
             return c.CodecEncoding.BYTES
         if base.startswith("layer") and base.endswith((".key", ".value")) and dims == (PAGE_TOKENS * 512,):
             return c.CodecEncoding.FP8_PAGE_512

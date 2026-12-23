@@ -11,19 +11,22 @@ import torch
 
 from hyperflare_recipes.components.paged_state import (
     PagedStateStorage,
+    isocast_continuation_specs,
+    isocast_kv_page_specs,
     nvfp4_kv_page_specs,
-    validate_kv_cache_dtype,
+    validate_isocast_kv_cache_dtype,
 )
 from ignition.components.state import StateLayout
 
 PAGE_TOKENS = 128
 KV_DTYPE = torch.float8_e4m3fn
 DRAFT_KV_DTYPE = torch.bfloat16
+ISOCAST_EXACT_TAIL_TOKENS = 128 + PAGE_TOKENS  # local(128) + open Helios page(128) = 256
 
 
 def page_specs(config, shard, *, kv_cache_dtype: str = "fp8"):
     """Yield physical KV page region specs for global full-attention layers and optional DSpark draft layers."""
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     for layer in range(config.layers):
         geometry = config.attention(layer)
         if geometry.window < 0:
@@ -32,6 +35,15 @@ def page_specs(config, shard, *, kv_cache_dtype: str = "fp8"):
                 if geometry.key_dim != geometry.value_dim:
                     raise ValueError("nvfp4_4o6k paged KV requires equal key and value head dimensions")
                 yield from nvfp4_kv_page_specs(
+                    f"layer{layer}",
+                    page_tokens=PAGE_TOKENS,
+                    kv_heads=heads,
+                    head_dim=geometry.key_dim,
+                )
+            elif kv_cache_dtype == "isocast":
+                if geometry.key_dim != geometry.value_dim:
+                    raise ValueError("IsoCast paged KV requires equal key and value head dimensions")
+                yield from isocast_kv_page_specs(
                     f"layer{layer}",
                     page_tokens=PAGE_TOKENS,
                     kv_heads=heads,
@@ -54,7 +66,7 @@ def page_bytes(config, shard, *, kv_cache_dtype: str = "fp8"):
 
 def continuation_layout(config, shard, *, kv_cache_dtype: str = "fp8"):
     """Describe per-request circular sliding-window KV rings, partial global pages, and continuation state."""
-    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+    kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
     regions = []
     for layer in range(config.layers):
         geometry = config.attention(layer)
@@ -62,6 +74,16 @@ def continuation_layout(config, shard, *, kv_cache_dtype: str = "fp8"):
             _, heads = geometry.local(shard)
             for kind, dim in (("key", geometry.key_dim), ("value", geometry.value_dim)):
                 regions.append((f"layer{layer}.{kind}", (geometry.window, heads, dim), KV_DTYPE))
+        elif kv_cache_dtype == "isocast":
+            _, heads = geometry.local(shard)
+            regions.extend(
+                isocast_continuation_specs(
+                    f"layer{layer}",
+                    kv_heads=heads,
+                    head_dim=geometry.key_dim,
+                    exact_tail_tokens=ISOCAST_EXACT_TAIL_TOKENS,
+                )
+            )
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config, shard, kv_cache_dtype=kv_cache_dtype))
     regions.extend((
         ("last_hidden", (config.hidden,), torch.bfloat16),
@@ -83,6 +105,8 @@ class ContinuationPool(PagedStateStorage):
     config: object
     shard: object
     kv_cache_dtype: str = "fp8"
+    isocast_preset: str = "balanced"
+    isocast_epsilon: float | None = None
 
     @classmethod
     def allocate(
@@ -98,8 +122,10 @@ class ContinuationPool(PagedStateStorage):
         maximum_rows=None,
         backed_slots=None,
         kv_cache_dtype: str = "fp8",
+        isocast_preset: str = "balanced",
+        isocast_epsilon: float | None = None,
     ):
-        kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
+        kv_cache_dtype = validate_isocast_kv_cache_dtype(kv_cache_dtype)
         layout = continuation_layout(config, shard, kv_cache_dtype=kv_cache_dtype)
         backing = PagedStateStorage.allocate(
             layout,
@@ -121,6 +147,8 @@ class ContinuationPool(PagedStateStorage):
             config,
             shard,
             kv_cache_dtype,
+            isocast_preset,
+            isocast_epsilon,
         )
 
     def _nvfp4_views(self, layer, geometry):

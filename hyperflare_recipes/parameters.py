@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import math
 from typing import Any, ClassVar
 
 from ignition.errors import UsageError
@@ -1183,4 +1184,157 @@ class KvCacheDtypeParameters(ParameterGroup):
             costs,
             state_row_bytes=costs.state_row_bytes - saved,
             page_bytes=costs.page_bytes - saved,
+        )
+
+
+ISOCAST_PRESET_CHOICES: tuple[str, ...] = ("fast", "balanced", "accurate")
+ISOCAST_PRESET_EPSILON: dict[str, float] = {
+    "accurate": 0.03,
+    "balanced": 0.10,
+    "fast": 0.20,
+}
+# Per-KV-head bytes per 128-token Helios page at head_dim=128:
+# FP8 = 128 * 128 * 2 = 32,768 B; IsoCast v3 (4 cells) = 19,232 B (41.31% smaller than FP8, 3.41x vs BF16).
+_ISOCAST_FP8_PAGE_NUMERATOR = 19_232
+_ISOCAST_FP8_PAGE_DENOMINATOR = 32_768
+
+
+@dataclass(frozen=True)
+class IsoCastParameters(ParameterGroup):
+    """Pure-CuTeDSL SM120/SM121 IsoCast v3 compressed global paged KV cache options.
+
+    Upstream IsoCast v3 (Martingale Posterior Attention) by Antonio Fiumano
+    (repne_00603_12051): https://github.com/repne/isocast (Apache-2.0).
+    """
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+    PRESET_CHOICES: ClassVar[tuple[str, ...]] = ISOCAST_PRESET_CHOICES
+
+    enabled: bool = param(
+        False,
+        flag="--isocast",
+        manifest_key="isocast",
+        dict_key="isocast",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="enable pure-CuTeDSL SM120/SM121 IsoCast v3 compressed global paged KV cache "
+             "(Antonio Fiumano / repne_00603_12051, https://github.com/repne/isocast), "
+             "reducing global KV page bytes by 41.3% vs FP8 (3.41x vs BF16)",
+        status_label=lambda v: "IsoCast" if v else None,
+    )
+    preset: str = param(
+        "balanced",
+        flag="--isocast-preset",
+        metavar="PRESET",
+        choices_attr="preset_choices",
+        manifest_key="isocast_preset",
+        dict_key="isocast_preset",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="balanced",
+        help="IsoCast v3 Martingale Posterior Attention preset: fast (eps=0.20), "
+             "balanced (eps=0.10), or accurate (eps=0.03)",
+    )
+    epsilon: float | None = param(
+        None,
+        flag="--isocast-epsilon",
+        metavar="FLOAT",
+        value_type=float,
+        manifest_key="isocast_epsilon",
+        dict_key="isocast_epsilon",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="preset",
+        help="custom IsoCast v3 error tolerance epsilon >= 0.0 (overrides --isocast-preset; "
+             "0.0 selects dense 4-bit ceiling mode)",
+    )
+    preset_choices: tuple[str, ...] = ISOCAST_PRESET_CHOICES
+    # Per-rank FP8 byte counts of global target KV pages compressed by IsoCast, keyed by world_size.
+    isocast_global_page_bytes: tuple[tuple[int, int], ...] = ()
+    # Per-rank continuation-row overhead in bytes for exact tail + SB0 dual-gauge state, keyed by world_size.
+    isocast_extra_row_bytes: tuple[tuple[int, int], ...] = ()
+    # Per-rank upper-bound decode workspace bytes added to graph_bytes when IsoCast is enabled.
+    isocast_workspace_bytes: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("IsoCastParameters.enabled must be a boolean")
+        if self.preset not in self.preset_choices:
+            raise ValueError(
+                f"unsupported IsoCast preset: {self.preset!r}; expected one of {self.preset_choices}"
+            )
+        if self.epsilon is not None:
+            if isinstance(self.epsilon, bool) or not isinstance(self.epsilon, (int, float)):
+                raise ValueError(f"--isocast-epsilon must be a finite number >= 0.0, got {self.epsilon!r}")
+            val = float(self.epsilon)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"--isocast-epsilon must be finite and >= 0.0, got {self.epsilon!r}")
+        for label, table in (
+            ("isocast_global_page_bytes", self.isocast_global_page_bytes),
+            ("isocast_extra_row_bytes", self.isocast_extra_row_bytes),
+            ("isocast_workspace_bytes", self.isocast_workspace_bytes),
+        ):
+            seen: set[int] = set()
+            for world_size, nbytes in table:
+                if type(world_size) is not int or world_size <= 0 or type(nbytes) is not int or nbytes < 0:
+                    raise ValueError(f"{label} entries must be (positive world_size, nonnegative bytes)")
+                if world_size in seen:
+                    raise ValueError(f"duplicate {label} entry for world_size={world_size}")
+                seen.add(world_size)
+
+    @property
+    def effective_epsilon(self) -> float:
+        if self.epsilon is not None:
+            return float(self.epsilon)
+        return ISOCAST_PRESET_EPSILON[self.preset]
+
+    def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
+        assert context.world_size is not None
+        nbytes = dict(self.isocast_global_page_bytes).get(context.world_size)
+        if nbytes is None:
+            raise UsageError(
+                f"--isocast has no declared global KV page byte count for {context.alias}"
+                f" at TP={context.world_size}"
+            )
+        return nbytes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            if self.epsilon is not None or self.preset != "balanced":
+                explicit = getattr(context, "explicit_flags", frozenset())
+                if "--isocast-epsilon" in explicit or "--isocast-preset" in explicit:
+                    raise UsageError("--isocast-preset and --isocast-epsilon require --isocast")
+                if self.epsilon is not None:
+                    raise UsageError("--isocast-epsilon requires --isocast")
+            return
+        if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--isocast requires SM120 or SM121 GPUs")
+        if context.recipe is not None and context.recipe.page_tokens not in (128, 512):
+            raise UsageError(
+                f"--isocast requires 128-token or 512-token KV pages"
+                f" ({context.alias} uses {context.recipe.page_tokens})"
+            )
+        root = context.root
+        if root is not None:
+            kv_group = getattr(root, "kv_cache_dtype", None)
+            if isinstance(kv_group, KvCacheDtypeParameters) and kv_group.dtype != "fp8":
+                raise UsageError(
+                    f"--isocast cannot be combined with --kv-cache-dtype {kv_group.dtype}"
+                )
+        if context.world_size is not None and self.isocast_global_page_bytes:
+            self._global_fp8_page_bytes(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if not self.enabled or context.world_size is None or not self.isocast_global_page_bytes:
+            return costs
+        global_fp8 = self._global_fp8_page_bytes(context)
+        isocast_page = (global_fp8 * _ISOCAST_FP8_PAGE_NUMERATOR) // _ISOCAST_FP8_PAGE_DENOMINATOR
+        saved = global_fp8 - isocast_page
+        extra_row = dict(self.isocast_extra_row_bytes).get(context.world_size, 0)
+        ws_bytes = dict(self.isocast_workspace_bytes).get(context.world_size, 0)
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes - saved + extra_row,
+            page_bytes=costs.page_bytes - saved,
+            graph_bytes=costs.graph_bytes + ws_bytes,
         )
