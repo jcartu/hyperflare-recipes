@@ -8,18 +8,21 @@ import os
 import pytest
 import torch
 
+from hyperflare_recipes.components.gated_compression import commit_gated
 from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay, traced_mutated_tensors
 from tests.components.test_gated_compression import (
     commit,
     commit_case,
     guard_case,
     int64_boundary_case,
+    int64_wrap_and_negative_begin_case,
     launch_commit,
     launch_pool,
     missing_local_case,
     operands,
     pool,
     pool_case,
+    shared_backing_commit_case,
 )
 from tests.components.test_gated_compression_ptx import assert_evict_first
 
@@ -53,6 +56,15 @@ def test_int64_boundary():
     assert torch.equal(x.output, expected)
     commit(x)
     assert torch.equal(x.state_values, state)
+
+
+def test_int64_wrap_and_negative_begin():
+    x, expected_output, expected_state = int64_wrap_and_negative_begin_case("cuda")
+    pool(x)
+    assert torch.equal(x.output, expected_output)
+    commit(x)
+    assert torch.equal(x.state_values, expected_state)
+    assert torch.equal(x.state_scores, expected_state)
 
 
 @pytest.mark.parametrize("heads,dtype", [(None, torch.float32), (3, torch.bfloat16), (1, torch.float16)])
@@ -160,3 +172,92 @@ def test_inductor_mutates_in_place_without_clones_and_replays(run):
     torch.testing.assert_close(actual, expected, **tolerance)
     assert_cuda_graph_zero_alloc_replay(compiled, outputs=targets, reset=reset, check_determinism=True)
     torch.testing.assert_close(actual, expected, **tolerance)
+
+
+def test_inductor_and_compile_forward_commit_shared_backing_replays():
+    from ignition.preparation.compilation import compile_forward
+
+    x, actual, expected = shared_backing_commit_case("cuda", heads=3, dtype=torch.bfloat16)
+    targets = (x.state_values, x.state_scores)
+
+    def step():
+        commit(x)
+
+    def reset():
+        actual.fill_(-99)
+
+    assert traced_mutated_tensors(step) == [{"StateValues", "StateScores"}]
+    reset()
+    compiled = torch.compile(step, backend="inductor", fullgraph=True, dynamic=False)
+    compiled()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert_cuda_graph_zero_alloc_replay(compiled, outputs=targets, reset=reset, check_determinism=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    reset()
+    lowered = compile_forward(step)
+    lowered()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert_cuda_graph_zero_alloc_replay(lowered, outputs=targets, reset=reset, check_determinism=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # Verify compiled Inductor commit_gated keeps caller pointers, runs without recompiling,
+    # rejects overlaps against both anchor (state_values) and non-anchor (state_scores) before writing.
+    x_rt, backing_rt, _ = shared_backing_commit_case("cuda", heads=3, dtype=torch.bfloat16)
+    backing_rt_clean = torch.zeros_like(backing_rt)
+    vals_clean = backing_rt_clean[1:5, 0, 2:272]
+    scs_clean = backing_rt_clean[1:5, 6, 2:272]
+    vals_clean.copy_(x_rt.values[:4])
+    scs_clean.copy_(x_rt.scores[:4])
+    alias_sv_only = backing_rt[1:5, 0, 2:272]
+    alias_ss_only = backing_rt[1:5, 6, 2:272]
+    overlap_scores = backing_rt[1:-1, 1:6, 2:272].view(4, 5, 3, 90)
+    assert alias_sv_only.shape == vals_clean.shape and alias_sv_only.stride() == vals_clean.stride()
+    assert alias_ss_only.shape == scs_clean.shape and alias_ss_only.stride() == scs_clean.stride()
+    assert alias_sv_only.untyped_storage().data_ptr() == backing_rt.untyped_storage().data_ptr()
+    assert alias_ss_only.untyped_storage().data_ptr() == backing_rt.untyped_storage().data_ptr()
+
+    m_rt = operands("cuda", tokens=4, requests=1, ratio=8, head=270).metadata
+    m_rt.starts.fill_(0)
+    m_rt.query_start_loc.copy_(torch.tensor([0, 4], device="cuda", dtype=m_rt.query_start_loc.dtype))
+    m_rt.state_rows.fill_(1)
+    counts_rt = torch.tensor([4], device="cuda", dtype=torch.int32)
+
+    compiled_shared = torch.compile(
+        lambda sv, ss, vals, scs: commit_gated(vals, scs, sv, ss, m_rt, counts_rt),
+        backend="inductor",
+        fullgraph=True,
+        dynamic=False,
+    )
+    backing_rt.fill_(-99)
+    compiled_shared(x_rt.state_values, x_rt.state_scores, vals_clean, scs_clean)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        for bad_vals, bad_scs in ((alias_sv_only, scs_clean), (vals_clean, alias_ss_only)):
+            backing_rt.fill_(-99)
+            snapshot = backing_rt.clone()
+            with pytest.raises(ValueError, match="overlap"):
+                compiled_shared(x_rt.state_values, x_rt.state_scores, bad_vals, bad_scs)
+            assert torch.equal(backing_rt, snapshot)
+
+    compiled_sep = torch.compile(
+        lambda sv, ss, vals, scs: commit_gated(vals, scs, sv, ss, m_rt, counts_rt),
+        backend="inductor",
+        fullgraph=True,
+        dynamic=False,
+    )
+    sep_backing_v = torch.full_like(backing_rt, -99)
+    sep_backing_s = torch.full_like(backing_rt, -99)
+    sep_sv = sep_backing_v[1:-1, 0:5, 2:272].view(4, 5, 3, 90)
+    sep_ss = sep_backing_s[1:-1, 6:11, 2:272].view(4, 5, 3, 90)
+    compiled_sep(sep_sv, sep_ss, vals_clean, scs_clean)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        for bad_ss, bad_vals, bad_scs in (
+            (overlap_scores, vals_clean, scs_clean),
+            (x_rt.state_scores, alias_sv_only, scs_clean),
+            (x_rt.state_scores, vals_clean, alias_ss_only),
+        ):
+            backing_rt.fill_(-99)
+            snapshot = backing_rt.clone()
+            with pytest.raises(ValueError, match="overlap"):
+                compiled_sep(x_rt.state_values, bad_ss, bad_vals, bad_scs)
+            assert torch.equal(backing_rt, snapshot)

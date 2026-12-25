@@ -68,8 +68,9 @@ def _pool(
         channel = dim[None, :] + (tl.where(offsets[:, None] < RATIO, 0, HEAD) if OVERLAP else 0)
         valid = (absolute[:, None] >= 0) & (dim[None, :] < HEAD)
         local = absolute[:, None] >= start
-        src_token = begin + (absolute[:, None] - start)
-        local_in_bounds = local & (src_token >= 0) & (src_token < NUM_TOKENS)
+        delta = absolute[:, None] - start
+        src_token = begin + delta
+        local_in_bounds = local & (begin >= 0) & (delta >= 0) & (src_token >= 0) & (src_token < NUM_TOKENS)
         source_valid = (absolute[:, None] >= 0) & (~local | local_in_bounds)
         safe_abs = tl.where(absolute[:, None] >= 0, absolute[:, None], 0)
         ring_row = safe_abs % extent
@@ -131,7 +132,7 @@ def _commit(
     src_token = begin + rel
     absolute = start + rel
     valid = (valid_req & (state > 0) & (state < STATE_SLOTS) & (count > 0) & (count <= NUM_TOKENS)
-             & (distance < count) & (absolute >= start) & (absolute >= 0)
+             & (distance < count) & (begin >= 0) & (absolute >= start) & (absolute >= 0)
              & (src_token >= 0) & (src_token < NUM_TOKENS)
              & (dim < WIDTH))
     safe_abs = tl.where(absolute >= 0, absolute, 0)
@@ -160,7 +161,10 @@ def _byte_span(tensor):
     item = tensor.element_size()
     if isinstance(tensor, FunctionalTensor):
         tensor = tensor.elem
-    if is_fake(tensor) or tensor.is_meta or torch._is_functional_tensor(tensor):
+    if torch._is_functional_tensor(tensor):
+        torch._sync(tensor)
+        tensor = torch._from_functional_tensor(tensor)
+    if is_fake(tensor) or tensor.is_meta:
         space = tensor.untyped_storage()._cdata
         start = tensor.storage_offset() * item
     else:
@@ -191,24 +195,26 @@ def _check_disjoint(destination, *others):
         raise ValueError("gated compression destination storage must not overlap another operand")
 
 
-def _check_storage(destinations: list[torch.Tensor], inputs: list[torch.Tensor]) -> None:
+def _check_storage(anchor: torch.Tensor, other_destinations: list[torch.Tensor], inputs: list[torch.Tensor]) -> None:
+    destinations = (anchor, *other_destinations)
     for index, destination in enumerate(destinations):
         _check_disjoint(destination, *destinations[:index], *inputs)
 
 
-# Storage addresses belong to the invocation, not the graph. Only Triton mutates the destinations.
-_guard_storage = torch.library.custom_op("flare::gated_compression_guard_storage", _check_storage, mutates_args=())
-_guard_storage.register_fake(_check_storage)
-torch.library._register_effectful_op(
-    torch.ops.flare.gated_compression_guard_storage.default, torch.library.EffectType.ORDERED
+# The guard only reads addresses. Declaring a single tensor anchor mutated orders it before the
+# Triton write while keeping caller pointers intact for views sharing one backing allocation.
+_guard_storage = torch.library.custom_op(
+    "flare::gated_compression_guard_storage", _check_storage, mutates_args=("anchor",)
 )
+_guard_storage.register_fake(_check_storage)
 
 
 def _validate_storage(destinations, inputs):
+    anchor, *rest = destinations
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        _guard_storage(destinations, inputs)
+        _guard_storage(anchor, rest, inputs)
     else:
-        _check_storage(destinations, inputs)
+        _check_storage(anchor, rest, inputs)
 
 
 _POOL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)

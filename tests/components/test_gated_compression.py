@@ -226,13 +226,72 @@ def test_byte_aliases_with_offsets_and_shared_pitch(device):
         gc._check_disjoint(left, backing[1:, :64])
 
 
-def test_ordered_guard_checks_runtime_addresses_without_mutation():
-    storage = torch.zeros(48)
-    guard = torch.compile(lambda a, b: gc._guard_storage([a], [b]), backend="eager", fullgraph=True, dynamic=False)
-    guard(storage[:24], storage[24:])
+def test_storage_guard_checks_runtime_addresses_without_mutation():
+    storage = torch.zeros(64)
+    guard = torch.compile(lambda a, b: gc._guard_storage(a, [], [b]), backend="eager", fullgraph=True, dynamic=False)
+    guard(storage[:24], storage[24:48])
     with pytest.raises(ValueError, match="overlap"):
         guard(storage[:24], storage[23:47])
     assert storage.count_nonzero() == 0
+
+    # Verify Inductor preserves caller storage addresses for both separate and shared-backing views.
+    for warmed in (
+        (torch.zeros(16), torch.zeros(16), torch.zeros(16)),
+        (storage[:16], storage[16:32], storage[32:48]),
+    ):
+        compiled = torch.compile(
+            lambda a, b, c: gc._guard_storage(a, [b], [c]), backend="inductor", fullgraph=True, dynamic=False
+        )
+        compiled(*warmed)
+        with pytest.raises(ValueError, match="overlap"):
+            compiled(storage[:16], storage[8:24], storage[32:48])
+        with pytest.raises(ValueError, match="overlap"):
+            compiled(storage[:16], storage[16:32], storage[24:40])
+        with pytest.raises(ValueError, match="overlap"):
+            compiled(storage[:16], storage[16:32], storage[8:24])
+    assert storage.count_nonzero() == 0
+
+
+def test_byte_span_unwraps_python_and_cpp_functional_tensors():
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    def check_views(base):
+        mode = FunctionalTensorMode()
+        left = base[:16]
+        right = base[16:32]
+        overlap = base[8:24]
+        cpp_left = torch._to_functional_tensor(left)
+        cpp_right = torch._to_functional_tensor(right)
+        cpp_overlap = torch._to_functional_tensor(overlap)
+        py_left = FunctionalTensor(torch._to_functional_tensor(left), mode)
+        py_right = FunctionalTensor(torch._to_functional_tensor(right), mode)
+        py_overlap = FunctionalTensor(torch._to_functional_tensor(overlap), mode)
+
+        gc._check_disjoint(cpp_left, cpp_right)
+        gc._check_disjoint(py_left, py_right)
+        gc._check_disjoint(cpp_left, py_right)
+        with pytest.raises(ValueError, match="overlap"):
+            gc._check_disjoint(cpp_left, cpp_overlap)
+        with pytest.raises(ValueError, match="overlap"):
+            gc._check_disjoint(py_left, py_overlap)
+        with pytest.raises(ValueError, match="overlap"):
+            gc._check_disjoint(py_left, cpp_overlap)
+
+    real_base = torch.zeros(32, 8)
+    check_views(real_base)
+    # Pending functionalized mutation on a sibling view must sync before reading inner storage.
+    root = torch._to_functional_tensor(real_base.clone())
+    torch._enable_functionalization(reapply_views=True)
+    try:
+        left, overlap, right = root[:16], root[8:24], root[16:]
+        left.add_(1.0)
+    finally:
+        torch._disable_functionalization()
+    with pytest.raises(ValueError, match="overlap"):
+        gc._check_disjoint(left, overlap)
+    gc._check_disjoint(left, right)
+    with FakeTensorMode():
+        check_views(torch.empty((32, 8), device="cuda:0"))
 
 
 @pytest.mark.parametrize("tokens,requests", [(0, 2), (0, 0), (3, 0)])
@@ -470,6 +529,56 @@ def int64_boundary_case(device):
     return x, expected, state
 
 
+def int64_wrap_and_negative_begin_case(device):
+    """Signed int64 delta/sum wraparound and negative begins stay masked out."""
+    int64_max = (1 << 63) - 1
+    int64_min = -(1 << 63)
+    x = operands(device, tokens=10, requests=4, ratio=4)
+    m = x.metadata
+    m.requests.copy_(torch.tensor([0, 1, 2, 3, 0, 0, 0, 0, 0, 0]))
+    m.positions.copy_(torch.tensor([int64_max, int64_max, 3, int64_max, -1, -1, -1, -1, -1, -1]))
+    m.starts.copy_(torch.tensor([int64_min, int64_min, 0, 0]))
+    m.query_start_loc.copy_(torch.tensor([1, 8, -1, 1, 10]))
+    m.state_rows.copy_(torch.tensor([1, 2, 1, 2]))
+    x.counts.copy_(torch.tensor([1, 1, 2, 0]))
+    x.values.fill_(float("nan"))
+    x.scores.fill_(1.0)
+    x.ape.fill_(1.0)
+    x.state_values.fill_(-19.0)
+    x.state_scores.fill_(-19.0)
+    x.output.fill_(float("nan"))
+    expected_output = torch.zeros_like(x.output)
+    expected_state = x.state_values.clone()
+    return x, expected_output, expected_state
+
+
+def shared_backing_commit_case(device, *, heads=3, dtype=torch.bfloat16, width=270, extent=5):
+    """Commit state_values and state_scores sliced from one shared backing allocation."""
+    tokens, slots = 19, 4
+    x = operands(device, tokens=tokens, requests=4, ratio=8, head=width)
+    starts, begins, counts, rows = [2**31 - 2, 9, 4, 27], [0, 9, 14, 18, tokens], [8, 3, 4], [1, 3, 0, 2]
+    x.metadata.starts.copy_(torch.tensor(starts))
+    x.metadata.query_start_loc.copy_(torch.tensor(begins))
+    x.metadata.state_rows.copy_(torch.tensor(rows))
+    x.counts = torch.tensor(counts, device=device, dtype=torch.int32)
+    backing = torch.full((slots + 2, 2 * (extent + 1), width + 4), -99.0, device=device, dtype=dtype)
+    wanted = backing.clone()
+    for index, (name, pad, row_offset) in enumerate((("values", 3, 0), ("scores", 9, extent + 1))):
+        source = torch.full((tokens, width + pad), float("nan"), dtype=dtype, device=device)[:, 1:1 + width]
+        source.copy_((torch.arange(tokens * width, device=device).view(tokens, width) % 113) - 50 * index)
+        state = backing[1:-1, row_offset:row_offset + extent, 2:2 + width]
+        if heads:
+            state = state.view(slots, extent, heads, width // heads)
+        setattr(x, name, source)
+        setattr(x, "state_" + name, state)
+        for request, count in enumerate(counts):
+            if rows[request] > 0:
+                for offset in range(count):
+                    row = (starts[request] + offset) % extent
+                    wanted[1 + rows[request], row_offset + row, 2:2 + width] = source[begins[request] + offset]
+    return x, backing, wanted
+
+
 def commit_case(device, *, heads, dtype=torch.float32, width=270, extent=5):
     """Accepted prefixes end inside padded requests and wrap the ring independently."""
     tokens, slots = 19, 4
@@ -593,6 +702,14 @@ else:
         assert torch.equal(x.output, expected)
         launch_commit(x)
         assert torch.equal(x.state_values, state)
+
+    def test_interpreted_int64_wrap_and_negative_begin():
+        x, expected_output, expected_state = int64_wrap_and_negative_begin_case("cpu")
+        launch_pool(x)
+        assert torch.equal(x.output, expected_output)
+        launch_commit(x)
+        assert torch.equal(x.state_values, expected_state)
+        assert torch.equal(x.state_scores, expected_state)
 
     def test_interpreted_fp32_gate_addition():
         x = operands("cpu", tokens=4, requests=1)
