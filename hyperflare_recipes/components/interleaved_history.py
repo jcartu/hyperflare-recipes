@@ -402,12 +402,13 @@ class PreparedInterleavedHistory:
             _check_tensors(self.cache, table, end)
             _check_metadata(table, end, self.cache.shape[1], self.stage.shape[0])
             shape, dtype = self.output_layout
-            output = self.cache.new_empty(shape, dtype=dtype)
-            writes = [self.stage, output, self.packed, self.ready, self.copied, self.completed]
+            persistent = [self.stage, self.packed, self.ready, self.copied, self.completed]
             if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-                _guard_storage([table, end], writes)
+                output = self.cache.new_empty(shape, dtype=dtype)
+                _guard_storage([table, end], [self.stage, output, *persistent[1:]])
             else:
-                _check_storage([table, end], writes)
+                _check_storage([table, end], persistent)
+                output = self.cache.new_empty(shape, dtype=dtype)
         if not self.cache.is_cuda:
             raise ValueError("history transfer requires CUDA tensors for launch")
         with _launch_device_context(self.cache.device, self.cache, table, end, self.rank,

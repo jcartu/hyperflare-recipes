@@ -217,11 +217,12 @@ def test_functional_rejects_invalid_invocation_metadata(field, invalid):
 
 @pytest.mark.parametrize("field", [1, 2], ids=["table", "end"])
 @pytest.mark.parametrize("destination", ["stage", "packed", "ready", "copied", "completed"])
-def test_functional_rejects_metadata_overlapping_persistent_writes(field, destination):
+def test_functional_rejects_metadata_overlapping_persistent_writes(monkeypatch, field, destination):
     values = operands()
     history = _prepare(values).functional()
     target = getattr(history, destination)
     values[field] = target.view(values[field].dtype).flatten()[:values[field].numel()]
+    monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("allocated before eager overlap check"))
     with pytest.raises(ValueError, match="overlap"):
         history(*values[1:3])
 

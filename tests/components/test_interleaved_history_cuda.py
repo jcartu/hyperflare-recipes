@@ -54,7 +54,7 @@ def _fake_barrier(signal, ready):
     pass
 
 
-@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("world", [2, 4, 8, 16])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("functional", [False, True], ids=["bound", "functional"])
 @torch.no_grad()
@@ -95,7 +95,7 @@ def test_inductor_writes_published_stage_and_output_in_place(monkeypatch, world,
     assert torch.equal(eager_output, torch.stack([eager_stage, *peers], dim=1).reshape_as(eager_output))
     writes = traced_mutated_tensors(lambda: run(*args))
     first = {"Stage", "Signal"} if world == 2 else {"Stage", "Output", "Signal"}
-    assert writes == [first, *([{"Output", "Signal"}] * (2 if world == 8 else 1))]
+    assert writes == [first, *([{"Output", "Signal"}] * (2 if world >= 8 else 1))]
 
     # Observe Inductor's final clone decisions, not just the post-copy-back values.
     clones = []
