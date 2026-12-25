@@ -180,6 +180,7 @@ jobs:
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
             tests/components/test_grammar_delivery_wiring.py \
+            tests/components/test_swa_slot_builder.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_packed_and_mixed_batch.py \
