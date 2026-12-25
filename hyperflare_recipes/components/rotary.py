@@ -117,14 +117,6 @@ def _known_true(cond):
     return statically_known_true(cond)
 
 
-def _ceil_div(num, den):
-    return -((-num) // den)
-
-
-def _floor_div(num, den):
-    return num // den
-
-
 def _check_positive_finite(value, name, *, strictly_greater_than=0.0):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a real number")
@@ -167,12 +159,7 @@ def _check_tensor_types(*tensors):
 
 
 def _is_contiguous_dense(tensor):
-    if not tensor.is_contiguous():
-        return False
-    if tensor.ndim == 0:
-        return True
-    last_stride = tensor.stride(-1)
-    return _guard_true(last_stride == 1)
+    return bool(tensor.is_contiguous())
 
 
 def _can_inspect_data_ptr(tensor, *, allow_data_ptr):
@@ -217,7 +204,7 @@ def _check_alignment_and_bounds(tensor, *, offset_elems, span_elems, allow_data_
 
 
 def _tails_self_overlap_2d_grid(rows, heads, s0, s1, slice_width):
-    """Return True if any distinct (r, h) in [0, rows) x [0, heads) have overlapping [0, slice_width) slices."""
+    """Conservative, sound non-overlap check for (rows, heads) slices of width slice_width."""
     if rows <= 1 and heads <= 1:
         return False
     if rows <= 1:
@@ -228,28 +215,10 @@ def _tails_self_overlap_2d_grid(rows, heads, s0, s1, slice_width):
         return True
     if s0 >= (heads - 1) * s1 + slice_width or s1 >= (rows - 1) * s0 + slice_width:
         return False
-    g = math.gcd(s0, s1)
-    if g >= slice_width:
-        return (s1 // g) < rows and (s0 // g) < heads
-    a = s0 // g
-    b = s1 // g
-    inv_a = pow(a, -1, b)
-    limit_k = (slice_width - 1) // g
-    for c in range(-limit_k, limit_k + 1):
-        dr = (c * inv_a) % b
-        if dr == 0:
-            dr = b
-        dh = (dr * a - c) // b
-        if dh <= 0:
-            step_count = (-dh) // a + 1
-            dr += step_count * b
-            dh += step_count * a
-        if dr < rows and 1 <= dh < heads:
-            return True
-    return False
+    return True
 
 
-def _validate_rotary_tensor(tensor, *, dtypes, min_width, tail_width, allow_data_ptr, name="tensor"):
+def _validate_rotary_tensor(tensor, *, dtypes, min_width, allow_data_ptr, name="tensor"):
     if tensor.ndim not in (2, 3):
         raise ValueError(f"{name} must be 2D or 3D")
     if tensor.dtype not in dtypes:
@@ -280,7 +249,6 @@ def _validate_rotary_tensor(tensor, *, dtypes, min_width, tail_width, allow_data
         and _is_concrete_int(s0)
         and _is_concrete_int(s1)
         and _is_concrete_int(width)
-        and _is_concrete_int(tail_width)
     ):
         if rows > 0 and heads > 0:
             # Check full row/head width so rotating a tail cannot clobber another row/head's nonrotary prefix.
@@ -348,235 +316,37 @@ def _coalesce_byte_layout(dims, block_bytes):
     return tuple(remaining), merged_block
 
 
-def _exists_linear_mod_in_range(n, a, lo, hi, m):
-    """Return True iff exists integer 0 <= x <= n with lo <= (a * x) % m <= hi (0 <= lo <= hi < m)."""
-    while True:
-        if n < 0 or lo > hi:
-            return False
-        if lo == 0:
-            return True
-        a %= m
-        if a == 0:
-            return False
-        if 2 * a > m:
-            a, lo, hi = m - a, m - hi, m - lo
-        # Check y = 0 (no wrap) and x = n boundary.
-        k = _ceil_div(lo, a)
-        if k <= n and k * a <= hi:
-            return True
-        if lo <= (n * a) % m <= hi:
-            return True
-        # No multiple of a lies in [lo, hi], so 0 < lo % a <= hi % a < a.
-        # Since x = n did not hit, every valid hit has m * y + hi <= n * a.
-        max_y = (n * a - hi) // m
-        if max_y <= 0:
-            return False
-        n, a, lo, hi, m = max_y, (-m) % a, lo % a, hi % a, a
-
-
-def _two_opposite_terms_hit_interval(l0, u0, s0, l1, u1, abs_s1, lo, hi):
-    """Exact O(log(max(s0, abs_s1))) test for c0 * s0 - c1 * abs_s1 in [lo, hi], l0 <= c0 <= u0, l1 <= c1 <= u1."""
-    if lo > hi or l0 > u0 or l1 > u1:
-        return False
-    # Shift to 0 <= x <= N, 0 <= y <= M: x * s0 - y * abs_s1 in [L, R].
-    n_max = u0 - l0
-    m_max = u1 - l1
-    shift = l0 * s0 - l1 * abs_s1
-    L = lo - shift
-    R = hi - shift
-    g = math.gcd(s0, abs_s1)
-    L = _ceil_div(L, g)
-    R = _floor_div(R, g)
-    if L > R:
-        return False
-    a = s0 // g
-    b = abs_s1 // g
-
-    # Restrict x to [x_lo, x_hi] where some y in [0, m_max] can keep a*x - b*y in [L, R].
-    x_lo = max(0, _ceil_div(L, a))
-    x_hi = min(n_max, _floor_div(R + m_max * b, a))
-    if x_lo > x_hi:
-        return False
-    # Shift x' = x - x_lo in [0, nx], y in [0, m_max] with a*x' - b*y in [L', R'].
-    nx = x_hi - x_lo
-    Lp = L - x_lo * a
-    Rp = R - x_lo * a
-    # If interval width >= b - 1, any x' has an integer y with a*x' - b*y in [Lp, Rp];
-    # since x_lo <= x_hi, x' = 0 already has a valid y in [0, m_max]!
-    if Rp - Lp >= b - 1:
+def _circular_intervals_overlap(start_a, len_a, start_b, len_b, mod):
+    if len_a >= mod or len_b >= mod:
         return True
-    # Notice for every x' in [0, nx], Lp <= a*x' <= Rp + m_max*b, so any y with
-    # a*x' - b*y in [Lp, Rp] automatically satisfies -1 < y < m_max + 1, i.e., 0 <= y <= m_max!
-    # We need exists 0 <= x' <= nx such that (a * x' - Lp) % b <= Rp - Lp.
-    w = Rp - Lp
-    # Shift so condition is lo_m <= (a * x') % b <= hi_m (splitting wrap-around into at most 2 intervals).
-    rem_lo = Lp % b
-    rem_hi = Rp % b
-    if rem_lo <= rem_hi:
-        return _exists_linear_mod_in_range(nx, a, rem_lo, rem_hi, b)
-    # Wraps around b: [rem_lo, b - 1] U [0, rem_hi]. Since 0 is in [0, rem_hi], x' = 0 hits iff rem_hi >= 0!
-    return w >= 0
-
-
-def _bounded_sum_hits_interval(terms, lo, hi):
-    """Return True if sum(c_i * s_i for (l_i, u_i, s_i) in terms) hits [lo, hi] with l_i <= c_i <= u_i."""
-    if lo > hi:
-        return False
-    terms = tuple(t for t in terms if t[2] != 0)
-    if not terms:
-        return lo <= 0 <= hi
-    g = 0
-    for _l, _u, s in terms:
-        g = math.gcd(g, abs(s))
-    if g > 0 and _ceil_div(lo, g) > _floor_div(hi, g):
-        return False
-
-    # Single-term exact interval hit.
-    if len(terms) == 1:
-        l0, u0, s0 = terms[0]
-        if s0 > 0:
-            c_lo = max(l0, _ceil_div(lo, s0))
-            c_hi = min(u0, _floor_div(hi, s0))
-        else:
-            abs_s = -s0
-            c_lo = max(l0, _ceil_div(-hi, abs_s))
-            c_hi = min(u0, _floor_div(-lo, abs_s))
-        return c_lo <= c_hi
-
-    # Exact O(log(max(|s0|, |s1|))) solver for any 2 terms (zero caps, zero false positives).
-    if len(terms) == 2:
-        (l0, u0, s0), (l1, u1, s1) = terms
-        if s0 < 0 and s1 > 0:
-            (l0, u0, s0), (l1, u1, s1) = (l1, u1, s1), (l0, u0, s0)
-        if s0 > 0 and s1 < 0:
-            return _two_opposite_terms_hit_interval(l0, u0, s0, l1, u1, -s1, lo, hi)
-        if s0 > 0 and s1 > 0:
-            # c0 * s0 + c1 * s1 = c0 * s0 - (-c1) * s1 with -u1 <= -c1 <= -l1.
-            return _two_opposite_terms_hit_interval(l0, u0, s0, -u1, -l1, s1, lo, hi)
-        # Both negative: negate interval and coefficients.
-        return _two_opposite_terms_hit_interval(l0, u0, -s0, -u1, -l1, -s1, -hi, -lo)
-
-    # Branch-and-bound with suffix min/max pruning and memoization on (idx, rem_lo, rem_hi).
-    n = len(terms)
-    # Dynamic minimum-remaining-values (MRV) branch-and-bound with exact 2-term leaf solver.
-    budget = [8192]
-    seen = set()
-
-    def _dfs(active_mask, rem_terms, cur_lo, cur_hi):
-        m = len(rem_terms)
-        if m == 0:
-            return cur_lo <= 0 <= cur_hi
-        if m <= 2:
-            return _bounded_sum_hits_interval(rem_terms, cur_lo, cur_hi)
-
-        total_min = 0
-        total_max = 0
-        g = 0
-        for li, ui, si in rem_terms:
-            v1, v2 = li * si, ui * si
-            total_min += v1 if v1 < v2 else v2
-            total_max += v2 if v1 < v2 else v1
-            g = math.gcd(g, abs(si))
-        if cur_lo > total_max or cur_hi < total_min:
-            return False
-        if g > 0 and _ceil_div(cur_lo, g) > _floor_div(cur_hi, g):
-            return False
-
-        state = (active_mask, cur_lo, cur_hi)
-        if state in seen:
-            return False
-
-        best_pos = -1
-        best_range = None
-        best_width = None
-        best_abs_s = -1
-        for pos, (li, ui, si) in enumerate(rem_terms):
-            v1, v2 = li * si, ui * si
-            r_min = total_min - (v1 if v1 < v2 else v2)
-            r_max = total_max - (v2 if v1 < v2 else v1)
-            if si > 0:
-                c_lo = max(li, _ceil_div(cur_lo - r_max, si))
-                c_hi = min(ui, _floor_div(cur_hi - r_min, si))
-            else:
-                abs_s = -si
-                c_lo = max(li, _ceil_div(r_min - cur_hi, abs_s))
-                c_hi = min(ui, _floor_div(r_max - cur_lo, abs_s))
-            if c_lo > c_hi:
-                seen.add(state)
-                return False
-            width = c_hi - c_lo
-            abs_si = abs(si)
-            if best_width is None or width < best_width or (width == best_width and abs_si > best_abs_s):
-                best_pos = pos
-                best_range = (c_lo, c_hi)
-                best_width = width
-                best_abs_s = abs_si
-
-        if best_width > budget[0]:
-            # Conservative fail-closed cap for pathological high-dimensional non-nested inputs.
-            return True
-        c_lo, c_hi = best_range
-        _, _, si = rem_terms[best_pos]
-        bit = 0
-        rem_idx = best_pos
-        tmp = active_mask
-        while tmp:
-            lsb = tmp & -tmp
-            if rem_idx == 0:
-                bit = lsb
-                break
-            rem_idx -= 1
-            tmp ^= lsb
-        next_mask = active_mask ^ bit
-        next_terms = rem_terms[:best_pos] + rem_terms[best_pos + 1 :]
-        for c in range(c_lo, c_hi + 1):
-            budget[0] -= 1
-            if budget[0] < 0:
-                return True
-            val = c * si
-            if _dfs(next_mask, next_terms, cur_lo - val, cur_hi - val):
-                return True
-        seen.add(state)
-        return False
-
-    return _dfs((1 << n) - 1, terms, lo, hi)
+    delta = (start_b - start_a) % mod
+    return delta < len_a or (mod - delta) < len_b
 
 
 def _byte_layouts_overlap(base_a, dims_a, block_a, base_b, dims_b, block_b):
-    """Exact byte-interval overlap check between two strided layouts."""
+    """Conservative, sound byte-overlap check for bounding boxes and shared-stride interleaved views."""
     dims_a, block_a = _coalesce_byte_layout(dims_a, block_a)
     dims_b, block_b = _coalesce_byte_layout(dims_b, block_b)
     if block_a <= 0 or block_b <= 0:
         return False
-    end_a = base_a + sum((c - 1) * s for c, s in dims_a) + block_a
-    end_b = base_b + sum((c - 1) * s for c, s in dims_b) + block_b
-    if end_a <= base_b or end_b <= base_a:
+    span_a = sum((c - 1) * s for c, s in dims_a) + block_a
+    span_b = sum((c - 1) * s for c, s in dims_b) + block_b
+    if base_a + span_a <= base_b or base_b + span_b <= base_a:
         return False
 
-    diff = base_a - base_b
-    lo = 1 - block_a - diff
-    hi = block_b - 1 - diff
-
-    # Merge terms sharing the same step (e.g., identical row/head strides in QKV or GQA views).
-    merged = {}
-    for c, s in dims_a:
-        lo_c, hi_c = merged.get(s, (0, 0))
-        merged[s] = (lo_c, hi_c + c - 1)
-    for c, s in dims_b:
-        lo_c, hi_c = merged.get(s, (0, 0))
-        merged[s] = (lo_c - (c - 1), hi_c)
-
-    terms = []
-    for s, (lo_c, hi_c) in merged.items():
-        if lo_c == 0 and hi_c == 0:
+    # Check shared-stride modular separation (e.g., qkv.unbind(1), (N, H, 3, D).transpose(1, 2).unbind(1),
+    # and interleaved slices sharing an outer period G whose inner spans are disjoint modulo G).
+    all_strides = sorted({s for _, s in dims_a} | {s for _, s in dims_b})
+    for stride in all_strides:
+        outer = [s for s in all_strides if s >= stride]
+        period = math.gcd(*outer)
+        if period <= max(block_a, block_b):
             continue
-        if lo_c < 0 and hi_c == 0:
-            terms.append((0, -lo_c, -s))
-        else:
-            terms.append((lo_c, hi_c, s))
-    # Order largest-stride terms first so outer dimensions prune quickly before reaching the 2-term solver.
-    terms.sort(key=lambda item: (-abs(item[2]), item[1] - item[0]))
-    return _bounded_sum_hits_interval(tuple(terms), lo, hi)
+        inner_a = sum((c - 1) * s for c, s in dims_a if s % period != 0) + block_a
+        inner_b = sum((c - 1) * s for c, s in dims_b if s % period != 0) + block_b
+        if not _circular_intervals_overlap(base_a, inner_a, base_b, inner_b, period):
+            return False
+    return True
 
 
 def _tensor_byte_layout(tensor, *, tail_offset=0, tail_width=None, allow_data_ptr=True):
@@ -735,7 +505,6 @@ def _rotary_guard_storage(
         anchor,
         dtypes=_ROTATE_DTYPES,
         min_width=tail_width,
-        tail_width=tail_width,
         allow_data_ptr=True,
         name="tensor",
     )
@@ -1058,7 +827,6 @@ class PreparedRotaryAngles:
             tensor,
             dtypes=_ROTATE_DTYPES,
             min_width=_ROTARY_DIM,
-            tail_width=_ROTARY_DIM,
             allow_data_ptr=allow_ptr,
             name="tensor",
         )
@@ -1183,6 +951,8 @@ def _validate_cached_rotary(q, k, cache, positions, q_out, k_out, interleave, *,
         raise ValueError("positions must be a contiguous 1D int32 or int64 tensor")
     if _guard_false(positions.shape[0] != nnz):
         raise ValueError("positions length must match q.shape[0]")
+    if _guard_false(positions.shape[0] > _MAX_GRID_X):
+        raise ValueError(f"positions row count exceeds CUDA gridDim.x limit ({_MAX_GRID_X})")
 
     for tensor, name in ((q, "q"), (k, "k")):
         if _guard_false(tensor.stride(-1) != 1):
@@ -1202,7 +972,6 @@ def _validate_cached_rotary(q, k, cache, positions, q_out, k_out, interleave, *,
         q_out,
         dtypes=_CACHED_ROTARY_DTYPES,
         min_width=1,
-        tail_width=head_dim,
         allow_data_ptr=allow_data_ptr,
         name="q_out",
     )
@@ -1210,7 +979,6 @@ def _validate_cached_rotary(q, k, cache, positions, q_out, k_out, interleave, *,
         k_out,
         dtypes=_CACHED_ROTARY_DTYPES,
         min_width=1,
-        tail_width=head_dim,
         allow_data_ptr=allow_data_ptr,
         name="k_out",
     )
@@ -1275,22 +1043,15 @@ def _validate_cached_rotary(q, k, cache, positions, q_out, k_out, interleave, *,
                 raise ValueError(f"{out_name} must not alias {aux_name}")
 
 
-@triton.jit
-def _check_cached_positions_bounds(Positions, Nnz, CacheLen, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    nnz_i64 = Nnz + tl.zeros((), dtype=tl.int64)
-    cache_i64 = CacheLen + tl.zeros((), dtype=tl.int64)
-    mask = offs < nnz_i64
-    pos = tl.load(Positions + offs, mask=mask, other=0).to(tl.int64)
-    in_bounds = (pos >= 0) & (pos < cache_i64)
-    tl.device_assert(in_bounds | (~mask), "apply_cached_rotary position index out of cache bounds")
-
-
 @torch.library.custom_op("flare::cached_rotary", mutates_args=("q_out", "k_out"))
 def apply_cached_rotary(q: torch.Tensor, k: torch.Tensor, cache: torch.Tensor,
                         positions: torch.Tensor, q_out: torch.Tensor, k_out: torch.Tensor,
                         interleave: bool) -> None:
+    """Apply cached RoPE with shape, alignment, aliasing, and eager position-bounds checks.
+
+    Under CUDA stream capture, position bounds [0, cache.shape[0]) are a caller admission/preparation
+    invariant so no host synchronization or steady-state validation kernel is recorded in the graph.
+    """
     _validate_cached_rotary(
         q, k, cache, positions, q_out, k_out, interleave, allow_data_ptr=True
     )
@@ -1300,12 +1061,7 @@ def apply_cached_rotary(q: torch.Tensor, k: torch.Tensor, cache: torch.Tensor,
 
     cache_len = int(cache.shape[0])
     with _launch_device_context(q):
-        if torch.cuda.is_current_stream_capturing():
-            nnz = int(positions.shape[0])
-            _check_cached_positions_bounds[(triton.cdiv(nnz, 256),)](
-                positions, nnz, cache_len, BLOCK=256, debug=True
-            )
-        else:
+        if not torch.cuda.is_current_stream_capturing():
             if positions.dtype == torch.int32 and cache_len > _MAX_INT32:
                 out_of_range = (positions < 0).any()
             else:
@@ -1373,7 +1129,6 @@ class CompressedRotary:
             tensor,
             dtypes=_ROTATE_DTYPES,
             min_width=_ROTARY_DIM,
-            tail_width=_ROTARY_DIM,
             allow_data_ptr=allow_ptr,
             name="tensor",
         )

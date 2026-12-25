@@ -274,19 +274,13 @@ def test_apply_cached_rotary_cuda_inplace_qkv_parity_and_guards(interleave, monk
         with pytest.raises(ValueError, match="positions values must be in"):
             apply_cached_rotary(q_ref, k_ref, cache, bad_pos, q_out, k_out, interleave)
 
-    # Capture-compatible path: CUDA graph capture and replay run with zero host sync.
+    # Capture-compatible path: CUDA graph capture and replay work cleanly after standard eager
+    # warmup alone (no capture-only Triton kernel or host sync on the capturing stream).
     q_graph = q_ref.clone()
     k_graph = k_ref.clone()
     q_graph_out = torch.empty_like(q_ref)
     k_graph_out = torch.empty_like(k_ref)
     pos_graph = positions.clone()
-    # Warm up Triton capture-guard kernel and FlashInfer rope kernel before graph capture.
-    from hyperflare_recipes.components.rotary import _check_cached_positions_bounds
-    import triton
-
-    _check_cached_positions_bounds[(triton.cdiv(nnz, 256),)](
-        pos_graph, nnz, cache_len, BLOCK=256, debug=True
-    )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

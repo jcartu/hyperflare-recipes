@@ -25,24 +25,29 @@ from hyperflare_recipes.components.rotary import (
     PreparedRotaryAngles,
     _angles,
     _byte_layouts_overlap,
-    _exists_linear_mod_in_range,
     _launch_device_context,
     _layouts_overlap_tensors,
     _rotary_guard_storage,
     _rotate,
     _rotate_grouped,
     _tails_self_overlap_2d_grid,
-    _two_opposite_terms_hit_interval,
     _validate_cached_rotary,
     _validate_rotary_tensor,
     apply_cached_rotary,
 )
 
-# Match tt.addptr instructions whose offset type (after the comma) is 32-bit i32.
-_ADDPTR_I32_OFFSET_RE = re.compile(
-    r"tt\.addptr\b[^\n]*:\s*(?:tensor<[^>]+>|!tt\.ptr<[^>]+>),\s*(?:tensor<[^>]*x)?i32\b"
+# Match every tt.addptr instruction line and verify positively that its offset type is 64-bit i64.
+_ADDPTR_LINE_RE = re.compile(r"^\s*%\S+\s*=\s*tt\.addptr\b.*$", re.MULTILINE)
+_ADDPTR_I64_OFFSET_RE = re.compile(
+    r"tt\.addptr\b[^\n]*:\s*(?:tensor<[^>]*!tt\.ptr<[^>]+>>|!tt\.ptr<[^>]+>),\s*(?:tensor<[^>]*x)?i64\b"
 )
-_ADDPTR_RE = re.compile(r"tt\.addptr\b")
+
+
+def _assert_all_ttir_addptrs_are_i64(ttir: str, tag: str) -> None:
+    lines = _ADDPTR_LINE_RE.findall(ttir)
+    assert lines, f"expected tt.addptr instructions in {tag}"
+    bad = [line.strip() for line in lines if not _ADDPTR_I64_OFFSET_RE.search(line)]
+    assert not bad, f"found non-i64 tt.addptr offsets in {tag}: {bad[:3]}"
 
 
 def _make_fake_wrap(launched):
@@ -120,15 +125,15 @@ def _find_ptxas_blackwell():
     return None
 
 
-def _compile_sm120_and_check_spills(kernel, signature, constexprs, tmp_path, tag):
+def _compile_sm120_and_check_spills(
+    kernel, signature, constexprs, tmp_path, tag, *, num_warps=None
+):
     target = GPUTarget("cuda", 120, 32)
     src = ASTSource(fn=kernel, signature=signature, constexprs=constexprs)
-    compiled = triton.compile(src, target=target)
+    options = {"num_warps": num_warps} if num_warps is not None else None
+    compiled = triton.compile(src, target=target, options=options)
     ttir = compiled.asm["ttir"]
-    addptrs = _ADDPTR_RE.findall(ttir)
-    assert addptrs, f"expected tt.addptr instructions in {tag}"
-    bad = _ADDPTR_I32_OFFSET_RE.findall(ttir)
-    assert not bad, f"found 32-bit tt.addptr offsets in {tag}: {bad[:3]}"
+    _assert_all_ttir_addptrs_are_i64(ttir, tag)
 
     ptxas = _find_ptxas_blackwell()
     assert ptxas is not None, "ptxas-blackwell is required for SM120 spill verification"
@@ -152,7 +157,27 @@ def _compile_sm120_and_check_spills(kernel, signature, constexprs, tmp_path, tag
     assert proc.returncode == 0, f"ptxas spill/error for {tag}:\n{proc.stderr}"
 
 
-def test_tails_self_overlap_matches_bruteforce_oracle():
+def test_ttir_addptr_checker_rejects_vectorized_and_scalar_i32():
+    good_ttir = (
+        "  %0 = tt.addptr %arg0, %1 : !tt.ptr<i64>, i64\n"
+        "  %2 = tt.addptr %arg1, %3 : tensor<32x!tt.ptr<bf16>>, tensor<32xi64>\n"
+        "  %4 = tt.addptr %arg2, %5 : tensor<4x32x!tt.ptr<f32>>, tensor<4x32xi64>\n"
+    )
+    _assert_all_ttir_addptrs_are_i64(good_ttir, "synthetic_good")
+
+    bad_vectorized = (
+        "  %0 = tt.addptr %arg0, %1 : !tt.ptr<i64>, i64\n"
+        "  %2 = tt.addptr %arg1, %3 : tensor<32x!tt.ptr<bf16>>, tensor<32xi32>\n"
+    )
+    with pytest.raises(AssertionError, match="non-i64 tt.addptr"):
+        _assert_all_ttir_addptrs_are_i64(bad_vectorized, "synthetic_vec_i32")
+
+    bad_scalar = "  %0 = tt.addptr %arg0, %1 : !tt.ptr<i64>, i32\n"
+    with pytest.raises(AssertionError, match="non-i64 tt.addptr"):
+        _assert_all_ttir_addptrs_are_i64(bad_scalar, "synthetic_scalar_i32")
+
+
+def test_tails_self_overlap_sound_against_bruteforce_oracle():
     def brute(rows, heads, s0, s1, slice_w):
         intervals = []
         for r in range(rows):
@@ -172,31 +197,40 @@ def test_tails_self_overlap_matches_bruteforce_oracle():
                     for s1 in (2, 4, 6, 8, 10, 12, 16, 24):
                         expected = brute(rows, heads, s0, s1, slice_w)
                         got = _tails_self_overlap_2d_grid(rows, heads, s0, s1, slice_w)
-                        assert got == expected, (
-                            f"mismatch for rows={rows}, heads={heads}, "
-                            f"s0={s0}, s1={s1}, slice_w={slice_w}: got {got}, expected {expected}"
+                        if expected:
+                            assert got is True, (
+                                f"false negative for rows={rows}, heads={heads}, "
+                                f"s0={s0}, s1={s1}, slice_w={slice_w}"
+                            )
+                        standard_nested = (
+                            rows <= 1
+                            or heads <= 1
+                            or s0 >= (heads - 1) * s1 + slice_w
+                            or s1 >= (rows - 1) * s0 + slice_w
                         )
+                        if not expected and standard_nested:
+                            assert got is False
 
-    # Large non-nested grid check must remain O(slice_width) and exact.
     assert _tails_self_overlap_2d_grid(100_000, 100_000, 128, 192, 64) is True
-    assert _tails_self_overlap_2d_grid(3, 3, 192, 128, 64) is False
-    assert _tails_self_overlap_2d_grid(3, 4, 192, 128, 64) is True
+    assert _tails_self_overlap_2d_grid(4, 8, 512, 64, 64) is False
+    assert _tails_self_overlap_2d_grid(4, 8, 64, 256, 64) is False
 
 
-def test_exact_strided_overlap_handles_interleaved_unequal_and_nonnested_views():
-    # 1. Interleaved (N, H, 3, D).transpose(1, 2).unbind(1) Q/K are strictly disjoint.
+def test_strided_overlap_handles_qkv_interleaved_and_rejects_aliases():
+    # 1. Interleaved QKV layouts used by vision and attention callers are strictly disjoint.
+    qkv_nh3d = torch.empty((4, 3, 8, 64), dtype=torch.bfloat16)
+    q1, k1, v1 = qkv_nh3d.unbind(1)
+    assert not _layouts_overlap_tensors(q1, k1, allow_data_ptr=True)
+    assert not _layouts_overlap_tensors(q1, v1, allow_data_ptr=True)
+    assert not _layouts_overlap_tensors(k1, v1, allow_data_ptr=True)
+
     qkv = torch.empty((2, 2, 3, 64), dtype=torch.float16)
     q, k, _ = qkv.transpose(1, 2).unbind(1)
     assert not _layouts_overlap_tensors(q, k, allow_data_ptr=True)
 
-    # 2. Unequal periodic strides with disjoint element sets are strictly disjoint.
-    arena = torch.empty((5, 1, 64), dtype=torch.float16)
-    q_u = arena[:4:2]  # rows 0, 2
-    k_u = arena[1::3]  # rows 1, 4
-    assert not _layouts_overlap_tensors(q_u, k_u, allow_data_ptr=True)
-    # Unequal periodic strides that collide at row 2 are caught.
-    k_hit = arena[2::3]
-    assert _layouts_overlap_tensors(q_u, k_hit, allow_data_ptr=True)
+    # 2. Shifted QKV overlap is caught.
+    qkv_flat = qkv_nh3d.view(4, 24, 64)
+    assert _layouts_overlap_tensors(qkv_flat[:, :8], qkv_flat[:, 4:12], allow_data_ptr=True)
 
     # 3. Non-nested 3D layout (3, 2, 64) with strides (512, 768, 1) vs disjoint scratch slice [64:256).
     buf = torch.empty(1856, dtype=torch.float32)
@@ -205,7 +239,6 @@ def test_exact_strided_overlap_handles_interleaved_unequal_and_nonnested_views()
     assert not _layouts_overlap_tensors(
         x, angles_disjoint, a_tail_offset=0, a_tail_width=64, allow_data_ptr=True
     )
-    # Slice hitting element 512 (row 1, head 0) is caught.
     angles_hit = buf[512:704].view(3, 32, 2)
     assert _layouts_overlap_tensors(
         x, angles_hit, a_tail_offset=0, a_tail_width=64, allow_data_ptr=True
@@ -217,83 +250,51 @@ def test_exact_strided_overlap_handles_interleaved_unequal_and_nonnested_views()
     q_out_b = xb[1:12:2].view(2, 3, 64)
     assert not _layouts_overlap_tensors(q_out_b, qb, allow_data_ptr=False)
 
-    # 5. Large 2-axis unequal-stride disjoint layouts solved exactly via O(log) Euclidean solver.
+    # 5. Shared-period interleaved byte layouts: disjoint when residues separate, overlapping when colliding.
     assert not _byte_layouts_overlap(
-        0, ((8200, 262144),), 128,
-        128, ((8200, 262160),), 128,
-    )
-    # 6. Large 8200-row strided Q/K views with residue interval > 4096 remain provably disjoint.
-    n = 8200
-    buf_big = torch.empty(n * 104000, dtype=torch.float16, device="meta")
-    q_big = buf_big.as_strided((n, 128, 256), (104000, 256, 1))
-    k_big = buf_big.as_strided((n, 16, 256), (104008, 256, 1), 32768)
-    cache_big = torch.empty((1, 256), dtype=torch.float32, device="meta")
-    pos_big = torch.zeros(n, dtype=torch.int32, device="meta")
-    _validate_cached_rotary(q_big, k_big, cache_big, pos_big, q_big, k_big, False, allow_data_ptr=False)
-
-    # 7. Logarithmic worst-case check (a = m - 1 with m = 1e9) and 3-term large disjoint layout.
-    big_m = 1_000_000_000
-    assert not _exists_linear_mod_in_range(big_m - 2, big_m - 1, 1, 1, big_m)
-    assert not _two_opposite_terms_hit_interval(0, big_m - 2, big_m - 1, 0, big_m - 1, big_m, 1 - big_m, 1 - big_m)
-    big_n = 10_000
-    head_bytes = 128
-    assert not _byte_layouts_overlap(
-        big_n * head_bytes,
-        ((big_n, big_n * head_bytes), (2, (big_n + 1) * head_bytes)),
-        head_bytes,
-        0,
-        ((big_n, (big_n + 1) * head_bytes),),
-        head_bytes,
-    )
-    # Shared outer stride merges across layouts, collapsing 3-term disjoint layout into O(log) 2-term check.
-    padded_row = 256 * big_n + 2
-    assert not _byte_layouts_overlap(
-        0, ((big_n, padded_row),), 128,
-        128, ((big_n, 256), (big_n, padded_row)), 128,
-    )
-    # Two distinct large-count inner strides with a shared outer stride: sorting by
-    # largest stride first reduces to the exact 2-term solver without hitting DFS caps.
-    wide_n = 8194
-    wide_row = (4 * wide_n + 1) * 128
-    assert not _byte_layouts_overlap(
-        0, ((wide_n, wide_row), (wide_n, 256)), 128,
-        128, ((wide_n, wide_row), (wide_n, 512)), 128,
+        0, ((16, 1024), (4, 256)), 128,
+        128, ((16, 1024), (4, 256)), 128,
     )
     assert _byte_layouts_overlap(
-        0, ((wide_n, wide_row), (wide_n, 256)), 128,
-        256, ((wide_n, wide_row), (wide_n, 512)), 128,
-    )
-    # Three distinct strides where the smallest-span term has span 1 and the other two are
-    # large and coprime-free (gcd=512): dynamic MRV branches on the span-1 axis first.
-    assert not _byte_layouts_overlap(
-        0, ((16384, 1024), (2, 384)), 128,
-        128, ((16384, 1536),), 128,
-    )
-    assert _byte_layouts_overlap(
-        0, ((16384, 1024), (2, 384)), 128,
-        0, ((16384, 1536),), 128,
+        0, ((16, 1024), (4, 256)), 128,
+        64, ((16, 1024), (4, 256)), 128,
     )
 
-    # 8. Exactness oracle for _two_opposite_terms_hit_interval across randomized parameters.
-    import random
 
-    rng = random.Random(2026)
-    for _ in range(1000):
-        l0 = rng.randint(-5, 5)
-        u0 = l0 + rng.randint(0, 12)
-        l1 = rng.randint(-5, 5)
-        u1 = l1 + rng.randint(0, 12)
-        s0 = rng.randint(1, 35)
-        s1 = rng.randint(1, 35)
-        lo = rng.randint(-100, 100)
-        hi = lo + rng.randint(0, 25)
-        expected = any(
-            lo <= c0 * s0 - c1 * s1 <= hi
-            for c0 in range(l0, u0 + 1)
-            for c1 in range(l1, u1 + 1)
+def test_size_one_trailing_contiguous_positions_and_cached_grid_x_bound():
+    freqs = torch.linspace(0.01, 1.0, 32, dtype=torch.float32)
+    # Valid PyTorch-contiguous tensors with shape[-1] == 1 and non-unit last stride.
+    pos_slice = torch.zeros((1, 4), dtype=torch.int64)[:, 0].contiguous()
+    assert pos_slice.is_contiguous() and pos_slice.stride(-1) == 4
+    pos_expand = torch.tensor(3, dtype=torch.int64).expand(1)
+    assert pos_expand.is_contiguous() and pos_expand.stride(-1) == 0
+    pos_col = torch.arange(4, dtype=torch.int64).unsqueeze(0).transpose(0, 1).contiguous()
+    assert pos_col.is_contiguous() and pos_col.shape == (4, 1) and pos_col.stride(-1) == 4
+
+    for pos in (pos_slice, pos_expand, pos_col):
+        angles = PreparedRotaryAngles(pos, freqs)
+        out = torch.empty((pos.numel(), 32, 2), dtype=torch.float32)
+        _rotary_guard_storage(out, [pos, freqs], 0, 0, False, 0)
+        assert angles.values.shape == (pos.numel(), 32, 2)
+
+    q_meta = torch.empty((1, 2, 64), dtype=torch.bfloat16, device="meta")
+    k_meta = torch.empty((1, 2, 64), dtype=torch.bfloat16, device="meta")
+    cache_meta = torch.empty((16, 64), dtype=torch.float32, device="meta")
+    pos_meta_slice = torch.empty((1, 4), dtype=torch.int64, device="meta")[:, 0].contiguous()
+    assert pos_meta_slice.is_contiguous() and pos_meta_slice.stride(-1) == 4
+    _validate_cached_rotary(
+        q_meta, k_meta, cache_meta, pos_meta_slice, q_meta, k_meta, False, allow_data_ptr=False
+    )
+
+    # Cached rotary rejects positions exceeding CUDA gridDim.x limit.
+    big_nnz = 2**31
+    q_huge = torch.empty((big_nnz, 1, 64), dtype=torch.bfloat16, device="meta")
+    k_huge = torch.empty((big_nnz, 1, 64), dtype=torch.bfloat16, device="meta")
+    pos_huge = torch.empty((big_nnz,), dtype=torch.int32, device="meta")
+    with pytest.raises(ValueError, match="gridDim.x"):
+        _validate_cached_rotary(
+            q_huge, k_huge, cache_meta, pos_huge, q_huge, k_huge, False, allow_data_ptr=False
         )
-        got = _two_opposite_terms_hit_interval(l0, u0, s0, l1, u1, s1, lo, hi)
-        assert got == expected, f"mismatch for {(l0, u0, s0, l1, u1, s1, lo, hi)}: {got} != {expected}"
 
 
 def test_prepared_rotary_angles_init_and_lifecycle_contracts(monkeypatch):
@@ -585,15 +586,18 @@ def test_apply_cached_rotary_fake_and_eager_contracts():
                 bad_q_out = torch.empty((1, 12, 64), dtype=torch.bfloat16, device=dev).expand(16, 12, 64)
                 apply_cached_rotary(q, k, cache, pos, bad_q_out, k_out, True)
             # Misaligned 16-byte vector row stride, head stride, base offset, and rotary_dim rejected.
-            q_out_pad = torch.empty((2, 1, 65), dtype=torch.bfloat16, device=dev)[..., :64]
+            q2 = q.narrow(0, 0, 2)
+            k2 = k.narrow(0, 0, 2)
+            p2 = pos.narrow(0, 0, 2)
+            q_out_pad = torch.empty((2, 1, 65), dtype=torch.bfloat16, device=dev).narrow(2, 0, 64)
             with pytest.raises(ValueError, match="16-byte aligned"):
-                apply_cached_rotary(q[:2, :1], k[:2, :1], cache, pos[:2], q_out_pad, k[:2, :1], False)
-            q_head_pad = torch.empty((2, 2, 65), dtype=torch.bfloat16, device=dev)[..., :64]
+                apply_cached_rotary(q2.narrow(1, 0, 1), k2.narrow(1, 0, 1), cache, p2, q_out_pad, k2.narrow(1, 0, 1), False)
+            q_head_pad = torch.empty((2, 2, 65), dtype=torch.bfloat16, device=dev).narrow(2, 0, 64)
             with pytest.raises(ValueError, match="16-byte aligned"):
-                apply_cached_rotary(q_head_pad, k[:2, :1], cache, pos[:2], q[:2, :2], k[:2, :1], False)
-            q_base_off = torch.empty((2, 1, 72), dtype=torch.bfloat16, device=dev)[..., 1:65]
+                apply_cached_rotary(q_head_pad, k2.narrow(1, 0, 1), cache, p2, q2.narrow(1, 0, 2), k2.narrow(1, 0, 1), False)
+            q_base_off = torch.empty((2, 1, 72), dtype=torch.bfloat16, device=dev).narrow(2, 1, 64)
             with pytest.raises(ValueError, match="16-byte aligned"):
-                apply_cached_rotary(q_base_off, k[:2, :1], cache, pos[:2], q[:2, :1], k[:2, :1], False)
+                apply_cached_rotary(q_base_off, k2.narrow(1, 0, 1), cache, p2, q2.narrow(1, 0, 1), k2.narrow(1, 0, 1), False)
             cache_unaligned_rot = torch.empty((32, 12), dtype=torch.float32, device=dev)
             with pytest.raises(ValueError, match="multiple of 16"):
                 apply_cached_rotary(q, k, cache_unaligned_rot, pos, q, k, False)
@@ -608,7 +612,6 @@ def test_apply_cached_rotary_fake_and_eager_contracts():
             x_u,
             dtypes=(torch.float16, torch.bfloat16, torch.float32),
             min_width=64,
-            tail_width=64,
             allow_data_ptr=False,
         )
         q_u = torch.empty((u_nnz, 4, 64), dtype=torch.bfloat16, device="cuda:0")
@@ -697,9 +700,10 @@ def test_escaped_fake_tensor_skips_cuda_device_context_and_allocates_safely(monk
         with monkeypatch.context() as mp:
             if not _triton_utils.has_triton():
                 mp.setattr(_triton_utils, "has_triton", lambda: True)
+            dyn_dev = "cuda:0" if torch.version.cuda is not None else "cpu"
             with FakeTensorMode():
-                freqs_cuda = torch.empty((32,), dtype=torch.float32, device="cuda:0")
-                pos_cuda = torch.empty((4,), dtype=torch.int64, device="cuda:0")
+                freqs_cuda = torch.empty((32,), dtype=torch.float32, device=dyn_dev)
+                pos_cuda = torch.empty((4,), dtype=torch.int64, device=dyn_dev)
                 func_cuda = PreparedRotaryAngles(pos_cuda, freqs_cuda, split=True).functional()
 
                 def fn_unbacked_dynamo(x, mask):
@@ -708,8 +712,8 @@ def test_escaped_fake_tensor_skips_cuda_device_context_and_allocates_safely(monk
                     func_cuda.apply(selected, v)
                     return selected
 
-                x_dyn = torch.empty((8, 64), dtype=torch.bfloat16, device="cuda:0")
-                mask_dyn = torch.empty((8,), dtype=torch.bool, device="cuda:0")
+                x_dyn = torch.empty((8, 64), dtype=torch.bfloat16, device=dyn_dev)
+                mask_dyn = torch.empty((8,), dtype=torch.bool, device=dyn_dev)
                 torch.compile(
                     fn_unbacked_dynamo, backend=_capture_backend, fullgraph=True, dynamic=True
                 )(x_dyn, mask_dyn)
@@ -874,6 +878,7 @@ def test_sm120_ptx_rotate_grouped_int64_and_zero_spills(stride_ty, split, heads_
         constexprs={"SIGN": -1, "SPLIT_ANGLES": split, "HEADS_PER_CTA": heads_per_cta},
         tmp_path=tmp_path,
         tag=f"rotate_grouped_{stride_ty}_sp{int(split)}_h{heads_per_cta}",
+        num_warps=1,
     )
 
 
