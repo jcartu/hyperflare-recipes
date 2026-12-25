@@ -73,10 +73,11 @@ def test_loop_gate_kernels_sm120_ptx_emit_evict_first_on_streaming_loads():
     assert not any("evict_first" in line and "st.global" in line for line in damp_lines)
 
 
-def test_loop_gate_kernels_sm120_ttir_int64_no_divisibility_and_zero_spills():
+def test_loop_gate_kernels_sm120_ttir_int64_specialization_and_zero_spills():
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("SM120 TTIR/PTX compilation check requires Triton JIT compiler")
 
+    import inspect
     import pathlib
     import re
     import shutil
@@ -84,6 +85,34 @@ def test_loop_gate_kernels_sm120_ttir_int64_no_divisibility_and_zero_spills():
     import tempfile
 
     import triton
+
+    beta_ptr_params = {
+        name
+        for name in inspect.signature(lg._loop_gate_beta_kernel.fn).parameters
+        if name.endswith("_ptr")
+    }
+    res_ptr_params = {
+        name
+        for name in inspect.signature(lg._loop_damp_residual_kernel.fn).parameters
+        if name.endswith("_ptr")
+    }
+    assert beta_ptr_params == {"cycle_input_ptr", "weight_ptr", "bias_ptr", "out_beta_ptr"}
+    assert res_ptr_params == {"cycle_input_ptr", "cycle_output_ptr", "beta_ptr", "out_ptr"}
+    assert set(lg._loop_gate_beta_kernel.do_not_specialize) >= {
+        "stride_in_row",
+        "stride_out_row",
+        "hidden_size",
+        "eps",
+    }
+    assert set(lg._loop_gate_beta_kernel.do_not_specialize_on_alignment) >= beta_ptr_params
+    assert set(lg._loop_damp_residual_kernel.do_not_specialize) >= {
+        "stride_in_row",
+        "stride_out_in_row",
+        "stride_beta_row",
+        "stride_dst_row",
+        "hidden_size",
+    }
+    assert set(lg._loop_damp_residual_kernel.do_not_specialize_on_alignment) >= res_ptr_params
 
     target = GPUTarget("cuda", 120, 32)
     compile_opts = {
@@ -144,7 +173,6 @@ def test_loop_gate_kernels_sm120_ttir_int64_no_divisibility_and_zero_spills():
                 )
                 ttir = compiled.asm["ttir"]
                 assert not re.findall(r"tt\.addptr\b[^\n]*i32", ttir), f"i32 tt.addptr in {fn.__name__}"
-                assert "tt.divisibility" not in ttir, f"tt.divisibility in {fn.__name__}"
                 with tempfile.TemporaryDirectory() as td:
                     ptx_path = pathlib.Path(td) / "kernel.ptx"
                     cubin_path = pathlib.Path(td) / "kernel.cubin"
@@ -305,6 +333,35 @@ def test_loop_gate_eps_hygiene_overlap_device_and_fake_contracts_cpu(monkeypatch
         w_other_mode = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0")
     with pytest.raises(ValueError, match="FakeTensorMode"):
         lg.compute_loop_gate_beta(x, w_other_mode, b, beta)
+    # Distinct escaped FakeTensor modes with out_beta=None / out=None must reject before CUDA allocation.
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg.compute_loop_gate_beta(x, w_other_mode, b)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg.compute_loop_gate_beta(x, w, b)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg.apply_loop_damp_residual(x, y, beta)
+
+    # Default FakeTensorMode(allow_non_fake_inputs=False) rejects mixing concrete and FakeTensor operands,
+    # whereas an active FakeTensorMode(allow_non_fake_inputs=True) permits one fake mode alongside concrete
+    # tensors while rejecting escaped FakeTensors outside their owning mode and two distinct FakeTensorModes.
+    concrete_t = torch.zeros((1, 256), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg._check_fake_modes("loop gate", x, concrete_t)
+    with FakeTensorMode(allow_non_fake_inputs=True) as allow_mode_a:
+        x_allow_a = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        lg._check_fake_modes("loop gate", x_allow_a, concrete_t)
+    # After exiting allow_mode_a, mixing escaped FakeTensor with a concrete tensor must be rejected.
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg._check_fake_modes("loop gate", x_allow_a, concrete_t)
+    with FakeTensorMode(allow_non_fake_inputs=True) as allow_mode_b:
+        assert allow_mode_b is not allow_mode_a
+        x_allow_b = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            lg._check_fake_modes("loop gate", x_allow_a, x_allow_b)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            lg._check_fake_modes("loop gate", x_allow_a, x_allow_b, concrete_t)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            lg._check_fake_modes("loop gate", x_allow_a, concrete_t)
 
     # 5. Multi-GPU _launch_device_context scopes cuda:1 when available.
     seen_devices: list[torch.device] = []
@@ -320,3 +377,115 @@ def test_loop_gate_eps_hygiene_overlap_device_and_fake_contracts_cpu(monkeypatch
     with lg._launch_device_context(torch.device("cuda", 1)):
         pass
     assert seen_devices == [torch.device("cuda", 1)]
+
+    # 6. Public wrappers execute full operand, eps, and aliasing validation once per call via the real custom-op boundary.
+    counts = {"beta_in": 0, "eps": 0, "res_in": 0, "res_alias": 0}
+    orig_beta_in = lg._validate_gate_beta_inputs
+    orig_eps = lg._validate_eps
+    orig_res_in = lg._validate_damp_residual_inputs
+    orig_res_alias = lg._validate_damp_residual_aliasing
+
+    def _count_beta_in(*args, **kwargs):
+        counts["beta_in"] += 1
+        return orig_beta_in(*args, **kwargs)
+
+    def _count_eps(*args, **kwargs):
+        counts["eps"] += 1
+        return orig_eps(*args, **kwargs)
+
+    def _count_res_in(*args, **kwargs):
+        counts["res_in"] += 1
+        return orig_res_in(*args, **kwargs)
+
+    def _count_res_alias(*args, **kwargs):
+        counts["res_alias"] += 1
+        return orig_res_alias(*args, **kwargs)
+
+    monkeypatch.setattr(lg, "_validate_gate_beta_inputs", _count_beta_in)
+    monkeypatch.setattr(lg, "_validate_eps", _count_eps)
+    monkeypatch.setattr(lg, "_validate_damp_residual_inputs", _count_res_in)
+    monkeypatch.setattr(lg, "_validate_damp_residual_aliasing", _count_res_alias)
+
+    with FakeTensorMode():
+        fx = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        fy = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        fw = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0")
+        fb = torch.empty((1,), dtype=torch.bfloat16, device="cuda:0")
+        fbeta = torch.empty((4, 1), dtype=torch.float32, device="cuda:0")
+        fout = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        fgate = lg.PreparedLoopDampGate(fw, fb, beta_dtype=torch.float32, warmup=False)
+
+        counts = {k: 0 for k in counts}
+        fgate.compute_beta(fx)
+        assert counts["beta_in"] == 1 and counts["eps"] == 1
+
+        counts = {k: 0 for k in counts}
+        fgate.compute_beta(fx, out_beta=fbeta)
+        assert counts["beta_in"] == 1 and counts["eps"] == 1
+
+        counts = {k: 0 for k in counts}
+        lg.compute_loop_gate_beta(fx, fw, fb)
+        assert counts["beta_in"] == 1 and counts["eps"] == 1
+
+        counts = {k: 0 for k in counts}
+        lg.compute_loop_gate_beta(fx, fw, fb, eps=1e-6)
+        assert counts["beta_in"] == 1 and counts["eps"] == 1
+
+        counts = {k: 0 for k in counts}
+        lg.compute_loop_gate_beta(fx, fw, fb, fbeta, eps=1e-6)
+        assert counts["beta_in"] == 1 and counts["eps"] == 1
+
+        counts = {k: 0 for k in counts}
+        fgate.apply_residual(fx, fy, fbeta)
+        assert counts["res_in"] == 1 and counts["res_alias"] == 1
+
+        counts = {k: 0 for k in counts}
+        fgate.apply_residual(fx, fy, fbeta, out=fout)
+        assert counts["res_in"] == 1 and counts["res_alias"] == 1
+
+        counts = {k: 0 for k in counts}
+        lg.apply_loop_damp_residual(fx, fy, fbeta, out=fout)
+        assert counts["res_in"] == 1 and counts["res_alias"] == 1
+
+        # Mismatched shapes, lazy neg views, and invalid eps must reject before torch.empty allocates.
+        huge_x = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0").expand(1 << 24, 256)
+        small_y = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0")
+        small_beta = torch.empty((1, 1), dtype=torch.float32, device="cuda:0")
+        huge_beta = torch.empty((1, 1), dtype=torch.float32, device="cuda:0").expand(1 << 24, 1)
+        neg_huge_y = torch._neg_view(huge_x)
+        neg_w = torch._neg_view(fw)
+        orig_empty = torch.empty
+        alloc_calls: list[tuple] = []
+
+        def _forbid_empty(*args, **kwargs):
+            alloc_calls.append(args)
+            return orig_empty(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", _forbid_empty)
+        with pytest.raises(ValueError, match="cycle_output"):
+            lg.apply_loop_damp_residual(huge_x, small_y, small_beta)
+        with pytest.raises(ValueError, match="cycle_output"):
+            fgate.apply_residual(huge_x, small_y, small_beta)
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            lg.apply_loop_damp_residual(huge_x, neg_huge_y, huge_beta)
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            fgate.apply_residual(huge_x, neg_huge_y, huge_beta)
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            lg.compute_loop_gate_beta(huge_x, neg_w, fb)
+        for bad_eps in (0.0, float("nan"), float("inf"), 1e-50, 1e39):
+            with pytest.raises(ValueError, match="eps"):
+                lg.compute_loop_gate_beta(huge_x, fw, fb, eps=bad_eps)
+        orig_gate_eps = fgate.eps
+        orig_gate_beta_dtype = fgate.beta_dtype
+        try:
+            fgate.eps = 0.0
+            with pytest.raises(ValueError, match="eps"):
+                fgate.compute_beta(huge_x)
+            fgate.eps = orig_gate_eps
+            fgate.beta_dtype = torch.float64
+            with pytest.raises(ValueError, match="beta_dtype"):
+                fgate.compute_beta(huge_x)
+        finally:
+            fgate.eps = orig_gate_eps
+            fgate.beta_dtype = orig_gate_beta_dtype
+        assert alloc_calls == []

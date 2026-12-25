@@ -472,8 +472,6 @@ def test_loop_gate_aliasing_self_overlap_direct_custom_ops_and_compile_cuda():
     beta = torch.full((tokens, 1), 0.35, dtype=torch.float32, device=device)
 
     # 1. compute_loop_gate_beta rejects out_beta overlapping cycle_input, weight, or bias (including mixed dtype).
-    mixed_beta_alias = buf[:tokens].view(torch.float32)[:, :1].contiguous()
-    assert mixed_beta_alias.data_ptr() != buf.data_ptr()
     # Direct view onto first row of buf as FP32 [1, 1]: shares exact storage with buf[0, :2].
     beta_in_alias = buf[0:1, :2].view(torch.float32).view(1, 1)
     with pytest.raises(ValueError, match="overlap cycle_input"):
@@ -672,9 +670,145 @@ def test_loop_gate_aliasing_self_overlap_direct_custom_ops_and_compile_cuda():
             compiled_beta_fn(x_ok[:1], w[:, :1])
         assert torch.equal(w.view(torch.uint8), w_snap.view(torch.uint8))
 
-    # Standalone make_fx(tracing_mode="fake") emits the runtime guard even when concrete FakeTensor
-    # metadata is inspectable, rejecting DLPack destination aliases without mutating protected weights.
+    # Standalone make_fx(tracing_mode="fake", _allow_non_fake_inputs=True) and ignition compile_forward
+    # support mixing concrete weights/buffers with fake arguments across PreparedLoopDampGate.compute_beta,
+    # bound output buffers, and zero-arg closures, while default FakeTensorMode(allow_non_fake_inputs=False)
+    # and escaped permissive FakeTensors outside their owning mode continue to reject mixed fake/concrete operands.
+    from ignition.preparation.compilation import compile_forward
+    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.proxy_tensor import make_fx
+
+    x_one = x_ok[:1].contiguous()
+    y_one = y_ok[:1].contiguous()
+    beta_one = beta[:1].contiguous()
+
+    with FakeTensorMode(allow_non_fake_inputs=False):
+        fake_x = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            gate.compute_beta(fake_x)
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        escaped_x = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        gate.compute_beta(escaped_x)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        compute_loop_gate_beta(escaped_x, w, b)
+
+    # Eager mutations through PreparedLoopDampGate preserve PyTorch autograd version tracking
+    # when a non-grad destination buffer was saved for backward.
+    with torch.enable_grad():
+        dst_saved = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device)
+        p_res = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device, requires_grad=True)
+        loss_res = (p_res * dst_saved).sum()
+        v_dst_before = dst_saved._version
+        gate.apply_residual(x_one, y_one, beta_one, out=dst_saved)
+        assert dst_saved._version > v_dst_before
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_res.backward()
+
+        beta_saved = torch.randn((1, 1), dtype=torch.float32, device=device)
+        p_beta = torch.randn((1, 1), dtype=torch.float32, device=device, requires_grad=True)
+        loss_beta = (p_beta * beta_saved).sum()
+        v_beta_before = beta_saved._version
+        gate.compute_beta(x_one, out_beta=beta_saved)
+        assert beta_saved._version > v_beta_before
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_beta.backward()
+
+        # Identical-storage aliases created via set_() have independent version counters; both
+        # cycle_output and cycle_input in-place alias paths must increment the caller's out version.
+        y_set_base = y_one.clone()
+        dst_set_out = torch.empty(0, device=device, dtype=torch.bfloat16).set_(y_set_base)
+        p_set_out = torch.randn_like(dst_set_out, requires_grad=True)
+        loss_set_out = (p_set_out * dst_set_out).sum()
+        v_set_out = dst_set_out._version
+        gate.apply_residual(x_one, y_set_base, beta_one, out=dst_set_out)
+        assert dst_set_out._version > v_set_out
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_out.backward()
+
+        x_set_base = x_one.clone()
+        dst_set_in = torch.empty(0, device=device, dtype=torch.bfloat16).set_(x_set_base)
+        p_set_in = torch.randn_like(dst_set_in, requires_grad=True)
+        loss_set_in = (p_set_in * dst_set_in).sum()
+        v_set_in = dst_set_in._version
+        apply_loop_damp_residual(x_set_base, y_one, beta_one, out=dst_set_in)
+        assert dst_set_in._version > v_set_in
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_in.backward()
+
+        y_set_inplace = y_one.clone()
+        dst_set_inplace = torch.empty(0, device=device, dtype=torch.bfloat16).set_(y_set_inplace)
+        p_set_inplace = torch.randn_like(dst_set_inplace, requires_grad=True)
+        loss_set_inplace = (p_set_inplace * dst_set_inplace).sum()
+        v_set_inplace = dst_set_inplace._version
+        gate.apply_residual(x_one, y_set_inplace, beta_one, out=dst_set_inplace, inplace=True)
+        assert dst_set_inplace._version > v_set_inplace
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_inplace.backward()
+
+    # Post-construction eps mutation on PreparedLoopDampGate is still rejected at launch.
+    gate_bad_eps = PreparedLoopDampGate(w, b, beta_dtype=torch.float32, warmup=False)
+    gate_bad_eps.eps = 0.0
+    with pytest.raises(ValueError, match="eps"):
+        gate_bad_eps.compute_beta(x_one)
+
+    def fx_prepared_beta(a):
+        return gate.compute_beta(a)
+
+    traced_beta_fx = make_fx(fx_prepared_beta, tracing_mode="fake", _allow_non_fake_inputs=True)(x_one)
+    assert torch.equal(traced_beta_fx(x_one), gate.compute_beta(x_one))
+
+    bound_beta = torch.empty((1, 1), dtype=torch.float32, device=device)
+    bound_out = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    bound_gate = PreparedLoopDampGate(
+        w, b, beta_dtype=torch.float32, out_beta=bound_beta, out=bound_out, warmup=False
+    )
+
+    def fx_bound_gate(a, c):
+        bt = bound_gate.compute_beta(a)
+        return bound_gate.apply_residual(a, c, bt)
+
+    traced_bound_fx = make_fx(fx_bound_gate, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x_one, y_one
+    )
+    expected_beta = gate.compute_beta(x_one)
+    expected_bound = apply_loop_damp_residual(x_one, y_one, expected_beta)
+    assert torch.equal(traced_bound_fx(x_one, y_one), expected_bound)
+
+    def fx_zero_arg_functional():
+        bt = compute_loop_gate_beta(x_one, w, b)
+        return apply_loop_damp_residual(x_one, y_one, bt)
+
+    traced_zero_arg_fx = make_fx(
+        fx_zero_arg_functional, tracing_mode="fake", _allow_non_fake_inputs=True
+    )()
+    assert torch.equal(traced_zero_arg_fx(), expected_bound)
+
+    # ignition compile_forward (ForwardTracer) compiles both functional and bound PreparedLoopDampGate closures.
+    cf_readback = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+
+    def cf_functional_gate():
+        bt = gate.compute_beta(x_one)
+        cf_readback.copy_(gate.apply_residual(x_one, y_one, bt))
+
+    compiled_cf_func = compile_forward(cf_functional_gate)
+    cf_readback.zero_()
+    compiled_cf_func()
+    assert torch.equal(cf_readback, expected_bound)
+
+    def cf_bound_gate():
+        bt = bound_gate.compute_beta(x_one)
+        cf_readback.copy_(bound_gate.apply_residual(x_one, y_one, bt))
+
+    compiled_cf_bound = compile_forward(cf_bound_gate)
+    bound_beta.fill_(float("nan"))
+    bound_out.fill_(float("nan"))
+    cf_readback.zero_()
+    compiled_cf_bound()
+    assert torch.equal(bound_beta, expected_beta)
+    assert torch.equal(bound_out, expected_bound)
+    assert torch.equal(cf_readback, expected_bound)
 
     def fx_prepared_residual(a, c, bt, dst):
         return gate.apply_residual(a, c, bt, out=dst)

@@ -13,9 +13,10 @@ import struct
 import torch
 import triton
 import triton.language as tl
-from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
@@ -23,6 +24,8 @@ from ignition.preparation.triton import warmup_triton
 
 # PyTorch F.rms_norm accumulates BF16 inputs in FP32 and defaults eps to finfo(float32).eps.
 DEFAULT_LOOP_GATE_EPS: float = float(torch.finfo(torch.float32).eps)
+_MIN_POS_F32: float = float(struct.unpack("f", struct.pack("I", 1))[0])
+_MAX_F32: float = float(torch.finfo(torch.float32).max)
 
 _BLOCK_D: int = 1024
 _MAX_TOKENS: int = (1 << 31) - 1
@@ -233,19 +236,82 @@ def _can_inspect_storage(*tensors: torch.Tensor, in_fake_kernel: bool = False) -
     return get_proxy_mode() is None
 
 
-def _check_fake_modes(context: str, *tensors: torch.Tensor) -> None:
+def _active_fake_mode() -> FakeTensorMode | None:
+    for mode in reversed(_get_current_dispatch_mode_stack()):
+        if isinstance(mode, FakeTensorMode):
+            return mode
+    return None
+
+
+def _check_fake_modes_for_allocation(context: str, source: torch.Tensor) -> None:
     if torch.compiler.is_compiling():
         return
-    modes = []
+    raw = _unwrap_tensor(source)
+    active_mode = _active_fake_mode()
+    if _is_fake_tensor(raw):
+        source_mode = getattr(raw, "fake_mode", None)
+        if active_mode is not source_mode:
+            raise ValueError(f"{context} operands must share the same FakeTensorMode")
+    elif active_mode is not None and not getattr(active_mode, "allow_non_fake_inputs", False):
+        raise ValueError(f"{context} operands must share the same FakeTensorMode")
+
+
+def _check_fake_modes(context: str, *tensors: object) -> None:
+    if torch.compiler.is_compiling():
+        return
+    fake_modes = set()
+    has_concrete = False
     for tensor in tensors:
+        if not isinstance(tensor, torch.Tensor):
+            continue
         raw = _unwrap_tensor(tensor)
         if _is_fake_tensor(raw):
-            modes.append(getattr(raw, "fake_mode", None))
+            fake_modes.add(getattr(raw, "fake_mode", None))
         else:
-            modes.append(None)
-    first = modes[0]
-    if any(mode is not first for mode in modes[1:]):
+            has_concrete = True
+    if not fake_modes:
+        return
+    if len(fake_modes) > 1:
         raise ValueError(f"{context} operands must share the same FakeTensorMode")
+    if has_concrete:
+        fake_mode = next(iter(fake_modes))
+        active_mode = _active_fake_mode()
+        if active_mode is not fake_mode or not getattr(fake_mode, "allow_non_fake_inputs", False):
+            raise ValueError(f"{context} operands must share the same FakeTensorMode")
+
+
+def _has_valid_2d_overlap_layout(tensor: object) -> bool:
+    if not isinstance(tensor, torch.Tensor):
+        return False
+    raw = _unwrap_tensor(tensor)
+    if raw.layout != torch.strided or raw.is_nested:
+        return False
+    if not torch.compiler.is_compiling() and (raw.is_neg() or raw.is_conj()):
+        return False
+    return raw.ndim == 2 and raw.stride(1) == 1 and raw.stride(0) >= 0
+
+
+def _is_eager_identical_view(dst: object, src: object) -> bool:
+    if not (isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor)):
+        return False
+    d_raw = _unwrap_tensor(dst)
+    s_raw = _unwrap_tensor(src)
+    if (
+        d_raw.layout != torch.strided
+        or d_raw.is_nested
+        or s_raw.layout != torch.strided
+        or s_raw.is_nested
+        or d_raw.is_neg()
+        or d_raw.is_conj()
+        or s_raw.is_neg()
+        or s_raw.is_conj()
+    ):
+        return False
+    if dst is src:
+        return True
+    if torch.is_grad_enabled() and dst.requires_grad:
+        return False
+    return _can_inspect_storage(dst, src) and _identical_view(dst, src)
 
 
 def _check_tensor_hygiene(
@@ -272,15 +338,6 @@ def _check_tensor_hygiene(
                 f"{context} {name} data pointer must be {raw.element_size()}-byte aligned"
             )
     return tensor
-
-
-def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
-    raw = _unwrap_tensor(tensor)
-    start = raw.data_ptr()
-    if raw.numel() == 0:
-        return start, start
-    extent = 1 + sum((size - 1) * stride for size, stride in zip(raw.shape, raw.stride()))
-    return start, start + extent * raw.element_size()
 
 
 def _row_byte_layout(
@@ -473,6 +530,18 @@ def _validate_eps(eps: float | None) -> float:
     return value
 
 
+def _resolve_eps_for_dispatch(eps: float | None) -> float:
+    if eps is None:
+        return DEFAULT_LOOP_GATE_EPS
+    if (
+        isinstance(eps, (int, float))
+        and not isinstance(eps, bool)
+        and _MIN_POS_F32 <= eps <= _MAX_F32
+    ):
+        return float(eps)
+    return _validate_eps(eps)
+
+
 def _validate_grid_limits(tokens: int, hidden_size: int, context: str) -> None:
     if tokens < 0 or tokens > _MAX_TOKENS:
         raise ValueError(f"{context} tokens must be in [0, {_MAX_TOKENS}], got {tokens}")
@@ -496,6 +565,87 @@ def _validate_writable_2d_rows(
             f"{context} writable {name} rows cannot self-overlap "
             f"(stride(0)={tensor.stride(0)} < hidden_size={hidden_size})"
         )
+
+
+def _validate_2d_bf16_cycle_input(
+    cycle_input: object,
+    context: str,
+    *,
+    allow_fake: bool = True,
+) -> tuple[int, int]:
+    tensor = _check_tensor_hygiene(cycle_input, "cycle_input", context, allow_fake=allow_fake)
+    if (
+        tensor.ndim != 2
+        or tensor.dtype != torch.bfloat16
+        or tensor.stride(1) != 1
+        or tensor.stride(0) < 0
+    ):
+        raise ValueError(
+            f"{context} cycle_input must be a 2D BF16 tensor [tokens, hidden_size] with unit inner stride"
+        )
+    tokens, hidden_size = int(tensor.shape[0]), int(tensor.shape[1])
+    _validate_grid_limits(tokens, hidden_size, context)
+    if tensor.device.type != "cuda":
+        raise ValueError(f"{context} requires CUDA tensors, got {tensor.device}")
+    return tokens, hidden_size
+
+
+def _check_beta_allocation_compat(
+    cycle_input: torch.Tensor,
+    weight: object,
+    bias: object,
+    hidden_size: int,
+) -> None:
+    _check_tensor_hygiene(weight, "weight", "loop gate", allow_fake=True)
+    _check_tensor_hygiene(bias, "bias", "loop gate", allow_fake=True)
+    if (
+        weight.shape not in ((1, hidden_size), (hidden_size,))
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+    ):
+        raise ValueError(
+            f"loop gate weight must be contiguous BF16 [1, {hidden_size}] or [{hidden_size}], "
+            f"got {tuple(weight.shape)} {weight.dtype}"
+        )
+    if bias.shape != (1,) or bias.dtype != torch.bfloat16 or not bias.is_contiguous():
+        raise ValueError(
+            f"loop gate bias must be contiguous BF16 [1], got {tuple(bias.shape)} {bias.dtype}"
+        )
+    if not (cycle_input.device == weight.device == bias.device):
+        raise ValueError("loop gate operands must reside on the same CUDA device")
+
+
+def _check_residual_allocation_compat(
+    cycle_input: torch.Tensor,
+    cycle_output: object,
+    beta: object,
+    tokens: int,
+    hidden_size: int,
+) -> None:
+    _check_tensor_hygiene(cycle_output, "cycle_output", "loop damp residual", allow_fake=True)
+    _check_tensor_hygiene(beta, "beta", "loop damp residual", allow_fake=True)
+    if (
+        cycle_output.shape != (tokens, hidden_size)
+        or cycle_output.dtype != torch.bfloat16
+        or cycle_output.stride(1) != 1
+        or cycle_output.stride(0) < 0
+    ):
+        raise ValueError(
+            f"loop damp residual cycle_output must be BF16 [{tokens}, {hidden_size}] with unit inner stride, "
+            f"got {tuple(cycle_output.shape)} {cycle_output.dtype}"
+        )
+    if (
+        beta.shape not in ((tokens, 1), (tokens,))
+        or beta.dtype not in (torch.float32, torch.bfloat16)
+        or not beta.is_contiguous()
+        or beta.stride(0) < 0
+    ):
+        raise ValueError(
+            f"loop damp residual beta must be contiguous FP32 or BF16 [{tokens}, 1] or [{tokens}], "
+            f"got {tuple(beta.shape)} {beta.dtype}"
+        )
+    if not (cycle_input.device == cycle_output.device == beta.device):
+        raise ValueError("loop damp residual operands must reside on the same CUDA device")
 
 
 def _validate_gate_beta_inputs(
@@ -1035,13 +1185,16 @@ def compute_loop_gate_beta(
     Writes into ``out_beta`` when provided (FP32 or BF16, shape ``[tokens, 1]``)
     or allocates a contiguous ``[tokens, 1]`` tensor of ``beta_dtype``.
     """
-    resolved_eps = _validate_eps(eps)
+    resolved_eps = _resolve_eps_for_dispatch(eps)
     if out_beta is None:
         if beta_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(f"loop gate beta_dtype must be float32 or bfloat16, got {beta_dtype}")
-        tokens, _ = _validate_gate_beta_inputs(cycle_input, weight, bias, allow_fake=True)
+        tokens, hidden_size = _validate_2d_bf16_cycle_input(cycle_input, "loop gate", allow_fake=True)
+        _check_beta_allocation_compat(cycle_input, weight, bias, hidden_size)
+        _check_fake_modes("loop gate", cycle_input, weight, bias)
+        _check_fake_modes_for_allocation("loop gate", cycle_input)
         out_beta = torch.empty((tokens, 1), dtype=beta_dtype, device=cycle_input.device)
-    _validate_gate_beta_operands(cycle_input, weight, bias, out_beta, allow_fake=True)
+    _check_fake_modes("loop gate", cycle_input, weight, bias, out_beta)
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         _loop_gate_beta_op(cycle_input, weight, bias, out_beta, resolved_eps)
     else:
@@ -1060,29 +1213,41 @@ def apply_loop_damp_residual(
     Supports ``out`` aliasing ``cycle_output`` (or ``cycle_input``) identically for
     in-place updates, or allocates a contiguous BF16 output when ``out`` is ``None``.
     """
-    if out is None:
-        tokens, hidden_size = _validate_damp_residual_inputs(
-            cycle_input, cycle_output, beta, allow_fake=True
+    fresh_out = out is None
+    if fresh_out:
+        tokens, hidden_size = _validate_2d_bf16_cycle_input(
+            cycle_input, "loop damp residual", allow_fake=True
         )
+        _check_residual_allocation_compat(cycle_input, cycle_output, beta, tokens, hidden_size)
+        _check_fake_modes("loop damp residual", cycle_input, cycle_output, beta)
+        _check_fake_modes_for_allocation("loop damp residual", cycle_input)
         out = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=cycle_input.device)
-    _validate_damp_residual_operands(cycle_input, cycle_output, beta, out, allow_fake=True)
-    matches_output, matches_input = _validate_damp_residual_aliasing(
-        cycle_input, cycle_output, beta, out
-    )
+    _check_fake_modes("loop damp residual", cycle_input, cycle_output, beta, out)
     traced = torch.compiler.is_compiling() or get_proxy_mode() is not None
-    use_inplace_output = (out is cycle_output) if traced else matches_output
-    use_inplace_input = (out is cycle_input) if traced else matches_input
+    if fresh_out:
+        use_inplace_output = False
+        use_inplace_input = False
+    elif traced:
+        use_inplace_output = out is cycle_output
+        use_inplace_input = out is cycle_input
+    else:
+        use_inplace_output = _is_eager_identical_view(out, cycle_output)
+        use_inplace_input = _is_eager_identical_view(out, cycle_input)
     if use_inplace_output:
         if traced:
             _loop_damp_residual_inplace_op(cycle_input, cycle_output, beta)
         else:
             _loop_damp_residual_inplace_impl_op(cycle_input, cycle_output, beta)
+            if out is not cycle_output and not _is_fake_tensor(out):
+                torch.autograd.graph.increment_version(out)
         return out
     if use_inplace_input:
         if traced:
             _loop_damp_residual_inplace_input_op(cycle_input, cycle_output, beta)
         else:
             _loop_damp_residual_inplace_input_impl_op(cycle_input, cycle_output, beta)
+            if out is not cycle_input and not _is_fake_tensor(out):
+                torch.autograd.graph.increment_version(out)
         return out
 
     if traced:
@@ -1263,8 +1428,9 @@ class PreparedLoopDampGate:
         out_beta: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute per-token ``beta`` for the cycle entry hidden state."""
-        tokens, hidden_size = _validate_gate_beta_inputs(
-            cycle_input, self.weight, self.bias, allow_fake=True
+        resolved_eps = _resolve_eps_for_dispatch(self.eps)
+        tokens, hidden_size = _validate_2d_bf16_cycle_input(
+            cycle_input, "loop gate", allow_fake=True
         )
         if hidden_size != self.hidden_size:
             raise ValueError(
@@ -1286,14 +1452,21 @@ class PreparedLoopDampGate:
                     f"do not match cycle_input rows ({tokens})"
                 )
             dst = self.out_beta
-        return compute_loop_gate_beta(
-            cycle_input,
-            self.weight,
-            self.bias,
-            dst,
-            eps=self.eps,
-            beta_dtype=self.beta_dtype,
-        )
+        else:
+            if self.beta_dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(
+                    f"loop gate beta_dtype must be float32 or bfloat16, got {self.beta_dtype}"
+                )
+            _check_beta_allocation_compat(cycle_input, self.weight, self.bias, hidden_size)
+            _check_fake_modes("loop gate", cycle_input, self.weight, self.bias)
+            _check_fake_modes_for_allocation("loop gate", cycle_input)
+            dst = torch.empty((tokens, 1), dtype=self.beta_dtype, device=cycle_input.device)
+        _check_fake_modes("loop gate", cycle_input, self.weight, self.bias, dst)
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            _loop_gate_beta_op(cycle_input, self.weight, self.bias, dst, resolved_eps)
+        else:
+            _loop_gate_beta_impl_op(cycle_input, self.weight, self.bias, dst, resolved_eps)
+        return dst
 
     def apply_residual(
         self,
@@ -1309,8 +1482,8 @@ class PreparedLoopDampGate:
             raise TypeError(
                 f"PreparedLoopDampGate inplace must be a bool, got {type(inplace).__name__}"
             )
-        _, hidden_size = _validate_damp_residual_inputs(
-            cycle_input, cycle_output, beta, allow_fake=True
+        tokens, hidden_size = _validate_2d_bf16_cycle_input(
+            cycle_input, "loop damp residual", allow_fake=True
         )
         if cycle_input.device != self.weight.device:
             raise ValueError(
@@ -1322,49 +1495,55 @@ class PreparedLoopDampGate:
                 f"PreparedLoopDampGate hidden_size ({hidden_size}) "
                 f"does not match prepared hidden_size ({self.hidden_size})"
             )
+        if not isinstance(beta, torch.Tensor):
+            raise TypeError(
+                f"loop damp residual beta must be a torch.Tensor, got {type(beta).__name__}"
+            )
         if beta.dtype != self.beta_dtype:
             raise ValueError(
                 f"PreparedLoopDampGate beta dtype ({beta.dtype}) "
                 f"does not match prepared beta_dtype ({self.beta_dtype})"
             )
         traced = torch.compiler.is_compiling() or get_proxy_mode() is not None
+        extra_version_target: torch.Tensor | None = None
         if inplace:
             if out is not None:
                 _check_tensor_hygiene(out, "out", "PreparedLoopDampGate", allow_fake=True)
                 same_target = out is cycle_output or (
-                    not traced
-                    and _can_inspect_storage(out, cycle_output)
-                    and _identical_view(out, cycle_output)
+                    not traced and _is_eager_identical_view(out, cycle_output)
                 )
                 if not same_target:
                     raise ValueError(
                         "PreparedLoopDampGate apply_residual(inplace=True) cannot take a distinct out tensor"
                     )
+                if out is not cycle_output:
+                    extra_version_target = out
             dst = cycle_output
+            fresh_dst = False
         elif out is not None:
             dst = out
+            fresh_dst = False
         elif self.out is not None:
-            if self.out.shape != cycle_output.shape:
+            if isinstance(cycle_output, torch.Tensor) and self.out.shape != cycle_output.shape:
                 raise ValueError(
                     f"PreparedLoopDampGate prepared out shape {tuple(self.out.shape)} "
                     f"does not match cycle_output shape {tuple(cycle_output.shape)}"
                 )
             dst = self.out
+            fresh_dst = False
         else:
-            dst = None
-
-        if dst is None:
-            tokens = int(cycle_input.shape[0])
+            _check_residual_allocation_compat(cycle_input, cycle_output, beta, tokens, hidden_size)
+            _check_fake_modes("loop damp residual", cycle_input, cycle_output, beta)
+            _check_fake_modes_for_allocation("loop damp residual", cycle_input)
             dst = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=cycle_input.device)
+            fresh_dst = True
 
-        _validate_damp_residual_operands(cycle_input, cycle_output, beta, dst, allow_fake=True)
-        matches_output, matches_input = _validate_damp_residual_aliasing(
-            cycle_input, cycle_output, beta, dst
-        )
-        if _can_inspect_storage(dst, self.weight) and _spans_overlap(dst, self.weight):
-            raise ValueError("PreparedLoopDampGate out cannot overlap weight")
-        if _can_inspect_storage(dst, self.bias) and _spans_overlap(dst, self.bias):
-            raise ValueError("PreparedLoopDampGate out cannot overlap bias")
+        _check_fake_modes("loop damp residual", cycle_input, cycle_output, beta, dst)
+        if not fresh_dst and not traced and _has_valid_2d_overlap_layout(dst):
+            if _can_inspect_storage(dst, self.weight) and _spans_overlap(dst, self.weight):
+                raise ValueError("PreparedLoopDampGate out cannot overlap weight")
+            if _can_inspect_storage(dst, self.bias) and _spans_overlap(dst, self.bias):
+                raise ValueError("PreparedLoopDampGate out cannot overlap bias")
 
         guard_token = None
         if traced:
@@ -1372,13 +1551,28 @@ class PreparedLoopDampGate:
                 cycle_input, cycle_output, beta, dst, self.weight, self.bias
             )
 
-        use_inplace_output = (dst is cycle_output) if traced else matches_output
-        use_inplace_input = (dst is cycle_input) if traced else matches_input
+        if fresh_dst:
+            use_inplace_output = False
+            use_inplace_input = False
+        elif traced:
+            use_inplace_output = dst is cycle_output
+            use_inplace_input = dst is cycle_input
+        else:
+            use_inplace_output = _is_eager_identical_view(dst, cycle_output)
+            use_inplace_input = _is_eager_identical_view(dst, cycle_input)
+
         if use_inplace_output:
             _loop_damp_residual_inplace_impl_op(cycle_input, cycle_output, beta, guard_token)
+            if not traced:
+                if dst is not cycle_output and not _is_fake_tensor(dst):
+                    torch.autograd.graph.increment_version(dst)
+                if extra_version_target is not None and not _is_fake_tensor(extra_version_target):
+                    torch.autograd.graph.increment_version(extra_version_target)
             return dst
         if use_inplace_input:
             _loop_damp_residual_inplace_input_impl_op(cycle_input, cycle_output, beta, guard_token)
+            if not traced and dst is not cycle_input and not _is_fake_tensor(dst):
+                torch.autograd.graph.increment_version(dst)
             return dst
 
         _loop_damp_residual_impl_op(cycle_input, cycle_output, beta, dst, guard_token)
