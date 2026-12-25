@@ -78,7 +78,8 @@ def test_commit_gated_cuda_parity_and_ptx(rows, lengths, extent, width, dtype):
 
     compiled = _commit[(rows, min(extent, total), triton.cdiv(width, 256))](
         values, scores, out_v, out_s, starts, begins, counts, state_rows,
-        out_v.stride(0), values.stride(0), width, extent, 256,
+        total, rows, out_v.shape[0], out_v.stride(0), out_v.stride(1), out_s.stride(0), out_s.stride(1),
+        values.stride(0), scores.stride(0), width, extent, 256,
     )
     torch.cuda.synchronize()
     assert compiled.n_spills == 0
