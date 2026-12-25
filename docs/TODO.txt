@@ -951,13 +951,14 @@
     A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
     exported-core serving and SM120/SM103 CUDA runs pass.
 
-[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Source` in
-    `hyperflare_recipes/components/probability_mask.py:_mask_probabilities`
-    through Layer-3 `ignition export` and live `flare run CORE` speculative
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Source`,
+    widened 64-bit Triton indexing, and multi-GPU (`cuda:1` TP) `bind_device`
+    rebinding in `hyperflare_recipes/components/probability_mask.py` through
+    Layer-3 `ignition export` and live `flare run CORE` speculative
     verification serving, and verify
     `tests/components/test_probability_mask_cuda.py` plus interleaved cold-DRAM
-    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
-    exported-core serving and SM120/SM103 CUDA runs pass.
+    A/B/B/A latency on discrete multi-GPU SM120 and SM103 hardware. Close once
+    exported-core serving and multi-GPU SM120/SM103 CUDA runs pass.
 
 [ ] Qualify `eviction_policy="evict_first"` streaming reads of single-reader
     staging/peer buffers in `hyperflare_recipes/components/interleaved_history.py`

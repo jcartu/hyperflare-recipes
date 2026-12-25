@@ -7,9 +7,7 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import itertools
-import sys
 import threading
 import weakref
 
@@ -23,551 +21,36 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+try:
+    from cuda.bindings import driver as _CUDA_DRIVER
+except Exception:
+    _CUDA_DRIVER = None
+
 _MASK_BLOCK = 4096
 _MAX_GRID_X = (1 << 31) - 1
 _MAX_GRID_Y = 65535
 _MIN_LIMIT_OFFSET = -(1 << 31)
 _MAX_LIMIT_OFFSET = (1 << 31) - 1
-_STAGE_TOKEN_COUNTER = itertools.count(1)
-_STAGED_SPANS: dict[
-    int, tuple[weakref.ref, tuple[tuple[int, int, int], tuple[int, int] | None], int, tuple[int, int] | None]
-] = {}
-_STAGED_TRANSIENT_SPANS: dict[int, tuple[tuple[int, int, int], tuple[int, int] | None]] = {}
-_TRANSIENT_PROVENANCE: dict[
+
+_VALIDATE_EXECUTE = 0
+_VALIDATE_STAGE_SNAPSHOT = 1
+_VALIDATE_STAGE_WORKSPACE = 2
+_VALIDATE_EXECUTE_STAGED = 3
+_VALIDATE_MARK_STAGED = 4
+_VALIDATE_REVOKE_STAGED = 5
+
+_STAGE_HANDLE_COUNTER = itertools.count(1)
+_STAGED_LOCK = threading.RLock()
+_OWNER_REFS: dict[int, weakref.ref] = {}
+_STAGED_BY_OWNER: dict[
     int,
     tuple[
+        torch.device,
         tuple[tuple[int, int, int], tuple[int, int] | None],
-        weakref.ref,
-        tuple[tuple[int, int, int], tuple[int, int] | None],
-        tuple[tuple[int, int, int], tuple[int, int] | None],
-        tuple[tuple[int, int, int], tuple[int, int] | None],
-        int,
-        tuple[tuple[tuple[int, int, int], tuple[int, int] | None], ...],
-        tuple[int, int, object] | None,
+        tuple[str, tuple[int, int] | None],
     ],
 ] = {}
-_PENDING_STAGED_SPANS: dict[
-    int,
-    tuple[
-        weakref.ref,
-        tuple[tuple[int, int, int], tuple[int, int] | None],
-        tuple[tuple[tuple[int, int, int], tuple[int, int] | None], ...],
-    ],
-] = {}
-_PENDING_DEST_PROVENANCE: dict[
-    tuple[int, int],
-    tuple[
-        weakref.ref,
-        tuple[tuple[int, int, int], tuple[int, int] | None],
-        tuple[tuple[tuple[int, int, int], tuple[int, int] | None], ...],
-    ],
-] = {}
-_REGISTRY_LOCK = threading.RLock()
 _STAGED_FINALIZERS: dict[int, weakref.finalize] = {}
-_STAGED_TRANSIENT_FINALIZERS: dict[int, weakref.finalize] = {}
-_PROVENANCE_FINALIZERS: dict[int, weakref.finalize] = {}
-
-
-def _transient_writeback_span(post_tensor: torch.Tensor, orig_storage, orig_span):
-    inner, _ = _unwrap_tensor(post_tensor)
-    post_off = inner.storage_offset() * inner.element_size()
-    post_nbytes = inner.untyped_storage().nbytes()
-    (os, olo, _ohi), oa = orig_span
-    wb_lo = max(0, olo - post_off)
-    wb_hi = min(orig_storage.nbytes(), wb_lo + post_nbytes)
-    if wb_hi <= wb_lo:
-        return orig_span
-    if oa is not None:
-        base_addr = oa[0] - olo
-        wb_addr = (base_addr + wb_lo, base_addr + wb_hi)
-    else:
-        wb_addr = None
-    return (os, wb_lo, wb_hi), wb_addr
-
-
-def _enclosing_exec_frame_key() -> tuple[int, int, object] | None:
-    try:
-        frame = sys._getframe(1)
-    except ValueError:
-        return None
-    this_file = __file__.replace("\\", "/")
-    while frame is not None:
-        filename = frame.f_code.co_filename.replace("\\", "/")
-        name = frame.f_code.co_name
-        if (
-            filename != this_file
-            and name != "__torch_dispatch__"
-            and "/torch/_library/" not in filename
-            and "/torch/_ops.py" not in filename
-            and "/torch/_higher_order_ops/" not in filename
-            and "/torch/_dynamo/eval_frame.py" not in filename
-            and "/torch/_compile.py" not in filename
-        ):
-            return (threading.get_ident(), id(frame), frame.f_code)
-        frame = frame.f_back
-    return None
-
-
-def _is_exec_frame_active(frame_key: tuple[int, int, object] | None) -> bool:
-    if frame_key is None:
-        return True
-    tid, frame_id, code_obj = frame_key
-    frame = sys._current_frames().get(tid)
-    while frame is not None:
-        if id(frame) == frame_id and frame.f_code is code_obj:
-            return True
-        frame = frame.f_back
-    return False
-
-
-def _prune_stale_transient_provenance() -> None:
-    with _REGISTRY_LOCK:
-        if not _TRANSIENT_PROVENANCE:
-            return
-        stale_keys = [
-            key
-            for key, prov in list(_TRANSIENT_PROVENANCE.items())
-            if prov[1]() is None or not _is_exec_frame_active(prov[7])
-        ]
-        for key in stale_keys:
-            _TRANSIENT_PROVENANCE.pop(key, None)
-            pfin = _PROVENANCE_FINALIZERS.pop(key, None)
-            if pfin is not None and pfin.alive:
-                pfin.detach()
-
-
-def _merge_dirty_spans(spans) -> tuple:
-    by_storage: dict[int, list[tuple[int, int, int | None]]] = {}
-    for (s, lo, hi), a in spans:
-        if lo >= hi:
-            continue
-        base_addr = None if a is None else a[0] - lo
-        by_storage.setdefault(s, []).append((lo, hi, base_addr))
-    merged = []
-    for s, intervals in by_storage.items():
-        intervals.sort()
-        cur_lo, cur_hi, cur_base = intervals[0]
-        for lo, hi, base_addr in intervals[1:]:
-            if lo <= cur_hi and base_addr == cur_base:
-                cur_hi = max(cur_hi, hi)
-            else:
-                addr_span = None if cur_base is None else (cur_base + cur_lo, cur_base + cur_hi)
-                merged.append(((s, cur_lo, cur_hi), addr_span))
-                cur_lo, cur_hi, cur_base = lo, hi, base_addr
-        addr_span = None if cur_base is None else (cur_base + cur_lo, cur_base + cur_hi)
-        merged.append(((s, cur_lo, cur_hi), addr_span))
-    return tuple(merged)
-
-
-def _resolve_transient_spans(span) -> list:
-    spans = [span]
-    (s, lo, hi), a = span
-    if lo >= hi:
-        return spans
-    span_len = hi - lo
-    with _REGISTRY_LOCK:
-        _prune_stale_transient_provenance()
-        entries = list(_TRANSIENT_PROVENANCE.values())
-    for trans_span, orig_ref, orig_span, _, _, _, _, _ in entries:
-        (ts, tlo, _thi), ta = trans_span
-        (os, olo, ohi), oa = orig_span
-        if s == ts:
-            orig_storage = orig_ref()
-            delta = lo - tlo
-            orig_lo = olo + delta
-            max_bytes = ohi if orig_storage is None else orig_storage.nbytes()
-            if orig_lo >= 0 and orig_lo + span_len <= max_bytes:
-                mapped_storage = (os, orig_lo, orig_lo + span_len)
-                mapped_addr = None if oa is None else (oa[0] + delta, oa[0] + delta + span_len)
-                spans.append((mapped_storage, mapped_addr))
-        elif _spans_overlap(trans_span, span):
-            if a is not None and ta is not None:
-                rel_lo = max(0, a[0] - ta[0])
-                rel_hi = min(ohi - olo, a[1] - ta[0])
-            else:
-                rel_lo, rel_hi = 0, ohi - olo
-            if rel_lo < rel_hi:
-                mapped_storage = (os, olo + rel_lo, olo + rel_hi)
-                mapped_addr = None if oa is None else (oa[0] + rel_lo, oa[0] + rel_hi)
-                spans.append((mapped_storage, mapped_addr))
-    return spans
-
-
-def _resolve_original_storage_and_span(tensor: torch.Tensor, span):
-    inner, _ = _unwrap_tensor(tensor)
-    cdata = inner.untyped_storage()._cdata
-    with _REGISTRY_LOCK:
-        _prune_stale_transient_provenance()
-        prov = _TRANSIENT_PROVENANCE.get(cdata)
-    if prov is not None:
-        orig_storage = prov[1]()
-        if orig_storage is not None:
-            (_ts, tlo, _thi), _ta = prov[0]
-            (os, olo, _ohi), oa = prov[2]
-            (_s, lo, hi), _a = span
-            span_len = hi - lo
-            delta = lo - tlo
-            orig_lo = olo + delta
-            if orig_lo >= 0 and orig_lo + span_len <= orig_storage.nbytes():
-                mapped_storage = (os, orig_lo, orig_lo + span_len)
-                mapped_addr = None if oa is None else (oa[0] + delta, oa[0] + delta + span_len)
-                return orig_storage, (mapped_storage, mapped_addr), prov[6]
-    return inner.untyped_storage(), span, ()
-
-
-def _check_no_uncommitted_transient_alias(tensor: torch.Tensor, span, *, for_write: bool = False) -> None:
-    if span[1] is None:
-        return
-    inner, _ = _unwrap_tensor(tensor)
-    cdata = inner.untyped_storage()._cdata
-    with _REGISTRY_LOCK:
-        _prune_stale_transient_provenance()
-        if not _TRANSIENT_PROVENANCE:
-            return
-        my_entry = _TRANSIENT_PROVENANCE.get(cdata)
-        items = list(_TRANSIENT_PROVENANCE.items())
-    my_seq = -1 if my_entry is None else my_entry[5]
-    my_orig_cdata = cdata if my_entry is None else my_entry[2][0][0]
-    resolved = _resolve_transient_spans(span)
-    for other_cdata, (
-        _trans_span,
-        _,
-        orig_span,
-        other_wb_span,
-        other_post_full_span,
-        other_seq,
-        dirty_spans,
-        _,
-    ) in items:
-        if other_cdata == cdata:
-            continue
-        if orig_span[0][0] == my_orig_cdata and other_seq <= my_seq:
-            continue
-        if any(_spans_overlap(ds, rs) for ds in dirty_spans for rs in resolved) and not _spans_overlap(
-            other_post_full_span, span
-        ):
-            raise RuntimeError("probability mask operand aliases uncommitted functionalized snapshot storage")
-        if for_write and orig_span[0][0] != my_orig_cdata and any(_spans_overlap(other_wb_span, rs) for rs in resolved):
-            raise RuntimeError("probability mask operand aliases uncommitted functionalized snapshot storage")
-
-
-def _register_transient_provenance(
-    post_tensor: torch.Tensor,
-    orig_storage,
-    orig_span,
-    inherited_dirty_spans: tuple = (),
-) -> None:
-    inner, _ = _unwrap_tensor(post_tensor)
-    if inner.is_meta or is_fake(inner):
-        return
-    post_span = _tensor_byte_span(post_tensor, allow_data_ptr=True)
-    if post_span == orig_span:
-        return
-    post_storage = inner.untyped_storage()
-    post_cdata = post_storage._cdata
-    owner_frame_key = _enclosing_exec_frame_key()
-    my_wb_span = _transient_writeback_span(post_tensor, orig_storage, orig_span)
-    post_nbytes = post_storage.nbytes()
-    post_start = post_storage.data_ptr()
-    post_full_span = ((post_cdata, 0, post_nbytes), (post_start, post_start + post_nbytes))
-    with _REGISTRY_LOCK:
-        _prune_stale_transient_provenance()
-        for other_cdata, prov in list(_TRANSIENT_PROVENANCE.items()):
-            if other_cdata == post_cdata or prov[2][0][0] == orig_storage._cdata:
-                continue
-            if any(_spans_overlap(my_wb_span, ds) for ds in prov[6]):
-                raise RuntimeError("probability mask operand aliases uncommitted functionalized snapshot storage")
-        dirty_inputs = [orig_span, *inherited_dirty_spans]
-        existing = _TRANSIENT_PROVENANCE.get(post_cdata)
-        if existing is not None and existing[2][0][0] == orig_storage._cdata:
-            dirty_inputs.extend(existing[6])
-        dirty_spans = _merge_dirty_spans(dirty_inputs)
-        old_pfin = _PROVENANCE_FINALIZERS.pop(post_cdata, None)
-        if old_pfin is not None and old_pfin.alive:
-            old_pfin.detach()
-        _TRANSIENT_PROVENANCE[post_cdata] = (
-            post_span,
-            weakref.ref(orig_storage),
-            orig_span,
-            my_wb_span,
-            post_full_span,
-            next(_STAGE_TOKEN_COUNTER),
-            dirty_spans,
-            owner_frame_key,
-        )
-        pfin_ref: list[weakref.finalize | None] = [None]
-
-        def _cleanup_prov(key: int = post_cdata, expected: list[weakref.finalize | None] = pfin_ref) -> None:
-            with _REGISTRY_LOCK:
-                if _PROVENANCE_FINALIZERS.get(key) is expected[0]:
-                    _PROVENANCE_FINALIZERS.pop(key, None)
-                    _TRANSIENT_PROVENANCE.pop(key, None)
-
-        pfin = weakref.finalize(post_storage, _cleanup_prov)
-        pfin_ref[0] = pfin
-        _PROVENANCE_FINALIZERS[post_cdata] = pfin
-
-
-def _save_pending_dest_provenance(mask_token: int, destination: torch.Tensor, dst_span) -> None:
-    if mask_token <= 0:
-        return
-    inner, _ = _unwrap_tensor(destination)
-    if inner.is_meta or is_fake(inner):
-        return
-    orig_storage, orig_span, inherited_dirty = _resolve_original_storage_and_span(destination, dst_span)
-    key = (threading.get_ident(), mask_token)
-    ref_box: list[weakref.ref | None] = [None]
-
-    def _drop(_ref, k: tuple[int, int] = key, expected: list[weakref.ref | None] = ref_box) -> None:
-        with _REGISTRY_LOCK:
-            cur = _PENDING_DEST_PROVENANCE.get(k)
-            if cur is not None and cur[0] is expected[0]:
-                _PENDING_DEST_PROVENANCE.pop(k, None)
-
-    with _REGISTRY_LOCK:
-        sref = weakref.ref(orig_storage, _drop)
-        ref_box[0] = sref
-        _PENDING_DEST_PROVENANCE[key] = (sref, orig_span, inherited_dirty)
-_CU_STREAM_CAPTURE_INFO = None
-_CU_STREAM_CAPTURE_INFO_LOADED = False
-
-
-def _load_cu_stream_capture_info():
-    global _CU_STREAM_CAPTURE_INFO, _CU_STREAM_CAPTURE_INFO_LOADED
-    if _CU_STREAM_CAPTURE_INFO_LOADED:
-        return _CU_STREAM_CAPTURE_INFO
-    _CU_STREAM_CAPTURE_INFO_LOADED = True
-    try:
-        libcuda = ctypes.CDLL("libcuda.so.1")
-        fn = getattr(libcuda, "cuStreamGetCaptureInfo_v2", None)
-        if fn is not None:
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_uint64),
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-            ]
-            fn.restype = ctypes.c_int
-            _CU_STREAM_CAPTURE_INFO = fn
-    except OSError:
-        _CU_STREAM_CAPTURE_INFO = None
-    return _CU_STREAM_CAPTURE_INFO
-
-
-def _stream_capture_id(tensor: torch.Tensor) -> tuple[int, int] | None:
-    inner, _ = _unwrap_tensor(tensor)
-    if not inner.is_cuda or inner.is_meta or is_fake(inner):
-        return None
-    device = inner.device
-    with torch.cuda.device(device):
-        if not torch.cuda.is_current_stream_capturing():
-            return None
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
-        fn = _load_cu_stream_capture_info()
-        if fn is not None:
-            status = ctypes.c_int(0)
-            cid = ctypes.c_uint64(0)
-            rc = fn(ctypes.c_void_p(stream_ptr), ctypes.byref(status), ctypes.byref(cid), None, None, None)
-            if rc == 0 and status.value != 0 and cid.value != 0:
-                return (dev_idx, int(cid.value))
-        return (dev_idx, -next(_STAGE_TOKEN_COUNTER))
-
-
-def _reset_staged_marker(marker: torch.Tensor | None) -> None:
-    if (
-        isinstance(marker, torch.Tensor)
-        and not marker.is_meta
-        and not is_fake(marker)
-        and not marker.is_inference()
-        and not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-    ):
-        marker.zero_()
-
-
-def _evict_staged_token(stage_token: int) -> None:
-    with _REGISTRY_LOCK:
-        _STAGED_SPANS.pop(stage_token, None)
-        _STAGED_TRANSIENT_SPANS.pop(stage_token, None)
-        _PENDING_STAGED_SPANS.pop(stage_token, None)
-        for key in [k for k in list(_PENDING_DEST_PROVENANCE) if k[1] == stage_token]:
-            _PENDING_DEST_PROVENANCE.pop(key, None)
-        fin = _STAGED_FINALIZERS.pop(stage_token, None)
-        if fin is not None and fin.alive:
-            fin.detach()
-        tfin = _STAGED_TRANSIENT_FINALIZERS.pop(stage_token, None)
-        if tfin is not None and tfin.alive:
-            tfin.detach()
-
-
-def _invalidate_overlapping_staged(span, *, exclude_token: int | None = None) -> None:
-    if span[1] is None:
-        return
-    with _REGISTRY_LOCK:
-        overlapping = [
-            tok
-            for tok, (_, rec_span, _, _) in list(_STAGED_SPANS.items())
-            if tok != exclude_token and _spans_overlap(rec_span, span)
-        ]
-        overlapping.extend(
-            tok
-            for tok, trans_span in list(_STAGED_TRANSIENT_SPANS.items())
-            if tok != exclude_token and _spans_overlap(trans_span, span)
-        )
-        overlapping.extend(
-            tok
-            for tok, (_, pend_span, _) in list(_PENDING_STAGED_SPANS.items())
-            if tok != exclude_token and _spans_overlap(pend_span, span)
-        )
-        for tok in set(overlapping):
-            _evict_staged_token(tok)
-
-
-def _clear_staged_span(
-    stage_token: int | None,
-    snapshot: torch.Tensor | None = None,
-    *,
-    invalidate_overlapping: bool = False,
-) -> None:
-    if stage_token is not None:
-        _evict_staged_token(stage_token)
-    if invalidate_overlapping and isinstance(snapshot, torch.Tensor):
-        inner, _ = _unwrap_tensor(snapshot)
-        if not inner.is_meta and not is_fake(inner):
-            try:
-                snap_span = _tensor_byte_span(snapshot, allow_data_ptr=True)
-            except ValueError:
-                return
-            _invalidate_overlapping_staged(snap_span)
-
-
-def _record_staged_span_for_storage(
-    stage_token: int,
-    storage,
-    snap_span,
-    expected_gen: int,
-    *,
-    capture_id: tuple[int, int] | None = None,
-) -> None:
-    with _REGISTRY_LOCK:
-        _invalidate_overlapping_staged(snap_span, exclude_token=stage_token)
-        old_fin = _STAGED_FINALIZERS.pop(stage_token, None)
-        if old_fin is not None and old_fin.alive:
-            old_fin.detach()
-        old_tfin = _STAGED_TRANSIENT_FINALIZERS.pop(stage_token, None)
-        if old_tfin is not None and old_tfin.alive:
-            old_tfin.detach()
-        _STAGED_TRANSIENT_SPANS.pop(stage_token, None)
-        _PENDING_STAGED_SPANS.pop(stage_token, None)
-        _STAGED_SPANS[stage_token] = (weakref.ref(storage), snap_span, expected_gen, capture_id)
-        fin_ref: list[weakref.finalize | None] = [None]
-
-        def _cleanup(tok: int = stage_token, expected: list[weakref.finalize | None] = fin_ref) -> None:
-            with _REGISTRY_LOCK:
-                if _STAGED_FINALIZERS.get(tok) is expected[0]:
-                    _STAGED_FINALIZERS.pop(tok, None)
-                    _STAGED_SPANS.pop(tok, None)
-                    _STAGED_TRANSIENT_SPANS.pop(tok, None)
-                    _PENDING_STAGED_SPANS.pop(tok, None)
-                    tfin = _STAGED_TRANSIENT_FINALIZERS.pop(tok, None)
-                    if tfin is not None and tfin.alive:
-                        tfin.detach()
-
-        fin = weakref.finalize(storage, _cleanup)
-        fin_ref[0] = fin
-        _STAGED_FINALIZERS[stage_token] = fin
-
-
-def _set_pending_staged_span(stage_token: int, storage, snap_span, inherited_dirty: tuple = ()) -> None:
-    ref_box: list[weakref.ref | None] = [None]
-
-    def _drop_pending(_ref, tok: int = stage_token, expected: list[weakref.ref | None] = ref_box) -> None:
-        with _REGISTRY_LOCK:
-            cur = _PENDING_STAGED_SPANS.get(tok)
-            if cur is not None and cur[0] is expected[0]:
-                _PENDING_STAGED_SPANS.pop(tok, None)
-
-    with _REGISTRY_LOCK:
-        sref = weakref.ref(storage, _drop_pending)
-        ref_box[0] = sref
-        _PENDING_STAGED_SPANS[stage_token] = (sref, snap_span, inherited_dirty)
-
-
-def _begin_staged_span(stage_token: int, snapshot: torch.Tensor, snap_span) -> None:
-    inner, _ = _unwrap_tensor(snapshot)
-    if inner.is_meta or is_fake(inner):
-        return
-    orig_storage, orig_span, inherited_dirty = _resolve_original_storage_and_span(snapshot, snap_span)
-    with _REGISTRY_LOCK:
-        _evict_staged_token(stage_token)
-        _invalidate_overlapping_staged(orig_span)
-        if orig_span != snap_span:
-            _invalidate_overlapping_staged(snap_span)
-        _set_pending_staged_span(stage_token, orig_storage, orig_span, inherited_dirty)
-
-
-def _commit_staged_span(
-    stage_token: int,
-    snapshot: torch.Tensor,
-    staged_marker: torch.Tensor | None,
-    *,
-    fail_on_missing_pending: bool = False,
-    fallback_span=None,
-) -> None:
-    expected_gen = 0
-    if staged_marker is not None:
-        marker_inner, _ = _unwrap_tensor(staged_marker)
-        if not marker_inner.is_meta and not is_fake(marker_inner):
-            expected_gen = int(marker_inner.item())
-    capture_id = _stream_capture_id(snapshot)
-    inner, _ = _unwrap_tensor(snapshot)
-    is_real = not inner.is_meta and not is_fake(inner)
-    post_span = _tensor_byte_span(snapshot, allow_data_ptr=True) if is_real else None
-    post_storage = inner.untyped_storage() if is_real else None
-    with _REGISTRY_LOCK:
-        pending = _PENDING_STAGED_SPANS.pop(stage_token, None)
-        if pending is None:
-            if fail_on_missing_pending:
-                if fallback_span is not None:
-                    _invalidate_overlapping_staged(fallback_span)
-                if post_span is not None and post_span != fallback_span:
-                    _invalidate_overlapping_staged(post_span)
-                _evict_staged_token(stage_token)
-                _reset_staged_marker(staged_marker)
-                raise RuntimeError("overlapping probability mask snapshot was concurrently modified during stage()")
-            return
-        storage_ref, snap_span, inherited_dirty = pending
-        storage = storage_ref()
-        if storage is None:
-            return
-        _record_staged_span_for_storage(
-            stage_token,
-            storage,
-            snap_span,
-            expected_gen,
-            capture_id=capture_id,
-        )
-        if is_real and post_span != snap_span:
-            try:
-                _register_transient_provenance(snapshot, storage, snap_span, inherited_dirty)
-            except Exception:
-                _evict_staged_token(stage_token)
-                raise
-            tfin_ref: list[weakref.finalize | None] = [None]
-
-            def _cleanup_transient(tok: int = stage_token, expected: list[weakref.finalize | None] = tfin_ref) -> None:
-                with _REGISTRY_LOCK:
-                    if _STAGED_TRANSIENT_FINALIZERS.get(tok) is expected[0]:
-                        _STAGED_TRANSIENT_FINALIZERS.pop(tok, None)
-                        _STAGED_TRANSIENT_SPANS.pop(tok, None)
-
-            _STAGED_TRANSIENT_SPANS[stage_token] = post_span
-            tfin = weakref.finalize(post_storage, _cleanup_transient)
-            tfin_ref[0] = tfin
-            _STAGED_TRANSIENT_FINALIZERS[stage_token] = tfin
 
 
 @triton.jit
@@ -667,6 +150,10 @@ def _mask_probabilities_inplace(
     tl.store(Buffer + offset, (token == 0).to(tl.float32), inside)
 
 
+def _is_traced() -> bool:
+    return torch.compiler.is_compiling() or get_proxy_mode() is not None
+
+
 def _unwrap_tensor(value: torch.Tensor) -> tuple[torch.Tensor, bool]:
     inner = value
     wrapped = False
@@ -754,46 +241,258 @@ def _spans_overlap(first, second) -> bool:
     return False
 
 
-def _validate_runtime_storage(
-    source: torch.Tensor,
-    destination: torch.Tensor,
-    valid: torch.Tensor,
+def _launch_device_context(*values: torch.Tensor):
+    if not values or not values[0].is_cuda or _is_traced():
+        return contextlib.nullcontext()
+    unwrapped = tuple(_unwrap_tensor(value)[0] for value in values)
+    if detect_fake_mode(unwrapped) is not None or any(is_fake(value) for value in unwrapped):
+        return contextlib.nullcontext()
+    return torch.cuda.device(values[0].device)
+
+
+def _current_stage_state(tensor: torch.Tensor) -> tuple[str, tuple[int, int] | None] | None:
+    """Return a tagged staging token distinguishing eager execution from an active CUDA graph capture."""
+    inner, _ = _unwrap_tensor(tensor)
+    if not inner.is_cuda or inner.is_meta or is_fake(inner):
+        return ("eager", None)
+    device = inner.device
+    with torch.cuda.device(device):
+        if not torch.cuda.is_current_stream_capturing():
+            return ("eager", None)
+        if _CUDA_DRIVER is None:
+            return None
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+        try:
+            info = _CUDA_DRIVER.cuStreamGetCaptureInfo(stream_ptr)
+        except Exception:
+            return None
+        err, status, capture_id = info[0], info[1], info[2]
+        if (
+            err == _CUDA_DRIVER.CUresult.CUDA_SUCCESS
+            and status == _CUDA_DRIVER.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+            and int(capture_id) != 0
+        ):
+            return ("capture", (dev_idx, int(capture_id)))
+        return None
+
+
+def _spans_same_region(first, second) -> bool:
+    s0, a0 = first
+    s1, a1 = second
+    if a0 is not None and a1 is not None:
+        return a0 == a1
+    return s0 == s1
+
+
+def _evict_owner_locked(owner_handle: int) -> None:
+    _STAGED_BY_OWNER.pop(owner_handle, None)
+    fin = _STAGED_FINALIZERS.pop(owner_handle, None)
+    if fin is not None and fin.alive:
+        fin.detach()
+
+
+def _evict_owner(owner_handle: int) -> None:
+    if owner_handle <= 0:
+        return
+    with _STAGED_LOCK:
+        _evict_owner_locked(owner_handle)
+
+
+def _retire_owner(owner_handle: int) -> None:
+    if owner_handle <= 0:
+        return
+    with _STAGED_LOCK:
+        _evict_owner_locked(owner_handle)
+        _OWNER_REFS.pop(owner_handle, None)
+
+
+def _owner_state_invalid(owner: PreparedProbabilityMask, rec_device: torch.device, rec_span) -> bool:
+    """Return True if a staged owner's live tensors no longer match its recorded snapshot or contract."""
+    if owner._released or owner.snapshot is None or owner.source is None or owner.destination is None:
+        return True
+    try:
+        if owner.prepared:
+            if type(owner.limit_offset) is not int or owner.limit_offset != owner._prepared_limit_offset:
+                return True
+            owner._check_bound_identities()
+        snap_inner, _ = _unwrap_tensor(owner.snapshot)
+        if snap_inner.is_meta or is_fake(snap_inner):
+            return False
+        if snap_inner.device != rec_device:
+            return True
+        snap_span = _tensor_byte_span(owner.snapshot, allow_data_ptr=True)
+        if not _spans_same_region(snap_span, rec_span):
+            return True
+        # Validate the full execution contract (including destination-vs-control and
+        # destination-vs-snapshot overlap) via the shared operand validator so live
+        # revocation cannot drift from runtime execution validation.
+        _validate_mask_operands(
+            owner.snapshot,
+            owner.destination,
+            owner.valid,
+            owner.limits,
+            owner.dummy,
+            limit_offset=owner.limit_offset,
+            expected_shape=owner._shape,
+            expected_limited=owner._limited,
+            expected_limits_dtype=owner._limits_dtype,
+            expected_device_type=owner._device_type,
+            require_source_disjoint=True,
+        )
+        device = owner.source.device
+        if device != snap_inner.device:
+            return True
+        src_inner = _check_runtime_tensor_hygiene(owner.source)
+        if src_inner.dtype != torch.float32 or tuple(src_inner.shape) != owner._shape:
+            return True
+        src_span = _tensor_byte_span(owner.source, allow_data_ptr=True)
+        if _spans_overlap(src_span, snap_span):
+            return True
+        controls = (owner.valid, owner.dummy) if owner.limits is None else (owner.valid, owner.limits, owner.dummy)
+        for other in controls:
+            if _spans_overlap(snap_span, _tensor_byte_span(other, allow_data_ptr=True)):
+                return True
+        for output in owner._stage_conflict_outputs():
+            if output.numel() == 0 or output.device != device:
+                continue
+            if _spans_overlap(snap_span, _tensor_byte_span(output, allow_data_ptr=True)):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _evict_invalid_staged_owners() -> None:
+    with _STAGED_LOCK:
+        for owner_handle, (rec_device, rec_span, _state) in list(_STAGED_BY_OWNER.items()):
+            owner_ref = _OWNER_REFS.get(owner_handle)
+            owner = owner_ref() if owner_ref is not None else None
+            if owner is None or _owner_state_invalid(owner, rec_device, rec_span):
+                _evict_owner_locked(owner_handle)
+
+
+def _evict_owner_from_handle(stage_handle) -> None:
+    if type(stage_handle) is int:
+        _evict_owner(stage_handle)
+        return
+    node = getattr(stage_handle, "node", None)
+    if node is not None and getattr(node, "has_hint", lambda: False)():
+        try:
+            _evict_owner(int(node.hint))
+            return
+        except Exception:
+            pass
+    # Unbacked SymInt (e.g. aot_forward u0): inspect each staged owner's live tensors
+    # in CPython and evict ONLY owners whose live snapshot/operands violate their contract,
+    # leaving unrelated healthy owners authorized without specializing u0.
+    _evict_invalid_staged_owners()
+
+
+def _invalidate_overlapping_staged_locked(device: torch.device, span) -> None:
+    if span[0][1] >= span[0][2]:
+        return
+    overlapping = [
+        owner_handle
+        for owner_handle, (rec_device, rec_span, _state) in list(_STAGED_BY_OWNER.items())
+        if rec_device == device and _spans_overlap(rec_span, span)
+    ]
+    for owner_handle in overlapping:
+        _evict_owner_locked(owner_handle)
+
+
+def _record_staged_snapshot(owner_handle: int, snapshot: torch.Tensor) -> None:
+    inner, _ = _unwrap_tensor(snapshot)
+    if inner.is_meta or is_fake(inner) or owner_handle <= 0:
+        return
+    state = _current_stage_state(snapshot)
+    if state is None:
+        _evict_owner(owner_handle)
+        return
+    device = inner.device
+    post_span = _tensor_byte_span(snapshot, allow_data_ptr=True)
+    finalizer_storage = inner.untyped_storage()
+    rec_span = post_span
+    with _STAGED_LOCK:
+        _evict_owner_locked(owner_handle)
+        # Authorize ONLY the actually written region (post_span). If functionalization copied
+        # into a distinct transient buffer whose write-back is deferred, do NOT pre-authorize
+        # the original snapshot region before write-back commits. When StorageBackend wraps the
+        # live snapshot at the exact same address range, anchor the finalizer to the owner's
+        # snapshot storage so rebinding the compiled forward to another rank preserves it.
+        owner_ref = _OWNER_REFS.get(owner_handle)
+        owner = owner_ref() if owner_ref is not None else None
+        if owner is not None and owner.snapshot is not None:
+            owner_snap_inner, _ = _unwrap_tensor(owner.snapshot)
+            if not owner_snap_inner.is_meta and not is_fake(owner_snap_inner) and owner_snap_inner.device == device:
+                owner_snap_span = _tensor_byte_span(owner.snapshot, allow_data_ptr=True)
+                if _spans_same_region(owner_snap_span, post_span):
+                    finalizer_storage = owner_snap_inner.untyped_storage()
+                    rec_span = owner_snap_span
+        _invalidate_overlapping_staged_locked(device, rec_span)
+        _STAGED_BY_OWNER[owner_handle] = (device, rec_span, state)
+        fin_box: list[weakref.finalize | None] = [None]
+
+        def _cleanup_owner(key: int = owner_handle, expected: list[weakref.finalize | None] = fin_box) -> None:
+            with _STAGED_LOCK:
+                if _STAGED_FINALIZERS.get(key) is expected[0]:
+                    _evict_owner_locked(key)
+
+        fin = weakref.finalize(finalizer_storage, _cleanup_owner)
+        fin_box[0] = fin
+        _STAGED_FINALIZERS[owner_handle] = fin
+
+
+def _is_snapshot_staged(owner_handle: int, snapshot: torch.Tensor) -> bool:
+    inner, _ = _unwrap_tensor(snapshot)
+    if inner.is_meta or is_fake(inner):
+        return True
+    if owner_handle <= 0:
+        return False
+    state = _current_stage_state(snapshot)
+    if state is None:
+        return False
+    device = inner.device
+    cur_span = _tensor_byte_span(snapshot, allow_data_ptr=True)
+    with _STAGED_LOCK:
+        entry = _STAGED_BY_OWNER.get(owner_handle)
+        if entry is None:
+            return False
+        rec_device, rec_span, recorded_state = entry
+        return rec_device == device and recorded_state == state and _spans_same_region(cur_span, rec_span)
+
+
+def _check_runtime_tensor_hygiene(value: torch.Tensor) -> torch.Tensor:
+    if value.layout != torch.strided or value.is_nested:
+        raise ValueError("probability mask operands must be strided non-nested tensors")
+    if value.is_neg() or value.is_conj():
+        raise ValueError("probability mask operands must not be lazy negated or conjugated views")
+    inner, _ = _unwrap_tensor(value)
+    if inner.is_neg() or inner.is_conj():
+        raise ValueError("probability mask operands must not be lazy negated or conjugated views")
+    if not inner.is_contiguous():
+        raise ValueError("probability mask operands must be contiguous")
+    return inner
+
+
+def _validate_control_operands(
+    valid: torch.Tensor | None,
     limits: torch.Tensor | None,
-    dummy: torch.Tensor,
-    outputs: list[torch.Tensor],
+    dummy: torch.Tensor | None,
+    *,
+    device: torch.device,
     batch: int,
-    columns: int,
     vocab: int,
     limited: bool,
     limits_dtype_bits: int,
-    device_type: str,
-    device_index: int,
-    require_staged: bool = False,
-    stage_token: int = 0,
-    staged_marker: torch.Tensor | None = None,
-) -> None:
-    expected_shape = (batch, columns, vocab)
-    expected_device = torch.device(device_type) if device_index < 0 else torch.device(device_type, device_index)
-    operands = (source, destination, valid, dummy) if limits is None else (source, destination, valid, limits, dummy)
-    device = source.device
-    if device != expected_device:
-        raise ValueError(f"probability mask operands must reside on {expected_device}, got {device}")
-    if any(value.device != device for value in operands):
+) -> tuple[torch.Tensor, ...]:
+    if valid is None or dummy is None:
+        raise ValueError("probability mask valid and dummy operands are required")
+    controls: tuple[torch.Tensor, ...] = (valid, dummy) if limits is None else (valid, limits, dummy)
+    if any(value.device != device for value in controls):
         raise ValueError("probability mask operands must share one device")
-    for value in operands:
-        if value.layout != torch.strided or value.is_nested:
-            raise ValueError("probability mask operands must be strided non-nested tensors")
-        if value.is_neg() or value.is_conj():
-            raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-        inner, _ = _unwrap_tensor(value)
-        if inner.is_neg() or inner.is_conj():
-            raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-        if not inner.is_contiguous():
-            raise ValueError("probability mask operands must be contiguous")
-    if source.dtype != torch.float32 or tuple(source.shape) != expected_shape:
-        raise ValueError(f"probability mask source must have shape {expected_shape}, got {tuple(source.shape)}")
-    if destination.dtype != torch.float32 or tuple(destination.shape) != expected_shape:
-        raise ValueError(f"probability mask destination must be contiguous float32 with shape {expected_shape}")
+    for value in controls:
+        _check_runtime_tensor_hygiene(value)
     if valid.dtype != torch.bool or tuple(valid.shape) != (batch,):
         raise ValueError(f"probability mask valid must be contiguous bool with shape ({batch},)")
     if dummy.dtype != torch.float32 or tuple(dummy.shape) != (vocab,):
@@ -807,200 +506,12 @@ def _validate_runtime_storage(
                 f"probability mask limits dtype {limits.dtype} and shape {tuple(limits.shape)} "
                 f"must match prepared {expected_limits_dtype} with shape ({batch},)"
             )
-    src_span = _tensor_byte_span(source, allow_data_ptr=True)
-    dst_span = _tensor_byte_span(destination, allow_data_ptr=True)
-    src_spans = _resolve_transient_spans(src_span)
-    dst_spans = _resolve_transient_spans(dst_span)
-    read_others = (source, valid, dummy) if limits is None else (source, valid, limits, dummy)
-    for other in read_others:
-        other_raw = src_span if other is source else _tensor_byte_span(other, allow_data_ptr=True)
-        other_spans = src_spans if other is source else _resolve_transient_spans(other_raw)
-        if any(_spans_overlap(ds, os) for ds in dst_spans for os in other_spans):
-            raise ValueError("probability mask destination must not overlap read operands")
-        _check_no_uncommitted_transient_alias(other, other_raw)
-    _check_no_uncommitted_transient_alias(destination, dst_span, for_write=True)
-    for output in outputs:
-        if output.numel() == 0 or output.device != device:
-            continue
-        out_spans = _resolve_transient_spans(_tensor_byte_span(output, allow_data_ptr=True))
-        if any(_spans_overlap(ss, os) for ss in src_spans for os in out_spans):
-            raise ValueError(
-                "probability mask snapshot must not overlap workspace outputs"
-                if require_staged
-                else "probability mask source overlaps workspace output without snapshot"
-            )
-    if require_staged:
-        for ctrl in (valid, limits, dummy):
-            if ctrl is not None:
-                ctrl_spans = _resolve_transient_spans(_tensor_byte_span(ctrl, allow_data_ptr=True))
-                if any(_spans_overlap(ss, cs) for ss in src_spans for cs in ctrl_spans):
-                    raise ValueError("probability mask snapshot must not overlap control operands")
-        src_inner, _ = _unwrap_tensor(source)
-        if not src_inner.is_meta and not is_fake(src_inner):
-            with _REGISTRY_LOCK:
-                entry = _STAGED_SPANS.get(stage_token) if stage_token > 0 else None
-                staged_transient = _STAGED_TRANSIENT_SPANS.get(stage_token) if stage_token > 0 else None
-            if entry is None:
-                raise RuntimeError("overlapping probability mask requires stage() before execution")
-            _, recorded, expected_gen, capture_id = entry
-            if capture_id is not None and _stream_capture_id(source) != capture_id:
-                raise RuntimeError("overlapping probability mask requires stage() before execution")
-            if staged_marker is not None:
-                marker_inner, _ = _unwrap_tensor(staged_marker)
-                if not marker_inner.is_meta and not is_fake(marker_inner):
-                    if expected_gen <= 0 or int(marker_inner.item()) != expected_gen:
-                        raise RuntimeError("overlapping probability mask requires stage() before execution")
-            if recorded not in src_spans and staged_transient != src_span:
-                raise RuntimeError(
-                    "overlapping probability mask snapshot storage changed after stage(); call stage() again"
-                )
-    for ds in dst_spans:
-        _invalidate_overlapping_staged(ds)
+    return controls
 
 
-@torch.library.custom_op("flare::probability_mask_guard_storage", mutates_args=())
-def _guard_storage(
+def _validate_runtime_mask(
     source: torch.Tensor,
     destination: torch.Tensor,
-    valid: torch.Tensor,
-    limits: torch.Tensor | None,
-    dummy: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    limited: bool,
-    limits_dtype_bits: int,
-    device_type: str,
-    device_index: int,
-    require_staged: bool,
-    stage_token: int,
-    staged_marker: torch.Tensor | None,
-) -> None:
-    _validate_runtime_storage(
-        source,
-        destination,
-        valid,
-        limits,
-        dummy,
-        outputs,
-        batch,
-        columns,
-        vocab,
-        limited,
-        limits_dtype_bits,
-        device_type,
-        device_index,
-        require_staged,
-        stage_token,
-        staged_marker,
-    )
-    _save_pending_dest_provenance(stage_token, destination, _tensor_byte_span(destination, allow_data_ptr=True))
-
-
-@_guard_storage.register_fake
-def _fake_guard_storage(
-    source: torch.Tensor,
-    destination: torch.Tensor,
-    valid: torch.Tensor,
-    limits: torch.Tensor | None,
-    dummy: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    limited: bool,
-    limits_dtype_bits: int,
-    device_type: str,
-    device_index: int,
-    require_staged: bool,
-    stage_token: int,
-    staged_marker: torch.Tensor | None,
-) -> None:
-    _validate_runtime_storage(
-        source,
-        destination,
-        valid,
-        limits,
-        dummy,
-        outputs,
-        batch,
-        columns,
-        vocab,
-        limited,
-        limits_dtype_bits,
-        device_type,
-        device_index,
-        require_staged,
-        stage_token,
-        staged_marker,
-    )
-
-
-_guard_storage.register_effect(torch.library.EffectType.ORDERED)
-
-
-def _reject_neg_or_conj_guard_storage(
-    source: torch.Tensor,
-    destination: torch.Tensor,
-    valid: torch.Tensor,
-    limits: torch.Tensor | None,
-    dummy: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    limited: bool,
-    limits_dtype_bits: int,
-    device_type: str,
-    device_index: int,
-    require_staged: bool,
-    stage_token: int,
-    staged_marker: torch.Tensor | None,
-) -> None:
-    raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-
-
-torch.library.impl("flare::probability_mask_guard_storage", "Negative")(_reject_neg_or_conj_guard_storage)
-torch.library.impl("flare::probability_mask_guard_storage", "Conjugate")(_reject_neg_or_conj_guard_storage)
-
-
-@torch.library.custom_op("flare::probability_mask_track_dest", mutates_args=())
-def _track_dest_provenance(destination: torch.Tensor, mask_token: int) -> None:
-    with _REGISTRY_LOCK:
-        pending = _PENDING_DEST_PROVENANCE.pop((threading.get_ident(), mask_token), None)
-    if pending is not None:
-        orig_ref, orig_span, inherited_dirty = pending
-        orig_storage = orig_ref()
-        if orig_storage is not None:
-            _register_transient_provenance(destination, orig_storage, orig_span, inherited_dirty)
-    inner, _ = _unwrap_tensor(destination)
-    if not inner.is_meta and not is_fake(inner):
-        for ds in _resolve_transient_spans(_tensor_byte_span(destination, allow_data_ptr=True)):
-            _invalidate_overlapping_staged(ds)
-
-
-@_track_dest_provenance.register_fake
-def _fake_track_dest_provenance(destination: torch.Tensor, mask_token: int) -> None:
-    pass
-
-
-_track_dest_provenance.register_effect(torch.library.EffectType.ORDERED)
-
-
-def _reject_neg_or_conj_track_dest(destination: torch.Tensor, mask_token: int) -> None:
-    with _REGISTRY_LOCK:
-        _PENDING_DEST_PROVENANCE.pop((threading.get_ident(), mask_token), None)
-    raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-
-
-torch.library.impl("flare::probability_mask_track_dest", "Negative")(_reject_neg_or_conj_track_dest)
-torch.library.impl("flare::probability_mask_track_dest", "Conjugate")(_reject_neg_or_conj_track_dest)
-
-
-def _validate_stage_operands(
-    source: torch.Tensor,
-    snapshot: torch.Tensor,
     valid: torch.Tensor | None,
     limits: torch.Tensor | None,
     dummy: torch.Tensor | None,
@@ -1008,54 +519,141 @@ def _validate_stage_operands(
     batch: int,
     columns: int,
     vocab: int,
+    limited: bool,
+    limits_dtype_bits: int,
     device_type: str,
-    device_index: int,
-):
+    stage_mode: int,
+    stage_handle: int,
+) -> None:
     expected_shape = (batch, columns, vocab)
-    expected_device = torch.device(device_type) if device_index < 0 else torch.device(device_type, device_index)
-    for name, value in (("source", source), ("snapshot", snapshot)):
-        if not isinstance(value, torch.Tensor):
-            raise TypeError(f"probability mask {name} must be a torch.Tensor instance")
-        if value.layout != torch.strided or value.is_nested:
-            raise ValueError(f"probability mask {name} must be a strided non-nested tensor")
-        if value.device != expected_device:
-            raise ValueError(f"probability mask {name} must reside on {expected_device}, got {value.device}")
-        if value.is_neg() or value.is_conj():
-            raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-        inner, _ = _unwrap_tensor(value)
-        if inner.is_neg() or inner.is_conj():
-            raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-        if inner.dtype != torch.float32 or not inner.is_contiguous() or tuple(inner.shape) != expected_shape:
-            raise ValueError(
-                f"probability mask {name} must be contiguous float32 with shape {expected_shape}, "
-                f"got {inner.dtype} {tuple(inner.shape)}"
-            )
-    src_span = _tensor_byte_span(source, allow_data_ptr=True)
-    snap_span = _tensor_byte_span(snapshot, allow_data_ptr=True)
-    src_spans = _resolve_transient_spans(src_span)
-    snap_spans = _resolve_transient_spans(snap_span)
-    if any(_spans_overlap(ss, sn) for ss in src_spans for sn in snap_spans):
-        raise ValueError("probability mask snapshot must not overlap source")
-    _check_no_uncommitted_transient_alias(source, src_span)
-    _check_no_uncommitted_transient_alias(snapshot, snap_span, for_write=True)
-    for other in (valid, limits, dummy):
-        if other is not None:
-            other_spans = _resolve_transient_spans(_tensor_byte_span(other, allow_data_ptr=True))
-            if any(_spans_overlap(sn, os) for sn in snap_spans for os in other_spans):
+    if stage_mode == _VALIDATE_REVOKE_STAGED:
+        _evict_owner_from_handle(stage_handle)
+        return
+    device = source.device
+    if stage_mode == _VALIDATE_STAGE_SNAPSHOT:
+        snap_inner, _ = _unwrap_tensor(destination)
+        if not snap_inner.is_meta and not is_fake(snap_inner):
+            _evict_owner(stage_handle)
+    if device.type != device_type:
+        if stage_mode == _VALIDATE_EXECUTE_STAGED:
+            src_inner_dev, _ = _unwrap_tensor(source)
+            if not src_inner_dev.is_meta and not is_fake(src_inner_dev):
+                _evict_owner(stage_handle)
+        raise ValueError(f"probability mask operands must reside on device type {device_type}, got {device}")
+
+    if stage_mode == _VALIDATE_MARK_STAGED:
+        _record_staged_snapshot(stage_handle, destination)
+        return
+
+    if stage_mode == _VALIDATE_STAGE_WORKSPACE:
+        inner_src = _check_runtime_tensor_hygiene(source)
+        if inner_src.dtype != torch.float32 or tuple(inner_src.shape) != expected_shape:
+            raise ValueError(f"probability mask source must be contiguous float32 with shape {expected_shape}")
+        src_span = _tensor_byte_span(source, allow_data_ptr=True)
+        for output in outputs:
+            if output.numel() == 0 or output.device != device:
+                continue
+            if _spans_overlap(src_span, _tensor_byte_span(output, allow_data_ptr=True)):
+                raise ValueError("probability mask source overlaps workspace output without snapshot")
+        return
+
+    if stage_mode == _VALIDATE_STAGE_SNAPSHOT:
+        snapshot = destination
+        if snapshot.device != device:
+            raise ValueError("probability mask source and snapshot must share one device")
+        for name, value in (("source", source), ("snapshot", snapshot)):
+            inner = _check_runtime_tensor_hygiene(value)
+            if inner.dtype != torch.float32 or tuple(inner.shape) != expected_shape:
+                raise ValueError(
+                    f"probability mask {name} must be contiguous float32 with shape {expected_shape}, "
+                    f"got {inner.dtype} {tuple(inner.shape)}"
+                )
+        controls = _validate_control_operands(
+            valid,
+            limits,
+            dummy,
+            device=device,
+            batch=batch,
+            vocab=vocab,
+            limited=limited,
+            limits_dtype_bits=limits_dtype_bits,
+        )
+        src_span = _tensor_byte_span(source, allow_data_ptr=True)
+        snap_span = _tensor_byte_span(snapshot, allow_data_ptr=True)
+        if _spans_overlap(src_span, snap_span):
+            raise ValueError("probability mask snapshot must not overlap source")
+        for other in controls:
+            if _spans_overlap(snap_span, _tensor_byte_span(other, allow_data_ptr=True)):
                 raise ValueError("probability mask snapshot must not overlap control operands")
-    for output in outputs:
-        if output.numel() == 0 or output.device != expected_device:
-            continue
-        out_spans = _resolve_transient_spans(_tensor_byte_span(output, allow_data_ptr=True))
-        if any(_spans_overlap(sn, os) for sn in snap_spans for os in out_spans):
-            raise ValueError("probability mask snapshot must not overlap workspace outputs")
-    return snap_span
+        for output in outputs:
+            if output.numel() == 0 or output.device != device:
+                continue
+            if _spans_overlap(snap_span, _tensor_byte_span(output, allow_data_ptr=True)):
+                raise ValueError("probability mask snapshot must not overlap workspace outputs")
+        snap_inner, _ = _unwrap_tensor(snapshot)
+        if not snap_inner.is_meta and not is_fake(snap_inner):
+            with _STAGED_LOCK:
+                _invalidate_overlapping_staged_locked(device, snap_span)
+        return
+
+    src_inner_exec, _ = _unwrap_tensor(source)
+    revoke_exec_on_error = (
+        stage_mode == _VALIDATE_EXECUTE_STAGED
+        and not src_inner_exec.is_meta
+        and not is_fake(src_inner_exec)
+    )
+    try:
+        if destination.device != device:
+            raise ValueError("probability mask operands must share one device")
+        for value in (source, destination):
+            _check_runtime_tensor_hygiene(value)
+        if source.dtype != torch.float32 or tuple(source.shape) != expected_shape:
+            raise ValueError(f"probability mask source must have shape {expected_shape}, got {tuple(source.shape)}")
+        if destination.dtype != torch.float32 or tuple(destination.shape) != expected_shape:
+            raise ValueError(f"probability mask destination must be contiguous float32 with shape {expected_shape}")
+        controls = _validate_control_operands(
+            valid,
+            limits,
+            dummy,
+            device=device,
+            batch=batch,
+            vocab=vocab,
+            limited=limited,
+            limits_dtype_bits=limits_dtype_bits,
+        )
+        src_span = _tensor_byte_span(source, allow_data_ptr=True)
+        dst_span = _tensor_byte_span(destination, allow_data_ptr=True)
+        for other in (source, *controls):
+            other_span = src_span if other is source else _tensor_byte_span(other, allow_data_ptr=True)
+            if _spans_overlap(dst_span, other_span):
+                raise ValueError("probability mask destination must not overlap read operands")
+        for output in outputs:
+            if output.numel() == 0 or output.device != device:
+                continue
+            if _spans_overlap(src_span, _tensor_byte_span(output, allow_data_ptr=True)):
+                raise ValueError(
+                    "probability mask snapshot must not overlap workspace outputs"
+                    if stage_mode == _VALIDATE_EXECUTE_STAGED
+                    else "probability mask source overlaps workspace output without snapshot"
+                )
+        if stage_mode == _VALIDATE_EXECUTE_STAGED:
+            for other in controls:
+                if _spans_overlap(src_span, _tensor_byte_span(other, allow_data_ptr=True)):
+                    raise ValueError("probability mask snapshot must not overlap control operands")
+            if not _is_snapshot_staged(stage_handle, source):
+                raise RuntimeError("overlapping probability mask requires stage() before execution")
+    except Exception:
+        if revoke_exec_on_error:
+            _evict_owner(stage_handle)
+        raise
+    with _STAGED_LOCK:
+        _invalidate_overlapping_staged_locked(device, dst_span)
 
 
-@torch.library.custom_op("flare::probability_mask_guard_stage", mutates_args=())
-def _guard_stage(
+@torch.library.custom_op("flare::probability_mask_validate", mutates_args=())
+def _validate_compiled_mask(
     source: torch.Tensor,
-    snapshot: torch.Tensor,
+    destination: torch.Tensor,
     valid: torch.Tensor | None,
     limits: torch.Tensor | None,
     dummy: torch.Tensor | None,
@@ -1063,24 +661,81 @@ def _guard_stage(
     batch: int,
     columns: int,
     vocab: int,
+    limited: bool,
+    limits_dtype_bits: int,
     device_type: str,
-    device_index: int,
-    stage_token: int,
+    stage_mode: int,
+    stage_handle: int,
 ) -> None:
+    _validate_runtime_mask(
+        source,
+        destination,
+        valid,
+        limits,
+        dummy,
+        outputs,
+        batch,
+        columns,
+        vocab,
+        limited,
+        limits_dtype_bits,
+        device_type,
+        stage_mode,
+        stage_handle,
+    )
+
+
+@_validate_compiled_mask.register_fake
+def _fake_validate_compiled_mask(
+    source: torch.Tensor,
+    destination: torch.Tensor,
+    valid: torch.Tensor | None,
+    limits: torch.Tensor | None,
+    dummy: torch.Tensor | None,
+    outputs: list[torch.Tensor],
+    batch: int,
+    columns: int,
+    vocab: int,
+    limited: bool,
+    limits_dtype_bits: int,
+    device_type: str,
+    stage_mode: int,
+    stage_handle: int,
+) -> None:
+    if stage_mode == _VALIDATE_MARK_STAGED:
+        return
+    if stage_mode == _VALIDATE_REVOKE_STAGED:
+        _evict_owner_from_handle(stage_handle)
+        return
     try:
-        snap_span = _validate_stage_operands(
-            source, snapshot, valid, limits, dummy, outputs, batch, columns, vocab, device_type, device_index
+        _validate_runtime_mask(
+            source,
+            destination,
+            valid,
+            limits,
+            dummy,
+            outputs,
+            batch,
+            columns,
+            vocab,
+            limited,
+            limits_dtype_bits,
+            device_type,
+            stage_mode,
+            stage_handle,
         )
     except Exception:
-        _clear_staged_span(stage_token, snapshot, invalidate_overlapping=True)
+        if stage_mode in (_VALIDATE_STAGE_SNAPSHOT, _VALIDATE_EXECUTE_STAGED):
+            _evict_owner_from_handle(stage_handle)
         raise
-    _begin_staged_span(stage_token, snapshot, snap_span)
 
 
-@_guard_stage.register_fake
-def _fake_guard_stage(
+_validate_compiled_mask.register_effect(torch.library.EffectType.ORDERED)
+
+
+def _reject_neg_or_conj_validate(
     source: torch.Tensor,
-    snapshot: torch.Tensor,
+    destination: torch.Tensor,
     valid: torch.Tensor | None,
     limits: torch.Tensor | None,
     dummy: torch.Tensor | None,
@@ -1088,176 +743,19 @@ def _fake_guard_stage(
     batch: int,
     columns: int,
     vocab: int,
+    limited: bool,
+    limits_dtype_bits: int,
     device_type: str,
-    device_index: int,
-    stage_token: int,
+    stage_mode: int,
+    stage_handle: int,
 ) -> None:
-    _validate_stage_operands(
-        source, snapshot, valid, limits, dummy, outputs, batch, columns, vocab, device_type, device_index
-    )
-
-
-_guard_stage.register_effect(torch.library.EffectType.ORDERED)
-
-
-def _reject_neg_or_conj_guard_stage(
-    source: torch.Tensor,
-    snapshot: torch.Tensor,
-    valid: torch.Tensor | None,
-    limits: torch.Tensor | None,
-    dummy: torch.Tensor | None,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    device_type: str,
-    device_index: int,
-    stage_token: int,
-) -> None:
-    _clear_staged_span(stage_token, snapshot, invalidate_overlapping=True)
+    if stage_mode in (_VALIDATE_STAGE_SNAPSHOT, _VALIDATE_EXECUTE_STAGED, _VALIDATE_REVOKE_STAGED):
+        _evict_owner_from_handle(stage_handle)
     raise ValueError("probability mask operands must not be lazy negated or conjugated views")
 
 
-torch.library.impl("flare::probability_mask_guard_stage", "Negative")(_reject_neg_or_conj_guard_stage)
-torch.library.impl("flare::probability_mask_guard_stage", "Conjugate")(_reject_neg_or_conj_guard_stage)
-
-
-@torch.library.custom_op("flare::probability_mask_copy_snapshot", mutates_args=("snapshot",))
-def _copy_snapshot(source: torch.Tensor, snapshot: torch.Tensor) -> None:
-    with torch.no_grad():
-        snapshot.copy_(source)
-
-
-@_copy_snapshot.register_fake
-def _fake_copy_snapshot(source: torch.Tensor, snapshot: torch.Tensor) -> None:
-    pass
-
-
-def _reject_neg_or_conj_copy_snapshot(source: torch.Tensor, snapshot: torch.Tensor) -> None:
-    raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-
-
-torch.library.impl("flare::probability_mask_copy_snapshot", "Negative")(_reject_neg_or_conj_copy_snapshot)
-torch.library.impl("flare::probability_mask_copy_snapshot", "Conjugate")(_reject_neg_or_conj_copy_snapshot)
-
-
-@torch.library.custom_op("flare::probability_mask_mark_staged", mutates_args=())
-def _mark_staged(snapshot: torch.Tensor, staged_marker: torch.Tensor | None, stage_token: int) -> None:
-    inner, _ = _unwrap_tensor(snapshot)
-    is_real = not inner.is_meta and not is_fake(inner)
-    fallback_span = _tensor_byte_span(snapshot, allow_data_ptr=True) if is_real else None
-    _commit_staged_span(
-        stage_token,
-        snapshot,
-        staged_marker,
-        fail_on_missing_pending=is_real,
-        fallback_span=fallback_span,
-    )
-
-
-@_mark_staged.register_fake
-def _fake_mark_staged(snapshot: torch.Tensor, staged_marker: torch.Tensor | None, stage_token: int) -> None:
-    pass
-
-
-_mark_staged.register_effect(torch.library.EffectType.ORDERED)
-
-
-def _reject_neg_or_conj_mark_staged(snapshot: torch.Tensor, staged_marker: torch.Tensor | None, stage_token: int) -> None:
-    _clear_staged_span(stage_token, snapshot, invalidate_overlapping=True)
-    raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-
-
-torch.library.impl("flare::probability_mask_mark_staged", "Negative")(_reject_neg_or_conj_mark_staged)
-torch.library.impl("flare::probability_mask_mark_staged", "Conjugate")(_reject_neg_or_conj_mark_staged)
-
-
-def _validate_workspace_disjoint(
-    source: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    device_type: str,
-    device_index: int,
-) -> None:
-    expected_shape = (batch, columns, vocab)
-    expected_device = torch.device(device_type) if device_index < 0 else torch.device(device_type, device_index)
-    if source.device != expected_device:
-        raise ValueError(f"probability mask source must reside on {expected_device}, got {source.device}")
-    if source.layout != torch.strided or source.is_nested:
-        raise ValueError("probability mask source must be a strided non-nested tensor")
-    if source.is_neg() or source.is_conj():
-        raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-    inner, _ = _unwrap_tensor(source)
-    if inner.is_neg() or inner.is_conj():
-        raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-    if inner.dtype != torch.float32 or not inner.is_contiguous() or tuple(inner.shape) != expected_shape:
-        raise ValueError(f"probability mask source must be contiguous float32 with shape {expected_shape}")
-    src_span = _tensor_byte_span(source, allow_data_ptr=True)
-    src_spans = _resolve_transient_spans(src_span)
-    for output in outputs:
-        if output.numel() == 0 or output.device != expected_device:
-            continue
-        out_spans = _resolve_transient_spans(_tensor_byte_span(output, allow_data_ptr=True))
-        if any(_spans_overlap(ss, os) for ss in src_spans for os in out_spans):
-            raise ValueError("probability mask source overlaps workspace output without snapshot")
-
-
-@torch.library.custom_op("flare::probability_mask_guard_workspace", mutates_args=())
-def _guard_workspace(
-    source: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    device_type: str,
-    device_index: int,
-) -> None:
-    _validate_workspace_disjoint(source, outputs, batch, columns, vocab, device_type, device_index)
-
-
-@_guard_workspace.register_fake
-def _fake_guard_workspace(
-    source: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    device_type: str,
-    device_index: int,
-) -> None:
-    _validate_workspace_disjoint(source, outputs, batch, columns, vocab, device_type, device_index)
-
-
-_guard_workspace.register_effect(torch.library.EffectType.ORDERED)
-
-
-def _reject_neg_or_conj_guard_workspace(
-    source: torch.Tensor,
-    outputs: list[torch.Tensor],
-    batch: int,
-    columns: int,
-    vocab: int,
-    device_type: str,
-    device_index: int,
-) -> None:
-    raise ValueError("probability mask operands must not be lazy negated or conjugated views")
-
-
-torch.library.impl("flare::probability_mask_guard_workspace", "Negative")(_reject_neg_or_conj_guard_workspace)
-torch.library.impl("flare::probability_mask_guard_workspace", "Conjugate")(_reject_neg_or_conj_guard_workspace)
-
-
-def _launch_device_context(*values: torch.Tensor):
-    if not values or not values[0].is_cuda:
-        return contextlib.nullcontext()
-    if torch.compiler.is_dynamo_compiling():
-        return torch.cuda.device(values[0].device)
-    unwrapped = tuple(_unwrap_tensor(value)[0] for value in values)
-    if detect_fake_mode(unwrapped) is not None or any(is_fake(value) for value in unwrapped):
-        return contextlib.nullcontext()
-    return torch.cuda.device(values[0].device)
+torch.library.impl("flare::probability_mask_validate", "Negative")(_reject_neg_or_conj_validate)
+torch.library.impl("flare::probability_mask_validate", "Conjugate")(_reject_neg_or_conj_validate)
 
 
 def _validate_mask_operands(
@@ -1271,7 +769,7 @@ def _validate_mask_operands(
     expected_shape: tuple[int, int, int] | None = None,
     expected_limited: bool | None = None,
     expected_limits_dtype: torch.dtype | None = None,
-    expected_device: torch.device | None = None,
+    expected_device_type: str | None = None,
     require_source_disjoint: bool = False,
 ) -> tuple[int, int, int]:
     if type(limit_offset) is not int or not (_MIN_LIMIT_OFFSET <= limit_offset <= _MAX_LIMIT_OFFSET):
@@ -1279,8 +777,8 @@ def _validate_mask_operands(
     operands = (source, destination, valid, dummy) if limits is None else (source, destination, valid, limits, dummy)
     _check_tensor_types(operands)
     device = source.device
-    if expected_device is not None and device != expected_device:
-        raise ValueError(f"probability mask operands must reside on {expected_device}, got {device}")
+    if expected_device_type is not None and device.type != expected_device_type:
+        raise ValueError(f"probability mask operands must reside on device type {expected_device_type}, got {device}")
     if any(value.device != device for value in operands):
         raise ValueError("probability mask operands must share one device")
     if source.ndim != 3 or source.dtype != torch.float32 or not source.is_contiguous():
@@ -1362,18 +860,25 @@ class PreparedProbabilityMask:
         self._workspace_outputs = outputs_tuple
         self._released = False
         self._snapshot = None
-        self._staged_marker = None
-        self._stage_token = next(_STAGE_TOKEN_COUNTER)
+        # Named *handle so ignition.preparation.aot treats it as a dynamic SymInt
+        # input across distinct instances and multi-rank ForwardCache restores.
+        # _owner_id holds the same integer strictly for exception-path revocation
+        # and is never read on happy tracing paths (avoiding instance guards).
+        self._stage_handle = next(_STAGE_HANDLE_COUNTER)
+        self._owner_id = self._stage_handle
+        with _STAGED_LOCK:
+            _OWNER_REFS[self._stage_handle] = weakref.ref(self)
+        self._owner_finalizer = weakref.finalize(self, _retire_owner, self._stage_handle)
+        self._proxy_stage_mode = None
         self.source, self.destination = source, destination
         self.valid, self.limits, self.dummy = valid, limits, dummy
         self.limit_offset = limit_offset
         self._shape = (batch, columns, vocab)
-        self._device = source.device
+        self._device_type = source.device.type
         self._limited = limits is not None
         self._limits_dtype = None if limits is None else limits.dtype
         self.kernel = None
 
-        overlaps = False
         targets = (*outputs_tuple, destination)
         if not torch.compiler.is_compiling():
             allow_data_ptr = get_proxy_mode() is None
@@ -1392,13 +897,6 @@ class PreparedProbabilityMask:
         # Explicit workspace views may overlap probability inputs. Preserve the
         # functional snapshot before the corresponding destination is written.
         self._snapshot = source.new_empty(source.shape) if overlaps else None
-        if overlaps:
-            with torch.inference_mode(False):
-                self._staged_marker = source.new_zeros(
-                    (1,), dtype=torch.int64, device="meta" if source.is_meta else "cpu"
-                )
-        else:
-            self._staged_marker = None
         self.prepared = False
         self._prepared_limit_offset = None
         self._prepared_operands = None
@@ -1410,17 +908,15 @@ class PreparedProbabilityMask:
     @source.setter
     def source(self, value):
         self._source = value
-        marker = getattr(self, "_staged_marker", None)
+        _evict_owner(getattr(self, "_stage_handle", 0))
+        self._proxy_stage_mode = None
         if value is None:
             self._released = True
             self._snapshot = None
-            self._staged_marker = None
             self._workspace_outputs = ()
             self._prepared_operands = None
             if getattr(self, "kernel", None) is not None:
                 self.kernel.args = ()
-        _clear_staged_span(getattr(self, "_stage_token", None))
-        _reset_staged_marker(marker)
 
     @property
     def snapshot(self):
@@ -1429,55 +925,29 @@ class PreparedProbabilityMask:
     @snapshot.setter
     def snapshot(self, value):
         if value is None:
-            marker = getattr(self, "_staged_marker", None)
+            _evict_owner(getattr(self, "_stage_handle", 0))
             self._snapshot = None
-            self._staged_marker = None
+            self._proxy_stage_mode = None
             self._released = True
             self._workspace_outputs = ()
             self._prepared_operands = None
             if getattr(self, "kernel", None) is not None:
                 self.kernel.args = ()
-            _clear_staged_span(getattr(self, "_stage_token", None))
-            _reset_staged_marker(marker)
             return
         if value is not self._snapshot:
             raise ValueError("PreparedProbabilityMask.snapshot is managed internally and can only be cleared to None")
 
-    def _device_spec(self) -> tuple[str, int]:
-        return self._device.type, -1 if self._device.index is None else self._device.index
+    def _limits_dtype_bits(self) -> int:
+        if self._limits_dtype == torch.int64:
+            return 64
+        if self._limits_dtype == torch.int32:
+            return 32
+        return 0
 
-    def _check_workspace_outputs_disjoint(self) -> None:
-        if self.snapshot is not None or self.source is None:
-            return
-        batch, columns, vocab = self._shape
-        device_type, device_index = self._device_spec()
-        outputs = list(self._workspace_outputs)
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            _guard_workspace(
-                self.source,
-                outputs,
-                batch,
-                columns,
-                vocab,
-                device_type,
-                device_index,
-            )
-            return
-        _validate_workspace_disjoint(
-            self.source,
-            outputs,
-            batch,
-            columns,
-            vocab,
-            device_type,
-            device_index,
-        )
-
-    def _stage_conflict_outputs(self) -> list[torch.Tensor]:
-        outputs = list(self._workspace_outputs)
-        if self.destination is not None and not any(output is self.destination for output in outputs):
-            outputs.append(self.destination)
-        return outputs
+    def _stage_conflict_outputs(self) -> tuple[torch.Tensor, ...]:
+        if self.destination is None or any(output is self.destination for output in self._workspace_outputs):
+            return self._workspace_outputs
+        return (*self._workspace_outputs, self.destination)
 
     def _check_bound_identities(self) -> None:
         if (self.limits is not None) != self._limited:
@@ -1513,10 +983,9 @@ class PreparedProbabilityMask:
         self.kernel = None
         self._prepared_limit_offset = None
         self._prepared_operands = None
-        _clear_staged_span(self._stage_token)
-        _reset_staged_marker(self._staged_marker)
-        self._stage_token = next(_STAGE_TOKEN_COUNTER)
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        _evict_owner(self._stage_handle)
+        self._proxy_stage_mode = None
+        if _is_traced():
             raise RuntimeError("PreparedProbabilityMask.prepare() must run eagerly outside tracing or compilation")
         if self._released or self.source is None or self.destination is None or self.valid is None or self.dummy is None:
             raise RuntimeError("bound probability mask buffers are unavailable for prepare()")
@@ -1531,26 +1000,43 @@ class PreparedProbabilityMask:
             expected_shape=self._shape,
             expected_limited=self._limited,
             expected_limits_dtype=self._limits_dtype,
-            expected_device=self._device,
+            expected_device_type=self._device_type,
             require_source_disjoint=True,
         )
         if self.snapshot is not None:
-            device_type, device_index = self._device_spec()
-            _validate_stage_operands(
+            _validate_runtime_mask(
                 self.source,
                 self.snapshot,
                 self.valid,
                 self.limits,
                 self.dummy,
-                self._stage_conflict_outputs(),
+                list(self._stage_conflict_outputs()),
                 batch,
                 columns,
                 vocab,
-                device_type,
-                device_index,
+                self._limited,
+                self._limits_dtype_bits(),
+                self._device_type,
+                _VALIDATE_STAGE_SNAPSHOT,
+                self._stage_handle,
             )
         else:
-            self._check_workspace_outputs_disjoint()
+            _validate_runtime_mask(
+                self.source,
+                self.source,
+                None,
+                None,
+                None,
+                list(self._workspace_outputs),
+                batch,
+                columns,
+                vocab,
+                False,
+                0,
+                self._device_type,
+                _VALIDATE_STAGE_WORKSPACE,
+                0,
+            )
         if not batch or not columns:
             self._prepared_limit_offset = self.limit_offset
             self._prepared_operands = (
@@ -1595,109 +1081,259 @@ class PreparedProbabilityMask:
         )
         self.prepared = True
 
+    def _revoke_staged_on_error(self) -> None:
+        if self.snapshot is None:
+            return
+        if not torch.compiler.is_compiling():
+            self._proxy_stage_mode = None
+            _evict_owner(self._owner_id)
+            return
+        ref_src = self._prepared_operands[0] if self._prepared_operands is not None else self.source
+        ref_snap = self._prepared_operands[5] if self._prepared_operands is not None else self.snapshot
+        if isinstance(ref_src, torch.Tensor) and isinstance(ref_snap, torch.Tensor):
+            _validate_compiled_mask(
+                ref_src,
+                ref_snap,
+                None,
+                None,
+                None,
+                [],
+                self._shape[0],
+                self._shape[1],
+                self._shape[2],
+                False,
+                0,
+                self._device_type,
+                _VALIDATE_REVOKE_STAGED,
+                self._owner_id,
+            )
+
+    def _precheck_traced_operands(
+        self,
+        first: torch.Tensor,
+        second: torch.Tensor,
+        valid: torch.Tensor | None,
+        limits: torch.Tensor | None,
+        dummy: torch.Tensor | None,
+        *,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        batch, columns, vocab = self._shape
+        expected_shape = (batch, columns, vocab)
+        if first.device.type != self._device_type:
+            raise ValueError(
+                f"probability mask operands must reside on device type {self._device_type}, got {first.device}"
+            )
+        if second.device != first.device:
+            raise ValueError("probability mask operands must share one device")
+        for name, value in ((first_name, first), (second_name, second)):
+            if value.layout != torch.strided or value.is_nested:
+                raise ValueError("probability mask operands must be strided non-nested tensors")
+            if not value.is_contiguous():
+                raise ValueError("probability mask operands must be contiguous")
+            if value.dtype != torch.float32 or tuple(value.shape) != expected_shape:
+                raise ValueError(
+                    f"probability mask {name} must be contiguous float32 with shape {expected_shape}, "
+                    f"got {value.dtype} {tuple(value.shape)}"
+                )
+        if valid is None or dummy is None:
+            raise ValueError("probability mask valid and dummy operands are required")
+        controls: tuple[torch.Tensor, ...] = (valid, dummy) if limits is None else (valid, limits, dummy)
+        for value in controls:
+            if value.device != first.device:
+                raise ValueError("probability mask operands must share one device")
+            if value.layout != torch.strided or value.is_nested:
+                raise ValueError("probability mask operands must be strided non-nested tensors")
+            if not value.is_contiguous():
+                raise ValueError("probability mask operands must be contiguous")
+        if valid.dtype != torch.bool or tuple(valid.shape) != (batch,):
+            raise ValueError(f"probability mask valid must be contiguous bool with shape ({batch},)")
+        if dummy.dtype != torch.float32 or tuple(dummy.shape) != (vocab,):
+            raise ValueError(f"probability mask dummy must be contiguous float32 with shape ({vocab},)")
+        if (limits is not None) != self._limited:
+            raise ValueError("probability mask limits presence must match the prepared contract")
+        if limits is not None:
+            expected_limits_dtype = torch.int64 if self._limits_dtype_bits() == 64 else torch.int32
+            if limits.dtype != expected_limits_dtype or tuple(limits.shape) != (batch,):
+                raise ValueError(
+                    f"probability mask limits dtype {limits.dtype} and shape {tuple(limits.shape)} "
+                    f"must match prepared {expected_limits_dtype} with shape ({batch},)"
+                )
+
     def stage(self):
-        traced = torch.compiler.is_compiling() or get_proxy_mode() is not None
-        if self.snapshot is not None and not traced:
-            _clear_staged_span(self._stage_token, self.snapshot, invalidate_overlapping=True)
-            _reset_staged_marker(self._staged_marker)
+        traced = _is_traced()
+        if not torch.compiler.is_compiling():
+            self._proxy_stage_mode = None
+        if not traced and self.snapshot is not None:
+            _evict_owner(self._stage_handle)
         if self._released or self.source is None:
             raise RuntimeError("bound probability mask source is unavailable for stage()")
         if self.prepared:
-            self._check_bound_identities()
-        if self.snapshot is not None:
-            batch, columns, vocab = self._shape
-            device_type, device_index = self._device_spec()
-            stage_outputs = self._stage_conflict_outputs()
-            if traced:
-                _guard_stage(
+            try:
+                self._check_bound_identities()
+            except Exception:
+                self._revoke_staged_on_error()
+                raise
+        batch, columns, vocab = self._shape
+        if traced:
+            if self.snapshot is not None:
+                try:
+                    self._precheck_traced_operands(
+                        self.source,
+                        self.snapshot,
+                        self.valid,
+                        self.limits,
+                        self.dummy,
+                        first_name="source",
+                        second_name="snapshot",
+                    )
+                except Exception:
+                    self._revoke_staged_on_error()
+                    raise
+                _validate_compiled_mask(
                     self.source,
                     self.snapshot,
                     self.valid,
                     self.limits,
                     self.dummy,
-                    stage_outputs,
+                    list(self._stage_conflict_outputs()),
                     batch,
                     columns,
                     vocab,
-                    device_type,
-                    device_index,
-                    self._stage_token,
+                    self._limited,
+                    self._limits_dtype_bits(),
+                    self._device_type,
+                    _VALIDATE_STAGE_SNAPSHOT,
+                    self._stage_handle,
                 )
                 with torch.no_grad():
-                    _copy_snapshot(self.source, self.snapshot)
-                if self._staged_marker is not None:
-                    self._staged_marker.add_(1)
-                _mark_staged(self.snapshot, self._staged_marker, self._stage_token)
-            else:
-                snap_span = _validate_stage_operands(
+                    self.snapshot.copy_(self.source)
+                _validate_compiled_mask(
                     self.source,
                     self.snapshot,
-                    self.valid,
-                    self.limits,
-                    self.dummy,
-                    stage_outputs,
+                    None,
+                    None,
+                    None,
+                    [],
                     batch,
                     columns,
                     vocab,
-                    device_type,
-                    device_index,
+                    self._limited,
+                    self._limits_dtype_bits(),
+                    self._device_type,
+                    _VALIDATE_MARK_STAGED,
+                    self._stage_handle,
                 )
-                _begin_staged_span(self._stage_token, self.snapshot, snap_span)
-                try:
-                    with torch.no_grad():
-                        self.snapshot.copy_(self.source)
-                    if (
-                        self._staged_marker is not None
-                        and not self._staged_marker.is_meta
-                        and not is_fake(self._staged_marker)
-                    ):
-                        self._staged_marker.add_(1)
-                except Exception:
-                    _clear_staged_span(self._stage_token, self.snapshot, invalidate_overlapping=True)
-                    _reset_staged_marker(self._staged_marker)
-                    raise
-                snap_inner, _ = _unwrap_tensor(self.snapshot)
-                _commit_staged_span(
-                    self._stage_token,
-                    self.snapshot,
-                    self._staged_marker,
-                    fail_on_missing_pending=not snap_inner.is_meta and not is_fake(snap_inner),
-                    fallback_span=snap_span,
+                if not torch.compiler.is_compiling():
+                    self._proxy_stage_mode = get_proxy_mode()
+            else:
+                _validate_compiled_mask(
+                    self.source,
+                    self.source,
+                    None,
+                    None,
+                    None,
+                    list(self._workspace_outputs),
+                    batch,
+                    columns,
+                    vocab,
+                    False,
+                    0,
+                    self._device_type,
+                    _VALIDATE_STAGE_WORKSPACE,
+                    0,
                 )
+            return
+        if self.snapshot is not None:
+            _evict_owner(self._stage_handle)
+            _validate_runtime_mask(
+                self.source,
+                self.snapshot,
+                self.valid,
+                self.limits,
+                self.dummy,
+                list(self._stage_conflict_outputs()),
+                batch,
+                columns,
+                vocab,
+                self._limited,
+                self._limits_dtype_bits(),
+                self._device_type,
+                _VALIDATE_STAGE_SNAPSHOT,
+                self._stage_handle,
+            )
+            with _launch_device_context(self.source, self.snapshot), torch.no_grad():
+                self.snapshot.copy_(self.source)
+            _record_staged_snapshot(self._stage_handle, self.snapshot)
         else:
-            self._check_workspace_outputs_disjoint()
-
-    def _limits_dtype_bits(self) -> int:
-        if self._limits_dtype == torch.int64:
-            return 64
-        if self._limits_dtype == torch.int32:
-            return 32
-        return 0
+            _validate_runtime_mask(
+                self.source,
+                self.source,
+                None,
+                None,
+                None,
+                list(self._workspace_outputs),
+                batch,
+                columns,
+                vocab,
+                False,
+                0,
+                self._device_type,
+                _VALIDATE_STAGE_WORKSPACE,
+                0,
+            )
 
     def __call__(self):
-        if not self.prepared:
-            raise RuntimeError("probability masking requires prepare() before capture")
-        if type(self.limit_offset) is not int or self.limit_offset != self._prepared_limit_offset:
-            raise RuntimeError("probability mask limit_offset changed after prepare(); call prepare() again")
-        if self._released or self.source is None or self.destination is None or self.valid is None or self.dummy is None:
-            raise RuntimeError("bound probability mask buffers are unavailable; use run_disjoint()")
-        if self.kernel is not None and not self.kernel.args:
-            raise RuntimeError("bound probability mask buffers are unavailable; use run_disjoint()")
-        self._check_bound_identities()
+        try:
+            if not self.prepared:
+                raise RuntimeError("probability masking requires prepare() before capture")
+            if type(self.limit_offset) is not int or self.limit_offset != self._prepared_limit_offset:
+                raise RuntimeError("probability mask limit_offset changed after prepare(); call prepare() again")
+            if (
+                self._released
+                or self.source is None
+                or self.destination is None
+                or self.valid is None
+                or self.dummy is None
+            ):
+                raise RuntimeError("bound probability mask buffers are unavailable; use run_disjoint()")
+            if self.kernel is not None and not self.kernel.args:
+                raise RuntimeError("bound probability mask buffers are unavailable; use run_disjoint()")
+            self._check_bound_identities()
+        except Exception:
+            self._revoke_staged_on_error()
+            raise
         if self.kernel is not None:
             eff_src, dst, valid, lim_arg, dummy = self.kernel.args
             limits = lim_arg if self._limited else None
         else:
             eff_src = self.source if self.snapshot is None else self.snapshot
             dst, valid, limits, dummy = self.destination, self.valid, self.limits, self.dummy
-        traced = torch.compiler.is_compiling() or get_proxy_mode() is not None
         batch, columns, vocab = self._shape
-        device_type, device_index = self._device_spec()
-        require_staged = self.snapshot is not None
-        stage_token = self._stage_token
-        staged_marker = self._staged_marker if require_staged else None
-        if traced:
-            _guard_storage(
+        exec_mode = _VALIDATE_EXECUTE_STAGED if self.snapshot is not None else _VALIDATE_EXECUTE
+        handle = self._stage_handle if self.snapshot is not None else 0
+        if _is_traced():
+            if self.snapshot is not None:
+                try:
+                    self._precheck_traced_operands(
+                        eff_src,
+                        dst,
+                        valid,
+                        limits,
+                        dummy,
+                        first_name="source",
+                        second_name="destination",
+                    )
+                except Exception:
+                    self._revoke_staged_on_error()
+                    raise
+            if self.snapshot is not None and not torch.compiler.is_compiling():
+                if self._proxy_stage_mode is not get_proxy_mode():
+                    self._revoke_staged_on_error()
+                    raise RuntimeError("overlapping probability mask requires stage() before execution")
+                self._proxy_stage_mode = None
+            _validate_compiled_mask(
                 eff_src,
                 dst,
                 valid,
@@ -1709,13 +1345,14 @@ class PreparedProbabilityMask:
                 vocab,
                 self._limited,
                 self._limits_dtype_bits(),
-                device_type,
-                device_index,
-                require_staged,
-                stage_token,
-                staged_marker,
+                self._device_type,
+                exec_mode,
+                handle,
             )
-        else:
+            if self.kernel is not None:
+                self.kernel()
+            return
+        try:
             _validate_mask_operands(
                 eff_src,
                 dst,
@@ -1726,10 +1363,10 @@ class PreparedProbabilityMask:
                 expected_shape=self._shape,
                 expected_limited=self._limited,
                 expected_limits_dtype=self._limits_dtype,
-                expected_device=self._device,
+                expected_device_type=self._device_type,
                 require_source_disjoint=True,
             )
-            _validate_runtime_storage(
+            _validate_runtime_mask(
                 eff_src,
                 dst,
                 valid,
@@ -1741,21 +1378,19 @@ class PreparedProbabilityMask:
                 vocab,
                 self._limited,
                 self._limits_dtype_bits(),
-                device_type,
-                device_index,
-                require_staged,
-                stage_token,
-                staged_marker,
+                self._device_type,
+                exec_mode,
+                handle,
             )
-        try:
-            if self.kernel is not None:
-                with _launch_device_context(*self.kernel.args):
-                    self.kernel()
-        finally:
-            if not traced:
-                _invalidate_overlapping_staged(_tensor_byte_span(dst, allow_data_ptr=True))
-        if traced:
-            _track_dest_provenance(dst, stage_token)
+        except Exception:
+            if self.snapshot is not None:
+                eff_inner, _ = _unwrap_tensor(eff_src)
+                if not eff_inner.is_meta and not is_fake(eff_inner):
+                    _evict_owner(handle)
+            raise
+        if self.kernel is not None:
+            with _launch_device_context(*self.kernel.args):
+                self.kernel()
 
     def run_disjoint(self, source, destination, valid, limits, dummy):
         if not self.prepared:
@@ -1772,14 +1407,12 @@ class PreparedProbabilityMask:
             expected_shape=self._shape,
             expected_limited=self._limited,
             expected_limits_dtype=self._limits_dtype,
-            expected_device=self._device,
+            expected_device_type=self._device_type,
             require_source_disjoint=True,
         )
-        traced = torch.compiler.is_compiling() or get_proxy_mode() is not None
-        if traced:
+        if _is_traced():
             batch, columns, vocab = self._shape
-            device_type, device_index = self._device_spec()
-            _guard_storage(
+            _validate_compiled_mask(
                 source,
                 destination,
                 valid,
@@ -1791,27 +1424,23 @@ class PreparedProbabilityMask:
                 vocab,
                 self._limited,
                 self._limits_dtype_bits(),
-                device_type,
-                device_index,
-                False,
-                self._stage_token,
-                None,
+                self._device_type,
+                _VALIDATE_EXECUTE,
+                0,
             )
         else:
-            _invalidate_overlapping_staged(_tensor_byte_span(destination, allow_data_ptr=True))
-        try:
-            if self.kernel is not None:
-                args = (source, destination, valid, valid if limits is None else limits, dummy)
-                with _launch_device_context(*args):
-                    launch_triton(
-                        self.kernel.kernel,
-                        self.kernel.compiled,
-                        args,
-                        self.kernel.grid,
-                        **self.kernel.options,
-                    )
-        finally:
-            if not traced:
-                _invalidate_overlapping_staged(_tensor_byte_span(destination, allow_data_ptr=True))
-        if traced:
-            _track_dest_provenance(destination, self._stage_token)
+            with _STAGED_LOCK:
+                _invalidate_overlapping_staged_locked(
+                    destination.device,
+                    _tensor_byte_span(destination, allow_data_ptr=True),
+                )
+        if self.kernel is not None:
+            args = (source, destination, valid, valid if limits is None else limits, dummy)
+            with _launch_device_context(*args):
+                launch_triton(
+                    self.kernel.kernel,
+                    self.kernel.compiled,
+                    args,
+                    self.kernel.grid,
+                    **self.kernel.options,
+                )
