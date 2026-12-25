@@ -23,6 +23,8 @@ import triton
 import triton.language as tl
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.functional_tensor import FunctionalTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 
 def pack_width(world, heads, head_dim):
@@ -105,19 +107,33 @@ def _merge(Received, Partial, Lse, Output, Rank, received_stride: tl.int64, pack
              result.to(Output.dtype.element_ty), mask=valid_rank & col_mask)
 
 
+def _unwrap_tensor(value):
+    while isinstance(value, torch.Tensor):
+        if isinstance(value, FunctionalTensor):
+            value = value.elem
+        elif torch._is_functional_tensor(value):
+            torch._sync(value)
+            value = torch._from_functional_tensor(value)
+        elif torch._C._functorch.is_functorch_wrapped_tensor(value):
+            value = torch._C._functorch.get_unwrapped(value)
+        else:
+            return value
+    return value
+
+
 def _launch_device_context(device, *tensors):
     if torch.compiler.is_dynamo_compiling():
         return torch.cuda.device(device)
-    if device.type != "cuda" or detect_fake_mode(tensors) is not None or not torch.cuda.is_available():
+    unwrapped = tuple(_unwrap_tensor(t) for t in tensors if isinstance(t, torch.Tensor))
+    if (device.type != "cuda" or detect_fake_mode(unwrapped) is not None
+            or any(is_fake(t) for t in unwrapped) or not torch.cuda.is_available()):
         return contextlib.nullcontext()
     return torch.cuda.device(device)
 
 
 def _launch(kernel, grid, args, **meta):
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
     with _launch_device_context(args[0].device, *args):
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None or is_fake(args[0]):
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None or is_fake(_unwrap_tensor(args[0])):
             torch.library.wrap_triton(kernel)[grid](*args, **meta)
         else:
             kernel[grid](*args, **meta)
@@ -153,14 +169,17 @@ def _validate_buffer(name, tensor, device, rows, width, *, writable):
 
 def _validate_output(output, device, rows, local, dim):
     if (not isinstance(output, torch.Tensor) or output.layout != torch.strided or output.device != device
-            or output.dtype != torch.bfloat16 or output.shape != (rows, local, dim) or output.stride(2) != 1
-            or output.stride(0) < 0 or output.stride(1) < 0
-            or (rows and local > 1 and output.stride(1) < dim)
-            or (rows > 1 and output.stride(0) < (local - 1) * output.stride(1) + dim)):
+            or output.dtype != torch.bfloat16 or output.shape != (rows, local, dim) or output.stride(2) != 1):
+        raise ValueError("output requires disjoint BF16 rows and heads with unit inner stride on the partial device")
+    row_stride, head_stride = output.stride()[:2]
+    if (row_stride < 0 or head_stride < 0 or (rows and local > 1 and head_stride < dim)
+            or (rows > 1 and row_stride < (local - 1) * head_stride + dim
+                and (row_stride < dim or (local > 1 and head_stride < (rows - 1) * row_stride + dim)))):
         raise ValueError("output requires disjoint BF16 rows and heads with unit inner stride on the partial device")
 
 
 def _byte_span(tensor):
+    tensor = _unwrap_tensor(tensor)
     size = tensor.element_size()
     if is_fake(tensor) or tensor.is_meta:
         storage = tensor.untyped_storage()._cdata
@@ -185,7 +204,7 @@ def _check_disjoint(destination, *inputs):
 
 def _validate_storage(destination: torch.Tensor, partial: torch.Tensor, lse: torch.Tensor,
                       rank: torch.Tensor, received: torch.Tensor | None) -> None:
-    buffer = destination if received is None else received
+    buffer = _unwrap_tensor(destination if received is None else received)
     if buffer.storage_offset() % 2 or (not is_fake(buffer) and not buffer.is_meta and buffer.data_ptr() % 4):
         raise ValueError("head pack FP32 tails require 4-byte alignment")
     if received is None:
@@ -200,6 +219,13 @@ _guard_storage.register_fake(_validate_storage)
 _guard_storage.register_effect(torch.library.EffectType.ORDERED)
 
 
+def _check_storage(destination, partial, lse, rank, received):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        _guard_storage(destination, partial, lse, rank, received)
+    else:
+        _validate_storage(destination, partial, lse, rank, received)
+
+
 def pack(partial, lse, send, rank, world):
     """Write every other rank's head shard of `partial` [rows, H, D] and `lse` [rows, H] into `send` [rows, width].
 
@@ -207,8 +233,7 @@ def pack(partial, lse, send, rank, world):
     """
     rows, local, dim, width = _validate_inputs(partial, lse, rank, world)
     _validate_buffer("send", send, partial.device, rows, width, writable=True)
-    check = _guard_storage if torch.compiler.is_dynamo_compiling() else _validate_storage
-    check(send, partial, lse, rank, None)
+    _check_storage(send, partial, lse, rank, None)
     if rows == 0:
         return
     _launch(_pack, (rows, world - 1, local),
@@ -221,8 +246,7 @@ def merge(received, partial, lse, output, rank, world):
     rows, local, dim, width = _validate_inputs(partial, lse, rank, world)
     _validate_buffer("received", received, partial.device, rows, world * width, writable=False)
     _validate_output(output, partial.device, rows, local, dim)
-    check = _guard_storage if torch.compiler.is_dynamo_compiling() else _validate_storage
-    check(output, partial, lse, rank, received)
+    _check_storage(output, partial, lse, rank, received)
     if rows == 0:
         return
     _launch(_merge, (rows, local),
@@ -323,6 +347,7 @@ class PreparedLseReduceScatter:
             _check_disjoint(self.received, partial, lse, rank, self.send)
             _check_disjoint(output, self.send)
             self.output, self.rank, self.world = output, rank, world
+            self.prepared_geometry = (rows, local * world, dim)
             self.gather = PreparedAllGather(self.send, self.received, runtime=runtime, session=session,
                                             coordinator=coordinator, name=f"{name}.gather")
             return
@@ -351,25 +376,44 @@ class PreparedLseReduceScatter:
         _OWNERS[self.handle] = self
 
     def functional(self, *, session):
-        self.output_layout = tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype
-        self.output = None
-        if self.roce:
-            self.send_layout = tuple(self.send.shape), tuple(self.send.stride()), self.send.dtype
-            self.send = self.received = None
-            self.gather.functional(session=session)
+        if self.output is not None:
+            self.output_layout = tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype
+            self.output = None
+            if self.roce:
+                self.send_layout = tuple(self.send.shape), tuple(self.send.stride()), self.send.dtype
+                self.send = self.received = None
+                self.gather.functional(session=session)
         return self
 
     def __call__(self, partial, lse):
-        output = self.output
-        if output is None:
-            output = torch.empty_strided(self.output_layout[0], self.output_layout[1], dtype=self.output_layout[2], device=partial.device)
         if self.roce:
+            rows, local, dim, _ = _validate_inputs(partial, lse, self.rank, self.world)
+            if (rows, local * self.world, dim) != self.prepared_geometry:
+                raise ValueError("RoCE head combination inputs must match the prepared geometry")
+            if self.send is not None:
+                _check_storage(self.send, partial, lse, self.rank, None)
+            if self.received is not None:
+                _check_storage(self.received, partial, lse, self.rank, None)
+            if self.output is not None and self.received is not None:
+                _check_storage(self.output, partial, lse, self.rank, self.received)
+            output = self.output
+            if output is None:
+                output = torch.empty_strided(
+                    self.output_layout[0], self.output_layout[1],
+                    dtype=self.output_layout[2], device=partial.device,
+                )
             send = self.send
             if send is None:
-                send = torch.empty_strided(self.send_layout[0], self.send_layout[1], dtype=self.send_layout[2], device=partial.device)
+                send = torch.empty_strided(
+                    self.send_layout[0], self.send_layout[1],
+                    dtype=self.send_layout[2], device=partial.device,
+                )
             pack(partial, lse, send, self.rank, self.world)
             received = self.gather(send)
             merge(received, partial, lse, output, self.rank, self.world)
             return output
+        output = self.output
+        if output is None:
+            output = torch.empty_strided(self.output_layout[0], self.output_layout[1], dtype=self.output_layout[2], device=partial.device)
         _lse_reduce_scatter(partial, lse, output, self.handle)
         return output

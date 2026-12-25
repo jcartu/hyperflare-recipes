@@ -18,6 +18,7 @@ CUDA_GATE = pytest.mark.skipif(
 )
 
 
+@CUDA_GATE
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("dim,pad", [(512, 0), (72, 4), (136, 4), (192, 4), (576, 4)])
 def test_each_rank_merges_its_head_shard_from_every_ranks_partial(world, dim, pad):
@@ -245,3 +246,88 @@ def test_inductor_fullgraph_writes_both_pack_regions_in_place(padding):
     check_buffers()
     assert_cuda_graph_zero_alloc_replay(lambda: compiled(*args), reset=reset)
     check_buffers()
+
+
+@CUDA_GATE
+def test_cuda_head_major_output_fx_rebind_and_roce_pre_gather_guards(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import collectives, head_exchange as exchange
+
+    # 1. Head-major BF16 output (2, 4, 8) with strides (8, 16, 1) matches exact LSE merge on CUDA.
+    world, rows, heads, dim = 2, 2, 8, 8
+    width = exchange.pack_width(world, heads, dim)
+    partials = [torch.randn((rows, heads, dim), dtype=torch.bfloat16, device="cuda") for _ in range(world)]
+    lses = [torch.zeros((rows, heads), dtype=torch.float32, device="cuda") for _ in range(world)]
+    sends = [torch.empty((rows, width), dtype=torch.bfloat16, device="cuda") for _ in range(world)]
+    for r in range(world):
+        exchange.pack(partials[r], lses[r], sends[r], torch.tensor([r], device="cuda"), world)
+    received = torch.cat(sends, dim=1).contiguous()
+    raw_out = torch.full((rows * (heads // world) * dim,), -7, dtype=torch.bfloat16, device="cuda")
+    head_major_out = raw_out.as_strided((rows, heads // world, dim), (dim, rows * dim, 1))
+    exchange.merge(received, partials[0], lses[0], head_major_out, torch.tensor([0], device="cuda"), world)
+    expected = ((partials[0].float() + partials[1].float()) / 2).bfloat16()[:, : heads // world, :]
+    torch.testing.assert_close(head_major_out, expected, rtol=1e-2, atol=1e-2)
+
+    # 2. Direct make_fx trace rejects odd-offset BF16 rebound staging on CUDA before Triton writes.
+    def run_fx(p, lse_t, s, rcv, o, rk):
+        exchange.pack(p, lse_t, s, rk, world)
+        exchange.merge(rcv, p, lse_t, o, rk, world)
+        return s, o
+
+    rk0 = torch.tensor([0], device="cuda")
+    gm = make_fx(run_fx, tracing_mode="fake")(partials[0], lses[0], sends[0], received, head_major_out, rk0)
+    odd_send_backing = torch.full((sends[0].numel() + 1,), -13, dtype=torch.bfloat16, device="cuda")
+    odd_send = odd_send_backing[1:].view_as(sends[0])
+    out_sentinel = torch.full_like(head_major_out, 19)
+    with pytest.raises(ValueError, match="alignment"):
+        gm(partials[0], lses[0], odd_send, received, out_sentinel, rk0)
+    torch.cuda.synchronize()
+    assert (odd_send == -13).all() and (out_sentinel == 19).all()
+
+    odd_recv_backing = torch.full((received.numel() + 1,), -17, dtype=torch.bfloat16, device="cuda")
+    odd_recv = odd_recv_backing[1:].view_as(received)
+    with pytest.raises(ValueError, match="alignment"):
+        gm(partials[0], lses[0], sends[0], odd_recv, out_sentinel, rk0)
+    torch.cuda.synchronize()
+    assert (out_sentinel == 19).all()
+
+    # 3. Bound RoCE PreparedLseReduceScatter rejects aliased partial/lse and short rows before pack/gather,
+    #    keeping gather_calls == 0 and destination sentinels untouched on CUDA.
+    gather_mock = Mock(return_value=received)
+    monkeypatch.setattr(collectives, "_roce", lambda rt: True)
+    monkeypatch.setattr(collectives, "PreparedAllGather", lambda *a, **kw: gather_mock)
+    send_backing = torch.full((partials[0].numel(),), -11, dtype=torch.bfloat16, device="cuda")
+    send_buf = send_backing[: rows * width].view(rows, width)
+    recv_buf = torch.full((rows, world * width), -15, dtype=torch.bfloat16, device="cuda")
+    out_backing = torch.full((partials[0].numel(),), -19, dtype=torch.bfloat16, device="cuda")
+    out_buf = out_backing[: rows * (heads // world) * dim].view(rows, heads // world, dim)
+    prepared = exchange.PreparedLseReduceScatter(
+        partials[0], lses[0], out_buf,
+        runtime=SimpleNamespace(world_size=world), session=None, coordinator=None,
+        name="roce", staging=(send_buf, recv_buf), rank=rk0,
+    )
+    aliased_partial_send = send_backing.view_as(partials[0])
+    aliased_partial_recv = recv_buf.view(-1)[: partials[0].numel()].view_as(partials[0])
+    aliased_partial_out = out_backing.view_as(partials[0])
+    aliased_lse_recv = recv_buf.view(torch.float32).flatten()[: lses[0].numel()].view_as(lses[0])
+    aliased_lse_out = out_buf.view(torch.float32).flatten()[: lses[0].numel()].view_as(lses[0])
+    aliased_lse_send = send_buf.view(torch.float32).flatten()[: lses[0].numel()].view_as(lses[0])
+    for bad_partial, bad_lse in (
+        (aliased_partial_send, lses[0]),
+        (aliased_partial_recv, lses[0]),
+        (aliased_partial_out, lses[0]),
+        (partials[0], aliased_lse_recv),
+        (partials[0], aliased_lse_out),
+        (partials[0], aliased_lse_send),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(bad_partial, bad_lse)
+    with pytest.raises(ValueError, match="prepared geometry"):
+        prepared(partials[0][:1], lses[0][:1])
+    torch.cuda.synchronize()
+    assert gather_mock.call_count == 0
+    assert (send_buf == -11).all() and (recv_buf == -15).all() and (out_buf == -19).all()

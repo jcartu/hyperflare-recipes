@@ -219,8 +219,13 @@ def test_fake_cuda_traces_only_nonempty_exchanges(monkeypatch, rows, dim, dtype,
         monkeypatch.setattr(torch.cuda, "device", forbid_cuda)
         monkeypatch.setattr(torch.cuda, "_lazy_init", forbid_cuda)
         graph = make_fx(run, tracing_mode="fake")(x.partial, x.lse, x.send, x.received, x.output, x.rank)
-    calls = [n for n in graph.graph.nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
+    nodes = list(graph.graph.nodes)
+    guards = [n for n in nodes if n.target is torch.ops.flare.head_exchange_guard_storage.default]
+    calls = [n for n in nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
+    assert len(guards) == 2
     assert len(calls) == (2 if rows else 0)
+    if rows:
+        assert nodes.index(guards[0]) < nodes.index(calls[0]) < nodes.index(guards[1]) < nodes.index(calls[1])
     for call, tensors in zip(calls, ({"Partial", "Lse", "Rank", "Send"}, {"Received", "Partial", "Lse", "Output", "Rank"})):
         args = call.kwargs["kwargs"]
         assert {name for name, arg in args.items() if isinstance(arg, torch.fx.Node)} == tensors
@@ -258,6 +263,146 @@ def test_inductor_storage_guard_rechecks_real_addresses_on_graph_reuse():
     compiled(send, x.lse)
     with pytest.raises(ValueError, match="overlap"):
         compiled(send, lse)
+
+
+def test_direct_fx_trace_rejects_misaligned_rebound_staging_before_mutation(monkeypatch):
+    def run(partial, lse, send, received, output, rank):
+        exchange.pack(partial, lse, send, rank, 2)
+        exchange.merge(received, partial, lse, output, rank, 2)
+        return send, output
+
+    with FakeTensorMode():
+        x = _operands(rows=2, heads=8, dim=8)
+        graph = make_fx(run, tracing_mode="fake")(x.partial, x.lse, x.send, x.received, x.output, x.rank)
+
+    nodes = list(graph.graph.nodes)
+    guards = [n for n in nodes if n.target is torch.ops.flare.head_exchange_guard_storage.default]
+    calls = [n for n in nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
+    assert len(guards) == 2 and len(calls) == 2
+    assert nodes.index(guards[0]) < nodes.index(calls[0]) < nodes.index(guards[1]) < nodes.index(calls[1])
+
+    # Replace Triton wrapper nodes with destination-mutating sentinels to test FX graph rebinding on CPU.
+    mutated = []
+
+    def fake_triton_call(*args, **kwargs):
+        mutated.append(kwargs.get("kernel_idx"))
+        return {}
+
+    for node in calls:
+        node.target = fake_triton_call
+    graph.recompile()
+
+    real = _operands(rows=2, heads=8, dim=8, device="cpu")
+    odd_send_buf = torch.full((real.send.numel() + 1,), -13, dtype=torch.bfloat16)
+    odd_send = odd_send_buf[1:].view_as(real.send)
+    assert odd_send.shape == real.send.shape and odd_send.stride() == real.send.stride()
+    assert odd_send.storage_offset() == 1 and odd_send.data_ptr() % 4 == 2
+    real.output.fill_(19)
+    with pytest.raises(ValueError, match="alignment"):
+        graph(real.partial, real.lse, odd_send, real.received, real.output, real.rank)
+    assert mutated == []
+    assert (odd_send == -13).all() and (real.output == 19).all()
+
+    odd_recv_buf = torch.full((real.received.numel() + 1,), -17, dtype=torch.bfloat16)
+    odd_recv = odd_recv_buf[1:].view_as(real.received)
+    with pytest.raises(ValueError, match="alignment"):
+        graph(real.partial, real.lse, real.send, odd_recv, real.output, real.rank)
+    assert len(mutated) == 1
+    assert (real.output == 19).all()
+
+
+def test_roce_call_rejects_aliased_partial_and_short_inputs_before_pack_or_gather(roce, monkeypatch):
+    # 1. Bound RoCE rejects a new partial or lse overlapping send, receive, or output before pack or gather.
+    with FakeTensorMode():
+        x = _operands(rows=2, heads=8, dim=8)
+        gather = Mock(return_value=x.received)
+        roce.return_value = gather
+        prepared = _roce(x)
+        pack_calls = []
+        monkeypatch.setattr(exchange, "pack", lambda *a, **kw: pack_calls.append(a))
+
+        send_backing = torch.empty(x.partial.numel(), dtype=torch.bfloat16, device=x.partial.device)
+        saved_send = prepared.send
+        prepared.send = send_backing[: x.send.numel()].view_as(x.send)
+        partial_from_send = send_backing.view_as(x.partial)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(partial_from_send, x.lse)
+        prepared.send = saved_send
+        assert pack_calls == [] and gather.call_count == 0
+
+        partial_from_recv = x.received.view(-1)[: x.partial.numel()].view_as(x.partial)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(partial_from_recv, x.lse)
+        assert pack_calls == [] and gather.call_count == 0
+
+        lse_from_send = x.send.view(torch.float32).flatten()[: x.lse.numel()].view_as(x.lse)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(x.partial, lse_from_send)
+        assert pack_calls == [] and gather.call_count == 0
+
+        lse_from_recv = x.received.view(torch.float32).flatten()[: x.lse.numel()].view_as(x.lse)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(x.partial, lse_from_recv)
+        assert pack_calls == [] and gather.call_count == 0
+
+        # Output is smaller than partial; construct an equally shaped partial and lse overlapping output.
+        backing = torch.empty(x.partial.numel(), dtype=torch.bfloat16, device=x.partial.device)
+        prepared.output = backing[: x.output.numel()].view_as(x.output)
+        partial_from_out = backing.view_as(x.partial)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(partial_from_out, x.lse)
+        lse_from_out = prepared.output.view(torch.float32).flatten()[: x.lse.numel()].view_as(x.lse)
+        with pytest.raises(ValueError, match="overlap"):
+            prepared(x.partial, lse_from_out)
+        assert pack_calls == [] and gather.call_count == 0
+
+    # 2. Both bound and functional RoCE reject short inputs (rows=1 vs prepared rows=2) before allocating, packing, or gathering.
+    with FakeTensorMode():
+        x2 = _operands(rows=2, heads=8, dim=8)
+        short_partial, short_lse = x2.partial[:1], x2.lse[:1]
+        gather2 = Mock(return_value=x2.received)
+        roce.return_value = gather2
+        bound = _roce(x2)
+        pack_calls2 = []
+        monkeypatch.setattr(exchange, "pack", lambda *a, **kw: pack_calls2.append(a))
+        with pytest.raises(ValueError, match="prepared geometry"):
+            bound(short_partial, short_lse)
+        assert pack_calls2 == [] and gather2.call_count == 0
+
+        func = _roce(x2).functional(session=None)
+        monkeypatch.setattr(torch, "empty_strided", lambda *a, **kw: pytest.fail("allocated on short input"))
+        with pytest.raises(ValueError, match="prepared geometry"):
+            func(short_partial, short_lse)
+        assert pack_calls2 == [] and gather2.call_count == 0
+
+
+def test_merge_accepts_disjoint_head_major_output_and_rejects_overlapping_views():
+    # Head-major BF16 output (2, 4, 8) with strides (8, 16, 1) has 64 distinct addresses.
+    raw = torch.empty(64, dtype=torch.bfloat16)
+    head_major = raw.as_strided((2, 4, 8), (8, 16, 1))
+    exchange._validate_output(head_major, raw.device, 2, 4, 8)
+
+    # Overlapping head-major strides (8, 12, 1) and overlapping row-major strides (24, 8, 1) fail.
+    with pytest.raises(ValueError, match="disjoint"):
+        exchange._validate_output(raw.as_strided((2, 4, 8), (8, 12, 1)), raw.device, 2, 4, 8)
+    with pytest.raises(ValueError, match="disjoint"):
+        exchange._validate_output(raw.as_strided((2, 4, 8), (24, 8, 1)), raw.device, 2, 4, 8)
+
+    # Numerical merge parity into head-major output via Triton interpreter.
+    ranks = [_operands(rows=2, heads=8, dim=8, device="cpu", world=2) for _ in range(2)]
+    for rank, x in enumerate(ranks):
+        x.rank.fill_(rank)
+        x.partial.copy_(torch.arange(x.partial.numel()).view_as(x.partial) % 13 + rank)
+        x.lse.zero_()
+        _interpret(x, True)
+    expected = (ranks[0].partial + ranks[1].partial) / 2
+    dst = ranks[0]
+    dst.received.copy_(torch.cat([r.send for r in ranks], dim=1))
+    dst_raw = torch.full((64,), -7, dtype=torch.bfloat16)
+    dst.output = dst_raw.as_strided((2, 4, 8), (8, 16, 1))
+    exchange._validate_output(dst.output, dst.output.device, 2, 4, 8)
+    _interpret(dst, False)
+    assert torch.equal(dst.output, expected[:, :4, :])
 
 
 def test_device_context_skips_cuda_for_fake_tensor_outside_mode(monkeypatch):
