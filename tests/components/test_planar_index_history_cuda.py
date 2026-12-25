@@ -9,11 +9,74 @@ import pytest
 import torch
 
 from hyperflare_recipes.components import planar_index_history as pih
+from .test_planar_index_history import (
+    _history_steps,
+    check_invalid_ranks,
+    operands,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an explicitly assigned CUDA device",
 )
+
+
+@pytest.mark.parametrize("world", [2, 4, 8, 16])
+def test_invalid_rank_skips_poisoned_peers_and_releases_signals(world):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+    check_invalid_ranks(world, "cuda")
+
+
+@pytest.mark.parametrize("world", [2, 4, 8, 16])
+@torch.no_grad()
+def test_compiled_planar_history_mutates_peer_visible_bytes_in_place(world):
+    from torch._inductor.utils import run_and_get_code
+
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+    with torch.device("cuda"):
+        values = operands(world, world)
+    cache, table, end, _, stage, addresses, output, _ = values
+    generator = torch.Generator(device=cache.device).manual_seed(670)
+    cache.random_(0, 256, generator=generator)
+    # Rank zero packs into the address read by the unpack kernel. Other owners
+    # have already published their pages on the same device.
+    peers = [torch.empty_like(stage).random_(0, 256, generator=generator) for _ in range(world - 1)]
+    addresses.copy_(torch.tensor([stage.data_ptr(), *(peer.data_ptr() for peer in peers)]))
+    end.fill_(output.shape[0] * 64)
+    history = pih.PreparedPlanarIndexHistory(*values, runtime=None, session=None, coordinator=None, name="index")
+    compiled = torch.compile(history, backend="inductor", fullgraph=True, dynamic=False)
+    for page in (1, 2):
+        table.fill_(page)
+        stage.fill_(201)
+        output.fill_(173)
+        if page == 1:
+            result, codes = run_and_get_code(compiled)
+            launches = [line for code in codes for line in code.splitlines() if ".run(" in line]
+            assert any("_pack" in line for line in launches) and any("_unpack" in line for line in launches)
+            assert not any("clone" in line or "aten.copy_(" in line or "aten.copy_.default(" in line
+                           for code in codes for line in code.splitlines() if not line.lstrip().startswith("#"))
+        else:
+            # A fused copy may have no ATen call. Even one stage clone would
+            # allocate at least stage.nbytes, unlike the eight-lane signals.
+            before = torch.cuda.memory_stats(cache.device)["allocated_bytes.all.allocated"]
+            result = compiled()
+            after = torch.cuda.memory_stats(cache.device)["allocated_bytes.all.allocated"]
+            assert after - before < stage.nbytes
+        assert result is output
+        local = cache[2 * page:2 * page + 2].repeat(table.numel(), 1)
+        assert torch.equal(stage, local)
+        sources = [local, *peers]
+        keys = torch.stack([src[:, :8192].reshape(-1, 128) for src in sources], dim=1)
+        scales = torch.stack([src[:, 8192:].reshape(-1, 4) for src in sources], dim=1)
+        assert torch.equal(output[:, :8192], keys.reshape(-1, 8192))
+        assert torch.equal(output[:, 8192:], scales.reshape(-1, 256))
+
+    for kernel, grid, args, options in _history_steps(values):
+        if kernel in (pih._unpack, pih._unpack_direct_or_mrd, pih._twohop_hop2_or_unpack, pih._twohop_unpack_tail):
+            binary = kernel[grid](*args, **options)
+            assert binary.n_spills == 0, kernel.__name__
 
 
 def _planar_token_slice(buf_pages, token_idx):
