@@ -3,10 +3,9 @@
 
 """Ring commit geometry, SM120 cache policy, and exact staged record transfers."""
 
-from contextlib import nullcontext
-
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 import triton
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
@@ -87,6 +86,42 @@ def test_staging_rejects_noncontiguous_record_bytes():
             operation(torch.empty_like(operation.rows), staging=staging, rows=operation.rows, starts=operation.starts)
 
 
+def test_fake_cuda_tracing_bypasses_physical_device_switch(monkeypatch):
+    device = torch.device("cuda:0")
+    fake_mode = FakeTensorMode()
+    with fake_mode:
+        backing = torch.empty_strided((4, 128), (128, 1), dtype=torch.uint8, device=device)
+        rows = torch.empty(2, dtype=torch.int64, device=device)
+        starts = torch.empty_like(rows)
+        counts = torch.empty_like(rows, dtype=torch.int32)
+        workspace = torch.empty((2, 2, 8 * 16), dtype=torch.uint8, device=device)
+        operation = ring_commit.PreparedRingCommit(
+            backing, (8, 64), rows, starts, token_capacity=5, window_tokens=3, record_bytes=16, staging=workspace
+        ).functional()
+        # Trace directly with torch.cuda.device intact under FakeTensorMode.
+        operation(counts, staging=workspace, rows=rows, starts=starts)
+
+    # Verify make_fx(..., tracing_mode="fake") records the Triton wrapper with torch.cuda.device intact.
+    gm = make_fx(
+        lambda c, s, r, st: operation(c, staging=s, rows=r, starts=st),
+        tracing_mode="fake",
+    )(counts, workspace, rows, starts)
+    assert any("triton_kernel_wrapper" in str(node.target) for node in gm.graph.nodes)
+
+    # Guard torch.cuda.device so even on a CUDA host no physical device switch occurs during fake tracing.
+    def _forbid_device_switch(*args, **kwargs):
+        raise AssertionError("torch.cuda.device must not be called during fake tracing")
+
+    monkeypatch.setattr(torch.cuda, "device", _forbid_device_switch)
+    with fake_mode:
+        operation(counts, staging=workspace, rows=rows, starts=starts)
+    gm_guarded = make_fx(
+        lambda c, s, r, st: operation(c, staging=s, rows=r, starts=st),
+        tracing_mode="fake",
+    )(counts, workspace, rows, starts)
+    assert any("triton_kernel_wrapper" in str(node.target) for node in gm_guarded.graph.nodes)
+
+
 @pytest.mark.parametrize("record,block,use_u64", [(524, 1024, False), (528, 128, True)])
 def test_sm120_evicts_staged_loads_and_backing_stores_first(record, block, use_u64):
     if isinstance(ring_commit._commit, InterpretedFunction):
@@ -150,7 +185,6 @@ def test_interpreted_request_major_commit_matches_sequential_writes(
         operation = _prepare(record=record, offsets=offsets, shape=backing.shape, strides=backing.stride(),
                              batch=batch).functional()
     operation.backing, operation.offsets = backing, torch.tensor(offsets)
-    monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setattr(ring_commit, "_commit", InterpretedFunction(ring_commit._commit.fn))
     monkeypatch.setattr(interpreter_builder, "create_masked_store", check_store)
     rows, starts, counts = torch.tensor(requests, dtype=torch.int64).unbind(1)
