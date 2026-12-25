@@ -174,6 +174,13 @@ def _validate_bindings(scores, lengths, indices, output_scores, output_indices):
 
 
 def _check_disjoint(*operands):
+    # Use `is` rather than `id()` so Dynamo resolves identity on in-graph tensors without ID_MATCH guards.
+    # Distinct view objects sharing storage remain unchecked under tracing.
+    for index in range(3, len(operands)):
+        target = operands[index]
+        for other in operands[:index]:
+            if target is other:
+                raise ValueError('ordered row top-k outputs and metadata must be disjoint from all live operands')
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         return
     spans = []
@@ -191,6 +198,14 @@ def _check_disjoint(*operands):
         if index >= 3 and any(storage == other and begin < hi and lo < end for other, lo, hi in spans):
             raise ValueError('ordered row top-k outputs and metadata must be disjoint from all live operands')
         spans.append((storage, begin, end))
+
+
+def _check_fake_modes(*operands):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return
+    fake_modes = {tensor.fake_mode if isinstance(tensor, FakeTensor) else None for tensor in operands}
+    if len(fake_modes) != 1:
+        raise ValueError('ordered row top-k operands must not mix real and FakeTensor modes')
 
 
 def validate_ordered_topk(scores, lengths, indices, output_scores, output_indices, cutoffs, greater, ties):
@@ -232,6 +247,7 @@ class PreparedOrderedRowTopK:
         if type(radix) is not bool or radix and width > 32768:
             raise ValueError('radix must be a bool and requires width <= 32768 when enabled')
         _check_disjoint(scores, lengths, indices, output_scores, output_indices)
+        _check_fake_modes(scores, lengths, indices, output_scores, output_indices)
         self.rows, self.width, self.topk = rows, width, topk
         self.radix, self.device = radix, scores.device
         self.tiles = triton.cdiv(width, _TILE)
@@ -267,13 +283,7 @@ class PreparedOrderedRowTopK:
                 raise ValueError('ordered row top-k requires scores, lengths and indices together')
             _require_strided(scores, lengths, indices)
             _validate_inputs(scores, lengths, indices, self.rows, self.width, getattr(self, 'device', scores.device))
-            if not torch.compiler.is_compiling() and get_proxy_mode() is None:
-                fake_modes = {
-                    tensor.fake_mode if isinstance(tensor, FakeTensor) else None
-                    for tensor in (scores, lengths, indices)
-                }
-                if len(fake_modes) != 1:
-                    raise ValueError('ordered row top-k explicit inputs must not mix real and FakeTensor modes')
+            _check_fake_modes(scores, lengths, indices)
             output_scores = scores.new_empty((self.rows, self.topk))
             output = scores.new_empty((self.rows, self.topk), dtype=torch.int32)
             cutoffs = scores.new_empty((self.rows,), dtype=torch.int32)

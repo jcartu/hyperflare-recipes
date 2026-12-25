@@ -287,18 +287,40 @@ def test_distinct_storage_wrappers_detect_byte_overlap_before_preparation():
 
 
 def test_metadata_tracing_does_not_inspect_storage():
+    from torch._dynamo.testing import CompileCounter
     from torch.fx.experimental.proxy_tensor import make_fx
     from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
 
     def checked_ids(*operands):
-        validate_ordered_topk(*operands)
+        # Exercise in-graph computed scores and freshly allocated metadata under fullgraph=True.
+        scores = operands[0] + 0.0
+        ties = torch.empty_like(operands[7])
+        validate_ordered_topk(scores, *operands[1:7], ties)
         return operands[4] + 1
 
     operands = metadata_inputs(width=1024, topk=512)
     operands[4].zero_()
-    operands[7] = operands[6]
-    for call in (make_fx(checked_ids)(*operands), torch.compile(checked_ids, backend='eager', fullgraph=True)):
-        assert torch.equal(call(*operands), torch.ones_like(operands[4]))
+    traced = make_fx(checked_ids)(*operands)
+    assert torch.equal(traced(*operands), torch.ones_like(operands[4]))
+
+    counter = CompileCounter()
+    compiled = torch.compile(checked_ids, backend=counter, fullgraph=True)
+    for call_operands in (operands, metadata_inputs(width=1024, topk=512)):
+        call_operands[4].zero_()
+        assert torch.equal(compiled(*call_operands), torch.ones_like(call_operands[4]))
+    assert counter.frame_count == 1
+
+    # Identical mutable operand objects must still be rejected during tracing.
+    def checked_raw(*ops):
+        validate_ordered_topk(*ops)
+        return ops[4] + 1
+
+    duplicate = list(operands)
+    duplicate[7] = duplicate[6]
+    with pytest.raises(ValueError, match='must be disjoint from all live operands'):
+        make_fx(checked_raw)(*duplicate)
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match='must be disjoint from all live operands'):
+        torch.compile(checked_raw, backend='eager', fullgraph=True)(*duplicate)
 
 
 @pytest.mark.parametrize('index', range(3, 8))
@@ -423,6 +445,29 @@ def test_invalid_explicit_inputs_fail_before_allocation_or_launch(monkeypatch, l
     assert not launches
 
 
+def test_mixed_fake_modes_in_constructor_fail_before_scratch_allocation(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    monkeypatch.setattr(component, 'PreparedRowTopK', Mock(side_effect=AssertionError('constructed selector')))
+    buffers = SimpleNamespace(zeros=Mock(side_effect=AssertionError('reserved scratch for mixed FakeTensor modes')))
+    real = metadata_inputs('cpu', width=1024, topk=512)[:5]
+    with FakeTensorMode():
+        fake_a = metadata_inputs('cuda:0', width=1024, topk=512)[:5]
+        fake_cpu_a = metadata_inputs('cpu', width=1024, topk=512)[:5]
+    with FakeTensorMode():
+        fake_b = metadata_inputs('cuda:0', width=1024, topk=512)[:5]
+
+    for bindings in (
+        (fake_a[0], fake_b[1], fake_a[2], fake_a[3], fake_a[4]),
+        (fake_a[0], fake_a[1], fake_a[2], fake_b[3], fake_a[4]),
+        (fake_cpu_a[0], real[1], fake_cpu_a[2], fake_cpu_a[3], fake_cpu_a[4]),
+    ):
+        with pytest.raises(ValueError, match='FakeTensor'):
+            component.PreparedOrderedRowTopK(*bindings, session=None, name='ordered', buffers=buffers, radix=True)
+    buffers.zeros.assert_not_called()
+
+
 def test_mixed_real_and_fake_explicit_inputs_fail_before_allocation(monkeypatch, launches):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -465,6 +510,59 @@ def test_escaped_fake_cuda_inputs_keep_outputs_and_scratch_fake(monkeypatch, lau
     for tensor in (*launches[-1][2], selected, scores):
         assert isinstance(tensor, FakeTensor) and tensor.fake_mode is mode
         assert tensor.device == torch.device('cuda:1')
+    assert torch.cuda.is_initialized() == initialized
+
+
+@pytest.mark.parametrize('radix', [True, False])
+def test_escaped_fake_cuda_inputs_through_production_dispatch(monkeypatch, radix):
+    from b12x.attention import row_topk
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    initialized = torch.cuda.is_initialized()
+    with FakeTensorMode() as mode:
+        operands = metadata_inputs('cuda:1', width=1024, topk=512)
+    buffers = SimpleNamespace(zeros=lambda shape, dtype: operands[0].new_zeros(shape, dtype=dtype))
+    finalizers = []
+    session = SimpleNamespace(prepare=lambda *args, **kwargs: None, register_finalizer=finalizers.append)
+
+    # Spy pass-throughs record dispatched targets while still invoking real production dispatch.
+    dispatched_kernels = []
+    real_wrap_triton = torch.library.wrap_triton
+
+    def spy_wrap_triton(kernel):
+        dispatched_kernels.append(kernel)
+        return real_wrap_triton(kernel)
+
+    selector_calls = []
+    real_topk = row_topk.topk
+
+    def spy_topk(plan, *args, **kwargs):
+        selector_calls.append(plan)
+        return real_topk(plan, *args, **kwargs)
+
+    monkeypatch.setattr(torch.library, 'wrap_triton', spy_wrap_triton)
+    monkeypatch.setattr(row_topk, 'topk', spy_topk)
+    monkeypatch.setattr(torch.cuda, 'device', Mock(side_effect=AssertionError('entered a physical CUDA context')))
+
+    operation = component.PreparedOrderedRowTopK(
+        *operands[:5], session=session, name='ordered_prod', buffers=buffers, radix=radix
+    )
+    operation.functional(session=session)
+    for fn in finalizers:
+        fn()
+    selected, scores = operation._run(*operands[:3])
+    assert selected.dtype == torch.int32 and scores.dtype == torch.float32
+    assert selected.shape == scores.shape == (3, 512)
+    assert isinstance(selected, FakeTensor) and selected.fake_mode is mode and selected.device == torch.device('cuda:1')
+    assert isinstance(scores, FakeTensor) and scores.fake_mode is mode and scores.device == torch.device('cuda:1')
+    expected_kernels = (
+        [component._radix_cutoff_counts, component._emit]
+        if radix
+        else [component._cutoff, component._counts, component._emit]
+    )
+    assert dispatched_kernels == expected_kernels
+    assert len(selector_calls) == (0 if radix else 1)
     assert torch.cuda.is_initialized() == initialized
 
 
