@@ -229,7 +229,23 @@ def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
     )
 
 
+def _cuda_is_available() -> bool:
+    return torch.cuda.is_available()
+
+
+@torch.compiler.assume_constant_result
+def _has_cuda_device(device_index: int | None) -> bool:
+    if not _cuda_is_available():
+        return False
+    count = torch.cuda.device_count()
+    if device_index is None:
+        return count > 0
+    return 0 <= device_index < count
+
+
 def _launch_device_context(device: torch.device, *args: torch.Tensor):
+    if device.type != "cuda" or not _has_cuda_device(device.index):
+        return contextlib.nullcontext()
     if torch.compiler.is_dynamo_compiling():
         return torch.cuda.device(device)
     unwrapped = tuple(_unwrap_tensor(arg)[0] for arg in args)

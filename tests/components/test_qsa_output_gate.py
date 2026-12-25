@@ -350,23 +350,36 @@ def test_qsa_gate_mask_launch_device_context(monkeypatch):
     assert out_cpp_func.device == dev
     assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
 
-    # 3) Dynamo compiling enters and exits torch.cuda.device cleanly around kernel launch.
+    # 3) Dynamo compiling respects CUDA availability and device_count() bounds, entering
+    # and exiting torch.cuda.device cleanly only for in-range CUDA ordinals.
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: True)
+    launches.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    qsa_gate_mask(att_esc, qkv_esc, req_esc, q_heads=8)
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
+
+    launches.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    qsa_gate_mask(att_esc, qkv_esc, req_esc, q_heads=8)
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
+
     launches.clear()
     monkeypatch.setattr(torch.cuda, "device", _RecordingCudaDevice)
-    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     qsa_gate_mask(att_esc, qkv_esc, req_esc, q_heads=8)
     assert launches == [("_qsa_gate_mask_bf16_kernel", dev)]
     assert not active_device_stack
 
-    # 4) Non-fake launch enters and exits torch.cuda.device cleanly.
-    launches.clear()
+    # 4) Non-fake launch skips non-CUDA devices and enters/exits torch.cuda.device cleanly for CUDA.
     monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: False)
-    monkeypatch.setattr(qsa_gate_mod, "_can_use_triton", lambda *_a, **_kw: True)
     att_real = torch.empty((4, 8, 256), dtype=torch.bfloat16)
     qkv_real = torch.empty((4, 8 * 512 + 2 * 256), dtype=torch.bfloat16)
     req_real = torch.empty((4,), dtype=torch.int32)
-    qsa_gate_mask(att_real, qkv_real, req_real, q_heads=8)
-    assert launches == [("_qsa_gate_mask_bf16_kernel", torch.device("cpu"))]
+    with qsa_gate_mod._launch_device_context(torch.device("cpu"), att_real, qkv_real, req_real):
+        assert not active_device_stack
+    with qsa_gate_mod._launch_device_context(dev, att_real, qkv_real, req_real):
+        assert active_device_stack == [dev]
     assert not active_device_stack
 
 
@@ -697,7 +710,69 @@ def test_qsa_gate_mask_compiled_num_warps_grid_overflow_and_single_validation(mo
         with pytest.raises(ValueError, match="FakeTensorMode"):
             qsa_gate_mask(_DualLeafWrapper(a_m1, a_m2), q_m2, r_m2, q_heads=4)
         with pytest.raises(ValueError, match="FakeTensorMode"):
+            qsa_gate_mask(_DualLeafWrapper(a_m2, a_m1), q_m2, r_m2, q_heads=4)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
             qsa_gate_mask(_DualLeafWrapper(a_cpu, a_m2), q_m2, r_m2, q_heads=4)
+
+    # 5. torch.compile(fullgraph=True) over CUDA FakeTensors succeeds without entering
+    # torch.cuda.device when CUDA is unavailable (cuda:0 and cuda:1) or when the ordinal
+    # exceeds torch.cuda.device_count() (cuda:1 on a 1-GPU host).
+    import torch.utils._triton as _triton_utils
+
+    def _forbid_cuda_device(dev):
+        raise AssertionError(f"torch.cuda.device({dev}) must not be entered")
+
+    compiled_warps: list[int] = []
+
+    def _capture_warps(gm, example_inputs):
+        compiled_warps.extend(_extract_triton_num_warps(gm))
+        return gm
+
+    with monkeypatch.context() as mp:
+        if not _triton_utils.has_triton():
+            mp.setattr(_triton_utils, "has_triton", lambda: True)
+        mp.setattr(torch.cuda, "device", _forbid_cuda_device)
+        mp.setattr(torch.cuda, "is_available", lambda: False)
+        with FakeTensorMode():
+            a512_c0 = torch.empty((512, 8, 256), dtype=torch.bfloat16, device="cuda:0")
+            q512_c0 = torch.empty((512, 8 * 512), dtype=torch.bfloat16, device="cuda:0")
+            r512_c0 = torch.empty((512,), dtype=torch.int32, device="cuda:0")
+            torch.compile(_triton_fn, backend=_capture_warps, fullgraph=True, dynamic=False)(
+                a512_c0, q512_c0, r512_c0
+            )
+            torch.compile(_triton_fn, backend=_capture_warps, fullgraph=True, dynamic=True)(
+                a512_c0, q512_c0, r512_c0
+            )
+            a4_c1 = torch.empty((4, 8, 256), dtype=torch.bfloat16, device="cuda:1")
+            q4_c1 = torch.empty((4, 8 * 512), dtype=torch.bfloat16, device="cuda:1")
+            r4_c1 = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+            torch.compile(_triton_fn, backend=_capture_warps, fullgraph=True, dynamic=False)(
+                a4_c1, q4_c1, r4_c1
+            )
+    assert compiled_warps == [2, 4, 4]
+
+    compiled_warps.clear()
+    torch._dynamo.reset()
+
+    def _triton_fn_c1(a, q, r):
+        return qsa_gate_mask(a, q, r, q_heads=8)
+
+    with monkeypatch.context() as mp:
+        if not _triton_utils.has_triton():
+            mp.setattr(_triton_utils, "has_triton", lambda: True)
+        mp.setattr(torch.cuda, "device", _forbid_cuda_device)
+        if not torch.cuda.is_available():
+            mp.setattr(qog, "_cuda_is_available", lambda: True)
+        mp.setattr(torch.cuda, "device_count", lambda: 1)
+        with FakeTensorMode():
+            a4_c1 = torch.empty((4, 8, 256), dtype=torch.bfloat16, device="cuda:1")
+            q4_c1 = torch.empty((4, 8 * 512), dtype=torch.bfloat16, device="cuda:1")
+            r4_c1 = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+            torch.compile(_triton_fn_c1, backend=_capture_warps, fullgraph=True, dynamic=False)(
+                a4_c1, q4_c1, r4_c1
+            )
+    assert compiled_warps == [4]
+    torch._dynamo.reset()
 
 
 @pytest.mark.skipif(not _CUDA_ENABLED, reason="CUDA tests disabled")
