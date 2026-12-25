@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from .test_ordered_row_topk import (
-    SPECIAL_SCORE_BITS, adversarial_rows, ordered_reference, ordered_key, signed32,
+    SPECIAL_SCORE_BITS, adversarial_rows, length_boundary_rows, ordered_reference, ordered_key, signed32,
 )
 
 pytestmark = pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1',
@@ -236,6 +236,72 @@ def test_radix_underfull_widths_preserve_bits_padding_and_guarded_replay(compile
                 check(operation, source, lengths, ids, labels)
         finally:
             graph.reset()
+
+
+@pytest.mark.parametrize('width', [64, 512, 1024])
+@pytest.mark.parametrize('radix', [True, False])
+@torch.no_grad()
+def test_sm120_clamped_lengths_guarded_and_compiled_functional(width, radix, monkeypatch):
+    from ignition import runtime_patches
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components import ordered_row_topk as ort
+
+    runtime_patches.apply()
+    device = torch.device('cuda', 0)
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip('requires SM120')
+    source, lengths, ids = length_boundary_rows(width)
+    effective = lengths.clamp(0, width)
+    topk = 512
+    with RecordedPreparationSession(device=device, checkpoint='ordered-length-bounds',
+            workload_schema='ordered-row-topk', numerical_policy='ordered-uint32-input-ties') as session:
+        operation = Selection(len(lengths), width, topk, device, session, radix=radix)
+        inputs = operation.scores, operation.lengths, operation.ids
+        functional = ort.PreparedOrderedRowTopK(*inputs, operation.control_values, operation.control_ids,
+            session=session, name='functional', buffers=operation.guards, radix=radix).functional(session=session)
+        operation.scores.view(torch.int32).copy_(source.view(torch.int32))
+        operation.lengths.copy_(effective)
+        operation.ids.copy_(ids)
+        session.tune(show_progress=False)
+        operation.lengths.copy_(lengths)
+        operation.selected.fill_(-91)
+        operation.values.view(torch.int32).fill_(-73)
+
+        # Observe the specializations launched by the bound operation, not a separate compilation.
+        spills = {}
+
+        def observe(kernel):
+            run = kernel.run
+
+            def launch(*args, **kwargs):
+                assert torch.cuda.current_device() == device.index
+                compiled = run(*args, **kwargs)
+                spills[kernel] = compiled.n_spills
+                return compiled
+            return launch
+
+        kernels = (ort._radix_cutoff_counts, ort._emit) if radix else (ort._cutoff, ort._counts, ort._emit)
+        with monkeypatch.context() as patch:
+            for kernel in kernels:
+                patch.setattr(kernel, 'run', observe(kernel))
+            operation.ordered()
+        assert spills == dict.fromkeys(kernels, 0)
+        check(operation, source, effective, ids, lengths.tolist())
+        assert torch.equal(operation.lengths.cpu(), lengths)
+
+        expected_bits, expected_ids, _ = ordered_reference(source, effective, ids, topk)
+        compiled = torch.compile(functional._run, fullgraph=True, dynamic=False)
+        for call in (functional._run, compiled):
+            selected, values = call(*inputs)
+            assert torch.equal(selected.cpu(), expected_ids)
+            assert torch.equal(values.view(torch.int32).cpu(), expected_bits)
+        operation.guards.check()
+        before = torch.cuda.memory_stats(device)['allocation.all.allocated']
+        with pytest.raises(ValueError):
+            functional(operation.scores, operation.lengths[:-1], operation.ids)
+        with pytest.raises(ValueError):
+            functional()
+        assert torch.cuda.memory_stats(device)['allocation.all.allocated'] == before
 
 
 @torch.no_grad()

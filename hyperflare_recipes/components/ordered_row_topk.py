@@ -2,7 +2,12 @@
 
 """Prepared score selection with deterministic cutoff ties and input-position order."""
 
+import contextlib
+
 import torch
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
@@ -15,7 +20,7 @@ _TILE = 512
 @triton.jit
 def _ordered_key(bits):
     bits = bits.to(tl.uint32)
-    return tl.where((bits & 0x80000000) != 0, ~bits, bits | 0x80000000)
+    return tl.where((bits & 0x80000000) != 0, bits ^ 0xFFFFFFFF, bits | 0x80000000)
 
 
 @triton.jit
@@ -23,20 +28,21 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
                          WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr,
                          BLOCK: tl.constexpr, ROW_BLOCK: tl.constexpr, BITS: tl.constexpr):
     """Resolve the K-th ordered key and per-tile counts in one program per row."""
-    row = tl.program_id(0)
-    col = tl.arange(0, ROW_BLOCK)
-    value = tl.load(Scores + row * WIDTH + col, mask=col < WIDTH, other=0.0)
+    row = tl.program_id(0).to(tl.int64)
     length = tl.load(Lengths + row)
-    kcol = tl.arange(0, K)
-    if length > K:
-        live = (col < length) & (col < WIDTH)
+    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
+    if eff_length > K:
+        col = tl.arange(0, ROW_BLOCK)
+        live = col < eff_length
+        value = tl.load((Scores + row * WIDTH) + col, mask=live, other=0.0)
         bits = value.to(tl.uint32, bitcast=True)
         key = _ordered_key(bits)
         bins = tl.arange(0, 1 << BITS).to(tl.int64)
-        remaining = length * 0 + K
-        prefix = (length * 0).to(tl.uint32)
-        resolved = length * 0
-        for p in tl.static_range(32 // BITS):
+        remaining = tl.full((), K, tl.int32)
+        prefix = tl.full((), 0, tl.uint32)
+        resolved = tl.full((), 0, tl.int32)
+        # Reuse histogram registers across digits, especially for 32768-column rows.
+        for p in tl.range(32 // BITS, loop_unroll_factor=1):
             if resolved == 0:
                 if p == 0:
                     match = live
@@ -52,19 +58,20 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
                 remaining = remaining - above
                 prefix = (prefix << BITS) | (packed >> 40).to(tl.uint32)
                 if (packed & 0xFFFFF).to(tl.int32) == remaining:
-                    resolved = length * 0 + (p + 1) * BITS
+                    resolved = tl.full((), (p + 1) * BITS, tl.int32)
         if resolved == 0:
-            resolved = length * 0 + 32
+            resolved = tl.full((), 32, tl.int32)
         lower = prefix << (32 - resolved).to(tl.uint32)
         cutoff = tl.min(tl.where(live & (key >= lower), key, 0xffffffff), 0)
         tl.store(Cutoffs + row, cutoff.to(tl.int32))
         greater = tl.sum(tl.reshape((live & (key > cutoff)).to(tl.int32), (ROW_BLOCK // BLOCK, BLOCK)), 1)
         ties = tl.sum(tl.reshape((live & (key == cutoff)).to(tl.int32), (ROW_BLOCK // BLOCK, BLOCK)), 1)
-        tiles = tl.arange(0, ROW_BLOCK // BLOCK)
+        tiles = tl.arange(0, ROW_BLOCK // BLOCK).to(tl.int64)
         tl.store(Greater + row * TILES + tiles, greater, mask=tiles < TILES)
         tl.store(Ties + row * TILES + tiles, ties, mask=tiles < TILES)
     else:
-        underfull = (kcol < length) & (kcol < WIDTH)
+        kcol = tl.arange(0, K).to(tl.int64)
+        underfull = kcol < eff_length
         ids = tl.load(Indices + row * WIDTH + kcol, mask=underfull, other=-1)
         values = tl.load(Scores + row * WIDTH + kcol, mask=underfull, other=-float('inf'))
         tl.store(OutScores + row * K + kcol, values)
@@ -72,11 +79,13 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
 
 
 @triton.jit
-def _cutoff(Selected, Lengths, Cutoffs, K: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+def _cutoff(Selected, Lengths, Cutoffs, WIDTH: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(Lengths + row)
+    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
     cutoff = tl.full((), 0, tl.uint32)
-    if tl.load(Lengths + row) > K:
-        col = tl.arange(0, BLOCK)
+    if eff_length > K:
+        col = tl.arange(0, BLOCK).to(tl.int64)
         bits = tl.load(Selected + row * K + col, col < K, other=0)
         keys = tl.where(col < K, _ordered_key(bits), 0xffffffff)
         cutoff = tl.min(keys, 0)
@@ -86,10 +95,12 @@ def _cutoff(Selected, Lengths, Cutoffs, K: tl.constexpr, BLOCK: tl.constexpr):
 @triton.jit
 def _counts(Scores, Lengths, Cutoffs, Greater, Ties,
             WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexpr):
-    row, tile = tl.program_id(0), tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
     length = tl.load(Lengths + row)
-    col = tile * BLOCK + tl.arange(0, BLOCK)
-    live = (length > K) & (col < length) & (col < WIDTH)
+    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
+    col = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = (eff_length > K) & (col < eff_length)
     bits = tl.load(Scores + row * WIDTH + col, live, other=0)
     cutoff = tl.load(Cutoffs + row).to(tl.uint32)
     keys = _ordered_key(bits)
@@ -101,18 +112,20 @@ def _counts(Scores, Lengths, Cutoffs, Greater, Ties,
 def _emit(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutScores, OutIndices,
           WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr,
           BLOCK: tl.constexpr, COUNT_BLOCK: tl.constexpr):
-    row, tile = tl.program_id(0), tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
     length = tl.load(Lengths + row)
-    if length > K:
-        bins = tl.arange(0, COUNT_BLOCK)
+    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
+    if eff_length > K:
+        bins = tl.arange(0, COUNT_BLOCK).to(tl.int64)
         greater = tl.load(Greater + row * TILES + bins, bins < TILES, other=0)
         ties = tl.load(Ties + row * TILES + bins, bins < TILES, other=0)
         greater_before = tl.sum(tl.where(bins < tile, greater, 0), 0)
         ties_before = tl.sum(tl.where(bins < tile, ties, 0), 0)
         needed = K - tl.sum(greater, 0)
         cutoff = tl.load(Cutoffs + row).to(tl.uint32)
-        col = tile * BLOCK + tl.arange(0, BLOCK)
-        live = (col < length) & (col < WIDTH)
+        col = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        live = col < eff_length
         bits = tl.load(Scores + row * WIDTH + col, live, other=0, eviction_policy="evict_first")
         keys = _ordered_key(bits)
         gt, eq = live & (keys > cutoff), live & (keys == cutoff)
@@ -124,38 +137,87 @@ def _emit(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutScores, OutIndice
         # The selector cutoff guarantees G <= K <= G + E, hence exactly K
         # disjoint destinations. Negative IDs consume slots and map to -1.
         bounded = accepted & (destination >= 0) & (destination < K)
-        tl.store(OutScores + row * K + destination, bits, bounded)
-        tl.store(OutIndices + row * K + destination, tl.where(ids >= 0, ids, -1), bounded)
+        offset = row * K + destination.to(tl.int64)
+        tl.store(OutScores + offset, bits, bounded)
+        tl.store(OutIndices + offset, tl.where(ids >= 0, ids, -1), bounded)
 
 
-def validate_ordered_topk(scores, lengths, indices, output_scores, output_indices, cutoffs, greater, ties):
+def _require_strided(*tensors):
+    if any(not isinstance(value, torch.Tensor) or value.layout != torch.strided for value in tensors):
+        raise ValueError('ordered row top-k requires strided tensors')
+
+
+def _check_tensor(value, shape, dtype, device):
+    if value.shape != shape or value.dtype != dtype or value.device != device or not value.is_contiguous():
+        raise ValueError('ordered row top-k tensors require matching contiguous shapes, dtypes and devices')
+
+
+def _validate_inputs(scores, lengths, indices, rows, width, device):
+    _check_tensor(scores, (rows, width), torch.float32, device)
+    _check_tensor(lengths, (rows,), torch.int32, device)
+    _check_tensor(indices, (rows, width), torch.int32, device)
+
+
+def _validate_bindings(scores, lengths, indices, output_scores, output_indices):
+    _require_strided(scores, lengths, indices, output_scores, output_indices)
     if scores.ndim != 2 or output_indices.ndim != 2:
         raise ValueError('ordered row top-k requires score and output matrices')
     rows, width = scores.shape
     topk = output_indices.shape[1]
-    if min(rows, width) <= 0 or topk not in (512, 1024, 2048) or max(rows * width, rows * topk) >= 2**31:
+    if (min(rows, width) <= 0 or topk not in (512, 1024, 2048)
+            or max(rows * width, rows * topk) >= 2**31 or triton.cdiv(width, _TILE) > 65535):
         raise ValueError('ordered row top-k requires supported positive int32 geometry')
-    tiles = triton.cdiv(width, _TILE)
-    expected = ((scores, (rows, width), torch.float32), (lengths, (rows,), torch.int32),
-        (indices, (rows, width), torch.int32), (output_scores, (rows, topk), torch.float32),
-        (output_indices, (rows, topk), torch.int32), (cutoffs, (rows,), torch.int32),
-        (greater, (rows, tiles), torch.int32), (ties, (rows, tiles), torch.int32))
-    for value, shape, dtype in expected:
-        if value.shape != shape or value.dtype != dtype or value.device != scores.device or not value.is_contiguous():
-            raise ValueError('ordered row top-k tensors require matching contiguous shapes, dtypes and devices')
-    spans = [(value.untyped_storage()._cdata, value.storage_offset() * value.element_size(),
-              value.numel() * value.element_size()) for value, _, _ in expected]
-    for index, (storage, begin, size) in enumerate(spans[3:], 3):
-        if any(storage == other and begin < offset + extent and offset < begin + size
-               for other, offset, extent in spans[:index]):
+    _validate_inputs(scores, lengths, indices, rows, width, scores.device)
+    _check_tensor(output_scores, (rows, topk), torch.float32, scores.device)
+    _check_tensor(output_indices, (rows, topk), torch.int32, scores.device)
+    return rows, width, topk
+
+
+def _check_disjoint(*operands):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return
+    spans = []
+    for index, tensor in enumerate(operands):
+        if tensor.numel() == 0:
+            continue
+        # Only concrete addresses identify aliases across separate storage wrappers.
+        if tensor.is_meta or isinstance(tensor, FakeTensor):
+            storage = tensor.untyped_storage()._cdata
+            begin = tensor.storage_offset() * tensor.element_size()
+        else:
+            storage = None
+            begin = tensor.data_ptr()
+        end = begin + tensor.nbytes
+        if index >= 3 and any(storage == other and begin < hi and lo < end for other, lo, hi in spans):
             raise ValueError('ordered row top-k outputs and metadata must be disjoint from all live operands')
+        spans.append((storage, begin, end))
+
+
+def validate_ordered_topk(scores, lengths, indices, output_scores, output_indices, cutoffs, greater, ties):
+    _require_strided(cutoffs, greater, ties)
+    rows, width, _ = _validate_bindings(scores, lengths, indices, output_scores, output_indices)
+    tiles = triton.cdiv(width, _TILE)
+    _check_tensor(cutoffs, (rows,), torch.int32, scores.device)
+    _check_tensor(greater, (rows, tiles), torch.int32, scores.device)
+    _check_tensor(ties, (rows, tiles), torch.int32, scores.device)
+    _check_disjoint(scores, lengths, indices, output_scores, output_indices, cutoffs, greater, ties)
+
+
+def _launch_device_context(scores, lengths, indices, output_scores, output):
+    if scores.device.type != 'cuda':
+        return contextlib.nullcontext()
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(scores.device)
+    if detect_fake_mode((scores, lengths, indices, output_scores, output)) is not None:
+        return contextlib.nullcontext()
+    return torch.cuda.device(scores.device)
 
 
 class PreparedOrderedRowTopK:
     """Select positions by FP32 bit-key rank, breaking cutoff ties by input position.
 
     Selected score bits and mapped IDs are emitted together in input order.
-    Lengths must lie in [0,width]. IDs do not affect ranking; selected negative
+    Lengths are clamped to [0,width]. IDs do not affect ranking; selected negative
     IDs map to -1. Signed zeros and NaN payloads retain the selector's ordered
     UInt32 keys. Rows with length <= K retain the selector's input-order copy
     and (-inf,-1) padding. Replicas agree when their input bytes are identical.
@@ -165,11 +227,13 @@ class PreparedOrderedRowTopK:
     """
 
     def __init__(self, scores, lengths, indices, output_scores, output_indices, *, session, name, buffers, radix=None):
-        rows, width = scores.shape
-        self.rows, self.width, self.topk = rows, width, output_indices.shape[1]
-        self.radix = width <= 32768 if radix is None else radix
-        if type(self.radix) is not bool or self.radix and width > 32768:
-            raise ValueError("radix ordered top-k requires widths through 32768")
+        rows, width, topk = _validate_bindings(scores, lengths, indices, output_scores, output_indices)
+        radix = width <= 32768 if radix is None else radix
+        if type(radix) is not bool or radix and width > 32768:
+            raise ValueError('radix must be a bool and requires width <= 32768 when enabled')
+        _check_disjoint(scores, lengths, indices, output_scores, output_indices)
+        self.rows, self.width, self.topk = rows, width, topk
+        self.radix, self.device = radix, scores.device
         self.tiles = triton.cdiv(width, _TILE)
         self.cutoffs = buffers.zeros((rows,), torch.int32)
         self.greater = buffers.zeros((rows, self.tiles), torch.int32)
@@ -192,31 +256,45 @@ class PreparedOrderedRowTopK:
         return self._run(scores, lengths, indices)[0]
 
     def _run(self, scores=None, lengths=None, indices=None):
-        if scores is None:
+        if scores is None and lengths is None and indices is None:
+            if self.scores is None:
+                raise ValueError('functional ordered row top-k requires explicit inputs')
             scores, lengths, indices = self.scores, self.lengths, self.indices
             output_scores, output = self.output_scores, self.output
             cutoffs, greater, ties = self.cutoffs, self.greater, self.ties
         else:
-            output_scores = torch.empty((self.rows, self.topk), dtype=torch.float32, device=scores.device)
-            output = torch.empty_like(output_scores, dtype=torch.int32)
-            cutoffs = torch.empty((self.rows,), dtype=torch.int32, device=scores.device)
-            greater = torch.empty((self.rows, self.tiles), dtype=torch.int32, device=scores.device)
-            ties = torch.empty_like(greater)
-        if self.radix:
-            torch.library.wrap_triton(_radix_cutoff_counts)[(self.rows,)](
-                scores, indices, lengths, cutoffs, greater, ties, output_scores, output,
-                WIDTH=self.width, K=self.topk, TILES=self.tiles, BLOCK=_TILE,
-                ROW_BLOCK=max(_TILE, triton.next_power_of_2(self.width)), BITS=8, num_warps=16)
-        else:
-            self.selection(scores, lengths, indices, output_scores, output)
-            torch.library.wrap_triton(_cutoff)[(self.rows,)](
-                output_scores.view(torch.int32), lengths, cutoffs,
-                K=self.topk, BLOCK=triton.next_power_of_2(self.topk), num_warps=4)
-            torch.library.wrap_triton(_counts)[(self.rows, self.tiles)](
-                scores.view(torch.int32), lengths, cutoffs, greater, ties,
-                WIDTH=self.width, K=self.topk, TILES=self.tiles, BLOCK=_TILE, num_warps=4)
-        torch.library.wrap_triton(_emit)[(self.rows, self.tiles)](
-            scores.view(torch.int32), indices, lengths, cutoffs, greater, ties,
-            output_scores.view(torch.int32), output, WIDTH=self.width, K=self.topk,
-            TILES=self.tiles, BLOCK=_TILE, COUNT_BLOCK=triton.next_power_of_2(self.tiles), num_warps=4)
+            if scores is None or lengths is None or indices is None:
+                raise ValueError('ordered row top-k requires scores, lengths and indices together')
+            _require_strided(scores, lengths, indices)
+            _validate_inputs(scores, lengths, indices, self.rows, self.width, getattr(self, 'device', scores.device))
+            if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+                fake_modes = {
+                    tensor.fake_mode if isinstance(tensor, FakeTensor) else None
+                    for tensor in (scores, lengths, indices)
+                }
+                if len(fake_modes) != 1:
+                    raise ValueError('ordered row top-k explicit inputs must not mix real and FakeTensor modes')
+            output_scores = scores.new_empty((self.rows, self.topk))
+            output = scores.new_empty((self.rows, self.topk), dtype=torch.int32)
+            cutoffs = scores.new_empty((self.rows,), dtype=torch.int32)
+            greater = scores.new_empty((self.rows, self.tiles), dtype=torch.int32)
+            ties = scores.new_empty((self.rows, self.tiles), dtype=torch.int32)
+        with _launch_device_context(scores, lengths, indices, output_scores, output):
+            if self.radix:
+                torch.library.wrap_triton(_radix_cutoff_counts)[(self.rows,)](
+                    scores, indices, lengths, cutoffs, greater, ties, output_scores, output,
+                    WIDTH=self.width, K=self.topk, TILES=self.tiles, BLOCK=_TILE,
+                    ROW_BLOCK=max(_TILE, triton.next_power_of_2(self.width)), BITS=8, num_warps=16)
+            else:
+                self.selection(scores, lengths, indices, output_scores, output)
+                torch.library.wrap_triton(_cutoff)[(self.rows,)](
+                    output_scores.view(torch.int32), lengths, cutoffs,
+                    WIDTH=self.width, K=self.topk, BLOCK=triton.next_power_of_2(self.topk), num_warps=4)
+                torch.library.wrap_triton(_counts)[(self.rows, self.tiles)](
+                    scores.view(torch.int32), lengths, cutoffs, greater, ties,
+                    WIDTH=self.width, K=self.topk, TILES=self.tiles, BLOCK=_TILE, num_warps=4)
+            torch.library.wrap_triton(_emit)[(self.rows, self.tiles)](
+                scores.view(torch.int32), indices, lengths, cutoffs, greater, ties,
+                output_scores.view(torch.int32), output, WIDTH=self.width, K=self.topk,
+                TILES=self.tiles, BLOCK=_TILE, COUNT_BLOCK=triton.next_power_of_2(self.tiles), num_warps=4)
         return output, output_scores
