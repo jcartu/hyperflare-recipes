@@ -6,7 +6,6 @@ import contextlib
 from dataclasses import dataclass
 
 import torch
-from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.functional_tensor import FunctionalTensor
@@ -96,20 +95,9 @@ def _unpack_dma_column_pair_kernel(
 
 def _unwrap_tensor(value):
     inner = value
-    wrapped = False
-    while True:
-        if isinstance(inner, FunctionalTensor):
-            wrapped = True
-            inner = inner.elem
-        elif torch._is_functional_tensor(inner):
-            wrapped = True
-            torch._sync(inner)
-            inner = torch._from_functional_tensor(inner)
-        elif is_functorch_wrapped_tensor(inner):
-            wrapped = True
-            inner = get_unwrapped(inner)
-        else:
-            return inner, wrapped
+    while isinstance(inner, FunctionalTensor):
+        inner = inner.from_functional()
+    return inner
 
 
 def _is_contiguous_dense(value):
@@ -123,7 +111,7 @@ def _check_tensor_types(*values):
         if value.layout != torch.strided or value.is_nested:
             raise ValueError("paired column gathering requires strided non-nested tensors")
     if not torch.compiler.is_compiling():
-        unwrapped = tuple(_unwrap_tensor(value)[0] for value in values)
+        unwrapped = tuple(_unwrap_tensor(value) for value in values)
         if any(inner.is_neg() for inner in unwrapped):
             raise ValueError("paired column gathering does not support lazy-negated tensor views")
         if get_proxy_mode() is None:
@@ -137,7 +125,7 @@ def _launch_device_context(*values):
         return contextlib.nullcontext()
     if torch.compiler.is_dynamo_compiling():
         return torch.cuda.device(values[0].device)
-    unwrapped = tuple(_unwrap_tensor(value)[0] for value in values)
+    unwrapped = tuple(_unwrap_tensor(value) for value in values)
     if detect_fake_mode(unwrapped) is None and not any(isinstance(value, FakeTensor) for value in unwrapped):
         return torch.cuda.device(values[0].device)
     return contextlib.nullcontext()
@@ -147,7 +135,7 @@ def _fake_mode_context(*values):
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         return contextlib.nullcontext()
     for value in values:
-        inner, _ = _unwrap_tensor(value)
+        inner = _unwrap_tensor(value)
         if isinstance(inner, FakeTensor):
             return inner.fake_mode
     return contextlib.nullcontext()
@@ -155,7 +143,7 @@ def _fake_mode_context(*values):
 
 def _alloc_empty(prototype, shape, *, dtype, device):
     if not torch.compiler.is_compiling() and get_proxy_mode() is None:
-        inner, _ = _unwrap_tensor(prototype)
+        inner = _unwrap_tensor(prototype)
         if isinstance(inner, FakeTensor):
             return prototype.new_empty(shape, dtype=dtype)
     return torch.empty(shape, dtype=dtype, device=device)
@@ -163,14 +151,14 @@ def _alloc_empty(prototype, shape, *, dtype, device):
 
 def _alloc_zeros(prototype, shape, *, dtype, device):
     if not torch.compiler.is_compiling() and get_proxy_mode() is None:
-        inner, _ = _unwrap_tensor(prototype)
+        inner = _unwrap_tensor(prototype)
         if isinstance(inner, FakeTensor):
             return prototype.new_zeros(shape, dtype=dtype)
     return torch.zeros(shape, dtype=dtype, device=device)
 
 
 def _tensor_byte_span(value, *, allow_data_ptr=True):
-    inner, _ = _unwrap_tensor(value)
+    inner = _unwrap_tensor(value)
     elem_size = inner.element_size()
     shape = inner.shape
     strides = inner.stride()
@@ -206,7 +194,7 @@ def _validate_storage(first, second, *, allow_data_ptr=True, **destinations):
     # Storage identity and byte offsets also describe aliases during metadata-only tracing,
     # while concrete tensors also compare physical address spans and natural alignment.
     fields = (("first", first), ("second", second), *destinations.items())
-    unwrapped = tuple(_unwrap_tensor(value)[0] for _, value in fields)
+    unwrapped = tuple(_unwrap_tensor(value) for _, value in fields)
     if any(inner.is_neg() for inner in unwrapped):
         raise ValueError("paired column gathering does not support lazy-negated tensor views")
     ranges = [(name, _tensor_byte_span(value, allow_data_ptr=allow_data_ptr)) for name, value in fields]
@@ -224,15 +212,16 @@ def _guard_storage(
     anchor: torch.Tensor,
     other_writes: list[torch.Tensor],
     reads: list[torch.Tensor],
+    write_names: str,
 ) -> None:
     first, second = reads[0], reads[1]
     all_tensors = (first, second, anchor, *other_writes)
     if any(not _is_contiguous_dense(value) for value in all_tensors):
         raise ValueError("paired columns require contiguous storage on one device")
-    write_names = ("output_second", "send", "received", "send_buffer")
+    names = write_names.split(",") if write_names else []
     destinations = {"output_first": anchor}
     for index, tensor in enumerate(other_writes):
-        name = write_names[index] if index < len(write_names) else f"scratch_{index}"
+        name = names[index] if index < len(names) else f"scratch_{index}"
         destinations[name] = tensor
     _validate_storage(first, second, allow_data_ptr=True, **destinations)
 
@@ -242,6 +231,7 @@ def _guard_storage_fake(
     anchor: torch.Tensor,
     other_writes: list[torch.Tensor],
     reads: list[torch.Tensor],
+    write_names: str,
 ) -> None:
     return None
 
@@ -401,7 +391,7 @@ def validate_columns(first, second, output_first, output_second, *, world, colum
     ):
         raise ValueError("paired columns require contiguous storage on one device")
     if torch.compiler.is_compiling():
-        _guard_storage(output_first, [output_second], [first, second])
+        _guard_storage(output_first, [output_second], [first, second], "output_second")
         return
     proxy = get_proxy_mode() is not None
     _validate_storage(
@@ -412,7 +402,7 @@ def validate_columns(first, second, output_first, output_second, *, world, colum
         output_second=output_second,
     )
     if proxy:
-        _guard_storage(output_first, [output_second], [first, second])
+        _guard_storage(output_first, [output_second], [first, second], "output_second")
 
 
 class PreparedColumnPairGather:
@@ -458,7 +448,12 @@ class PreparedColumnPairGather:
             query_head_dim = getattr(runtime, "query_head_dim", None)
             columns = (
                 heads_per_rank * query_head_dim
-                if type(heads_per_rank) is int and type(query_head_dim) is int
+                if (
+                    type(heads_per_rank) is int
+                    and type(query_head_dim) is int
+                    and heads_per_rank > 0
+                    and query_head_dim > 0
+                )
                 else 0
             )
             max_rows = getattr(runtime, "max_batch_size", None)
@@ -540,7 +535,12 @@ class PreparedColumnPairGather:
                 received_view = allocate("received", world * columns)
             _check_tensor_types(first, second, output_first, output_second, send_view, received_view)
             if torch.compiler.is_compiling():
-                _guard_storage(output_first, [output_second, send_view, received_view], [first, second])
+                _guard_storage(
+                    output_first,
+                    [output_second, send_view, received_view],
+                    [first, second],
+                    "output_second,send,received",
+                )
             else:
                 proxy = get_proxy_mode() is not None
                 _validate_storage(
@@ -553,7 +553,12 @@ class PreparedColumnPairGather:
                     received=received_view,
                 )
                 if proxy:
-                    _guard_storage(output_first, [output_second, send_view, received_view], [first, second])
+                    _guard_storage(
+                        output_first,
+                        [output_second, send_view, received_view],
+                        [first, second],
+                        "output_second,send,received",
+                    )
             self.send = send_view
             self.received = received_view
             self.bounds = tuple((begin, min(begin + chunk_rows, self.rows))
@@ -639,6 +644,7 @@ class PreparedColumnPairGather:
                     self.output_first,
                     [self.output_second, self.received, send_slice],
                     [self.first, self.second],
+                    "output_second,received,send_buffer",
                 )
             else:
                 proxy = get_proxy_mode() is not None
@@ -656,6 +662,7 @@ class PreparedColumnPairGather:
                         self.output_first,
                         [self.output_second, self.received, send_slice],
                         [self.first, self.second],
+                        "output_second,received,send_buffer",
                     )
         wrapper = ConcurrentGatherShards if self.island else ConcurrentAllGather
         self.concurrent = tuple(
@@ -688,14 +695,21 @@ class PreparedColumnPairGather:
         if len(self.bounds) > 1 and not getattr(self, "_functional", True):
             raise ValueError("multi-chunk concurrent paired gather requires functional() before start()")
         self._validate_execution_inputs(first, second)
-        send_buffer = getattr(self, "_send_buffer", None)
-        if send_buffer is not None and not torch.compiler.is_compiling():
-            _validate_storage(
-                first,
-                second,
-                allow_data_ptr=get_proxy_mode() is None,
-                send_buffer=send_buffer,
-            )
+        if not torch.compiler.is_compiling():
+            destinations = {}
+            send_buffer = getattr(self, "_send_buffer", None)
+            if send_buffer is not None:
+                destinations["send_buffer"] = send_buffer
+            received = getattr(self, "received", None)
+            if received is not None:
+                destinations["received"] = received
+            if destinations:
+                _validate_storage(
+                    first,
+                    second,
+                    allow_data_ptr=get_proxy_mode() is None,
+                    **destinations,
+                )
         with _fake_mode_context(first):
             pending = []
             deps = tuple(dependencies)

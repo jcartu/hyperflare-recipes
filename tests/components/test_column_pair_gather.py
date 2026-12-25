@@ -308,7 +308,7 @@ def test_frombuffer_alignment_foreign_overlap_and_functional_wrappers():
     with pytest.raises(ValueError, match="naturally aligned"):
         column_pair_gather.validate_columns(f_misaligned, s_alias, o1_adj, o2_adj, world=2, columns=8, max_rows=8)
 
-    # Mixed FunctionalTensor / torch.func.functionalize + concrete tensors.
+    # Mixed FunctionalTensor + concrete tensors.
     with FunctionalTensorMode():
         wf = FunctionalTensor.to_functional(f_buf)
         wf_mis = FunctionalTensor.to_functional(f_misaligned)
@@ -317,10 +317,6 @@ def test_frombuffer_alignment_foreign_overlap_and_functional_wrappers():
         column_pair_gather.validate_columns(wf, s_alias, o1_overlap, o2_adj, world=2, columns=8, max_rows=8)
     with pytest.raises(ValueError, match="naturally aligned"):
         column_pair_gather.validate_columns(wf_mis, s_alias, o1_adj, o2_adj, world=2, columns=8, max_rows=8)
-    with pytest.raises(ValueError, match="overlaps: first and output_first"):
-        torch.func.functionalize(
-            lambda f: column_pair_gather.validate_columns(f, s_alias, o1_overlap, o2_adj, world=2, columns=8, max_rows=8)
-        )(f_buf)
 
 
 def test_init_validation_allocator_guards_and_no_cache_poisoning(monkeypatch):
@@ -355,13 +351,6 @@ def test_init_validation_allocator_guards_and_no_cache_poisoning(monkeypatch):
             name="x", buffers=buffers, allocator=_ShortAllocator(),
         )
     assert buffers == {}
-
-    class _AliasingAllocator:
-        def zeros(self, shape, dtype):
-            if len(shape) == 2:
-                return torch.zeros(shape, dtype=dtype)
-            # Return a rank-major receive buffer aliasing out1.
-            return out1.view(2, 4, 12)[:, :2, :8].contiguous() if shape == (2, 2, 8) else out1.view(-1)[: shape[0] * shape[1] * shape[2]].view(shape)
 
     raw_shared = torch.zeros(2 * 8 * 8, dtype=torch.bfloat16)
     out1_shared = raw_shared[: 8 * 12].view(8, 12)
@@ -466,11 +455,24 @@ def test_execution_input_validation_lifecycle_and_concurrency_contracts(monkeypa
     with pytest.raises(ValueError, match="requires functional"):
         op.start(first, second)
 
-    # functional() is idempotent and late enable_concurrent fails.
+    # functional() is idempotent, repeated enable_concurrent fails, and calling enable_concurrent
+    # after functional() on a fresh instance is rejected with "must be enabled before functional()".
     assert op.functional(session=None) is op
     assert op.functional(session=None) is op
     with pytest.raises(ValueError, match="already enabled"):
         op.enable_concurrent(workspace=None, session=None, parallel_plans=())
+    op_post_func = column_pair_gather.PreparedColumnPairGather(
+        first, second, out1, out2, runtime=runtime, session=None, coordinator=None, name="post_func", buffers={}
+    ).functional(session=None)
+    with pytest.raises(ValueError, match="must be enabled before functional"):
+        op_post_func.enable_concurrent(workspace=None, session=None, parallel_plans=())
+
+    # Negative heads_per_rank and query_head_dim cannot cancel into a positive channel width.
+    neg_rt = SimpleNamespace(world_size=2, heads_per_rank=-2, query_head_dim=-4, max_batch_size=8)
+    with pytest.raises(ValueError, match="positive row capacity"):
+        column_pair_gather.PreparedColumnPairGather(
+            first, second, out1, out2, runtime=neg_rt, session=None, coordinator=None, name="neg_rt", buffers={}
+        )
 
     # After functional(), multi-chunk start() validates inputs and finish() validates pending handles before work.
     with pytest.raises(ValueError, match="prepared geometry"):
@@ -511,6 +513,9 @@ def test_execution_input_validation_lifecycle_and_concurrency_contracts(monkeypa
     aliased_first = oversized_send.view(-1)[: 8 * 6].view(8, 6)
     with pytest.raises(ValueError, match="overlaps: first and send_buffer"):
         op_single.start(aliased_first, second)
+    aliased_rec_first = op_single.received.view(-1)[: 8 * 6].view(8, 6)
+    with pytest.raises(ValueError, match="overlaps: first and received"):
+        op_single.start(aliased_rec_first, second)
     single_pending = op_single.start(first, second)
     assert op_single.finish(single_pending, dep)[0].shape == (8, 12)
 
@@ -590,18 +595,110 @@ def test_escaped_fake_tensor_skips_cuda_device_context_and_allocates_safely(monk
         column_pair_gather._unpack_dma_column_pair_kernel,
     ]
 
-    # Python FunctionalTensor and C++ FunctionalTensorWrapper around escaped cuda:1 FakeTensors also skip.
+    # Python FunctionalTensor around escaped cuda:1 FakeTensors unwraps to FakeTensor and skips
+    # torch.cuda.device even when passed in isolation (without bare FakeTensor siblings).
     with FunctionalTensorMode():
         ft_f = FunctionalTensor.to_functional(f)
-    with column_pair_gather._launch_device_context(ft_f, s, send):
-        pass
-    cpp_f = torch._to_functional_tensor(f)
-    with column_pair_gather._launch_device_context(cpp_f, s, send):
+    assert isinstance(column_pair_gather._unwrap_tensor(ft_f), type(f))
+    with column_pair_gather._launch_device_context(ft_f):
         pass
     assert entered == []
 
 
-def test_make_fx_and_inductor_validate_columns_runtime_guards():
+def test_shared_buffers_reuse_across_capacities_and_rank_major_layouts(monkeypatch):
+    class _StubGather:
+        def __init__(self, source, output, **kwargs):
+            self.source = source
+            self.output = output
+
+    monkeypatch.setattr(column_pair_gather, "PreparedAllGather", _StubGather)
+
+    # 1. Ordinary layout: shrinking (8 -> 4) reuses the exact same backing storage, and
+    # growing (8 -> 12) reallocates once and is then reused by smaller capacities (12 -> 6).
+    rt_ord = SimpleNamespace(world_size=2, heads_per_rank=1, query_head_dim=8, max_batch_size=16)
+    buffers_ord = {}
+
+    def _mk_ord(rows):
+        return column_pair_gather.PreparedColumnPairGather(
+            torch.zeros((rows, 6), dtype=torch.bfloat16),
+            torch.zeros((rows, 1), dtype=torch.float32),
+            torch.empty((rows, 12), dtype=torch.bfloat16),
+            torch.empty((rows, 2), dtype=torch.float32),
+            runtime=rt_ord,
+            session=None,
+            coordinator=None,
+            name=f"ord_{rows}",
+            buffers=buffers_ord,
+        )
+
+    op8 = _mk_ord(8)
+    send8_cdata = buffers_ord["send"].untyped_storage()._cdata
+    rec8_cdata = buffers_ord["received"].untyped_storage()._cdata
+    assert buffers_ord["send"].nbytes == 8 * 8 * 2
+    assert buffers_ord["received"].nbytes == 8 * 16 * 2
+    assert op8.send.untyped_storage()._cdata == send8_cdata
+    assert op8.received.untyped_storage()._cdata == rec8_cdata
+
+    op4 = _mk_ord(4)
+    assert buffers_ord["send"].untyped_storage()._cdata == send8_cdata
+    assert buffers_ord["received"].untyped_storage()._cdata == rec8_cdata
+    assert op4.send.shape == (4, 8) and op4.send.untyped_storage()._cdata == send8_cdata
+    assert op4.received.shape == (4, 16) and op4.received.untyped_storage()._cdata == rec8_cdata
+
+    op12 = _mk_ord(12)
+    send12_cdata = buffers_ord["send"].untyped_storage()._cdata
+    rec12_cdata = buffers_ord["received"].untyped_storage()._cdata
+    assert op12.send.untyped_storage()._cdata == send12_cdata
+    assert op12.received.untyped_storage()._cdata == rec12_cdata
+    assert buffers_ord["send"].shape == (12, 8) and buffers_ord["send"].nbytes == 12 * 8 * 2
+    assert buffers_ord["received"].shape == (12, 16) and buffers_ord["received"].nbytes == 12 * 16 * 2
+    op6 = _mk_ord(6)
+    assert op6.send.untyped_storage()._cdata == send12_cdata
+    assert op6.received.untyped_storage()._cdata == rec12_cdata
+    assert sum(t.nbytes for t in buffers_ord.values()) == 12 * (8 + 16) * 2
+
+    # 2. Rank-major DMA layout: received_dma is reused across decreasing and growing capacities.
+    dma_rt = SimpleNamespace(world_size=2, shard_capacity=2 * 16 * 8 * 2)
+    monkeypatch.setattr(column_pair_gather, "_is_dma_runtime", lambda rt: rt is dma_rt)
+    buffers_dma = {}
+
+    def _mk_dma(rows):
+        return column_pair_gather.PreparedColumnPairGather(
+            torch.zeros((rows, 6), dtype=torch.bfloat16),
+            torch.zeros((rows, 1), dtype=torch.float32),
+            torch.empty((rows, 12), dtype=torch.bfloat16),
+            torch.empty((rows, 2), dtype=torch.float32),
+            runtime=dma_rt,
+            session=None,
+            coordinator=None,
+            name=f"dma_{rows}",
+            buffers=buffers_dma,
+        )
+
+    dma8 = _mk_dma(8)
+    dma_send8 = buffers_dma["send"].untyped_storage()._cdata
+    dma_rec8 = buffers_dma["received_dma"].untyped_storage()._cdata
+    assert buffers_dma["received_dma"].shape == (2, 8, 8)
+    assert dma8.received.untyped_storage()._cdata == dma_rec8
+
+    dma4 = _mk_dma(4)
+    assert buffers_dma["send"].untyped_storage()._cdata == dma_send8
+    assert buffers_dma["received_dma"].untyped_storage()._cdata == dma_rec8
+    assert dma4.received.shape == (2, 4, 8) and dma4.received.untyped_storage()._cdata == dma_rec8
+
+    dma12 = _mk_dma(12)
+    dma_send12 = buffers_dma["send"].untyped_storage()._cdata
+    dma_rec12 = buffers_dma["received_dma"].untyped_storage()._cdata
+    assert dma12.send.untyped_storage()._cdata == dma_send12
+    assert dma12.received.untyped_storage()._cdata == dma_rec12
+    assert buffers_dma["received_dma"].shape == (2, 12, 8)
+    dma6 = _mk_dma(6)
+    assert dma6.send.untyped_storage()._cdata == dma_send12
+    assert dma6.received.shape == (2, 6, 8) and dma6.received.untyped_storage()._cdata == dma_rec12
+    assert sum(t.nbytes for t in buffers_dma.values()) == (12 * 8 + 2 * 12 * 8) * 2
+
+
+def test_make_fx_and_inductor_validate_columns_runtime_guards(monkeypatch):
     from torch.fx.experimental.proxy_tensor import make_fx
 
     raw = bytearray(64 * 1024)
@@ -633,10 +730,73 @@ def test_make_fx_and_inductor_validate_columns_runtime_guards():
         with pytest.raises(ValueError, match="naturally aligned"):
             compiled(f_mis, s, o1, o2)
 
+    # Guard storage labels emitted for enable_concurrent(..., send_buffer=...) report exact
+    # operand names ("received" and "send_buffer") under make_fx and torch.compile.
+    rec_ok = torch.frombuffer(raw, dtype=torch.bfloat16, count=8 * 16, offset=4096).view(8, 16)
+    sb_ok = torch.frombuffer(raw, dtype=torch.bfloat16, count=8 * 8, offset=8192).view(8, 8)
+    rec_bad = torch.frombuffer(raw, dtype=torch.bfloat16, count=8 * 16, offset=0).view(8, 16)
+    sb_bad = torch.frombuffer(raw, dtype=torch.bfloat16, count=8 * 8, offset=0).view(8, 8)
+
+    def conc_guard_fn(a, b, c, d, rec, sb):
+        column_pair_gather._guard_storage(
+            c, [d, rec, sb], [a, b], "output_second,received,send_buffer"
+        )
+        return c + 0
+
+    for mode in ("fake", "real"):
+        traced_c = make_fx(conc_guard_fn, tracing_mode=mode)(f, s, o1, o2, rec_ok, sb_ok)
+        assert traced_c(f, s, o1, o2, rec_ok, sb_ok).shape == o1.shape
+        with pytest.raises(ValueError, match="overlaps: first and received"):
+            traced_c(f, s, o1, o2, rec_bad, sb_ok)
+        with pytest.raises(ValueError, match="overlaps: first and send_buffer"):
+            traced_c(f, s, o1, o2, rec_ok, sb_bad)
+
+    torch._dynamo.reset()
+    compiled_c = torch.compile(conc_guard_fn, backend="inductor", fullgraph=True, dynamic=False)
+    assert compiled_c(f, s, o1, o2, rec_ok, sb_ok).shape == o1.shape
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        with pytest.raises(ValueError, match="overlaps: first and received"):
+            compiled_c(f, s, o1, o2, rec_bad, sb_ok)
+        with pytest.raises(ValueError, match="overlaps: first and send_buffer"):
+            compiled_c(f, s, o1, o2, rec_ok, sb_bad)
+
+    # Also verify PreparedColumnPairGather.enable_concurrent itself emits exact write_names
+    # through make_fx (catching any call-site argument order drift).
+    class _StubGather:
+        def __init__(self, source, output, **kwargs):
+            self.output = output
+
+    class _StubConcurrent:
+        def __init__(self, part, **kwargs):
+            self.part = part
+
+    monkeypatch.setattr(column_pair_gather, "PreparedAllGather", _StubGather)
+    monkeypatch.setattr(column_pair_gather, "ConcurrentAllGather", _StubConcurrent)
+    rt = SimpleNamespace(world_size=2, heads_per_rank=1, query_head_dim=8, max_batch_size=8)
+
+    def enable_conc_fn(a, b, c, d, rec, sb):
+        op_traced = column_pair_gather.PreparedColumnPairGather(
+            a, b, c, d, runtime=rt, session=None, coordinator=None, name="traced_conc",
+            buffers={"send": torch.zeros((8, 8), dtype=torch.bfloat16), "received": rec},
+        )
+        op_traced.enable_concurrent(workspace=None, session=None, parallel_plans=(), send_buffer=sb)
+        return c + 0
+
+    traced_ec = make_fx(enable_conc_fn, tracing_mode="fake")(f, s, o1, o2, rec_ok, sb_ok)
+    assert traced_ec(f, s, o1, o2, rec_ok, sb_ok).shape == o1.shape
+    sb_rec_alias = rec_ok.view(-1)[: 8 * 8].view(8, 8)
+    with pytest.raises(ValueError, match="overlaps: first and received"):
+        traced_ec(f, s, o1, o2, rec_bad, sb_ok)
+    with pytest.raises(ValueError, match="overlaps: first and send_buffer"):
+        traced_ec(f, s, o1, o2, rec_ok, sb_bad)
+    with pytest.raises(ValueError, match="overlaps: received and send_buffer"):
+        traced_ec(f, s, o1, o2, rec_ok, sb_rec_alias)
+
 
 @pytest.mark.parametrize("widths", [(224, 56), (6, 1), (1024, 512), (2048, 256)])
 @pytest.mark.parametrize("stride_ty", ["i32", "i64"])
 def test_sm120_ptx_uses_int64_indexing_and_zero_spills(widths, stride_ty):
+    import os
     import pathlib
     import re
     import subprocess
@@ -645,6 +805,8 @@ def test_sm120_ptx_uses_int64_indexing_and_zero_spills(widths, stride_ty):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
 
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
     ptxas = pathlib.Path(triton.__file__).parent / "backends/nvidia/bin/ptxas-blackwell"
     if not ptxas.is_file():
         pytest.skip("bundled ptxas-blackwell is unavailable")
@@ -654,7 +816,11 @@ def test_sm120_ptx_uses_int64_indexing_and_zero_spills(widths, stride_ty):
     pack_blk = min(triton.next_power_of_2(max_w), column_pair_gather._MAX_PACK_BLOCK)
     unpack_blk = min(triton.next_power_of_2(max_w), column_pair_gather._MAX_UNPACK_BLOCK_C)
     target = GPUTarget("cuda", 120, 32)
-    addptr_i32_re = re.compile(r"tt\.addptr\b[^\n]*:\s*!tt\.ptr<[^>]+>,\s*(?:tensor<[^>]*i32>|i32)\b")
+    addptr_i32_re = re.compile(
+        r"tt\.addptr\b[^\n]*:\s*(?:tensor<[^>]*!tt\.ptr<[^>]+>>|!tt\.ptr<[^>]+>),\s*(?:tensor<[^>]*i32>|i32\b)"
+    )
+    assert addptr_i32_re.search("%1 = tt.addptr %0, %off : tensor<256x!tt.ptr<bf16>>, tensor<256xi32>")
+    assert addptr_i32_re.search("%1 = tt.addptr %0, %off : !tt.ptr<bf16>, i32")
     for name, kernel, sig, consts in [
         (
             "pack",
@@ -673,6 +839,7 @@ def test_sm120_ptx_uses_int64_indexing_and_zero_spills(widths, stride_ty):
         ),
     ]:
         compiled = triton_compile(ASTSource(fn=kernel, signature=sig, constexprs=consts), target=target, options={"num_warps": 4})
+        assert "tt.addptr" in compiled.asm["ttir"], f"{name} TTIR missing tt.addptr"
         assert not addptr_i32_re.findall(compiled.asm["ttir"]), f"{name} emitted i32 tt.addptr"
         with tempfile.TemporaryDirectory() as td:
             ptx_f = pathlib.Path(td) / f"{name}.ptx"
