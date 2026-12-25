@@ -12,11 +12,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 from b12x.gemm.blockscaled import MXFP8LinearWeight
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+import hyperflare_recipes.components.qsa_output_gate as qsa_gate_mod
 import hyperflare_recipes.recipes.qwen38.attention as attention_mod
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
-from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
+from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask, qsa_gate_mask_reference
 from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention
 
 _CUDA_ENABLED = (
@@ -269,55 +274,122 @@ def test_prepared_attention_project_output_runtime_routes_typed_projections(monk
 
 
 def test_qsa_gate_mask_launch_device_context(monkeypatch):
-    with FakeTensorMode():
-        dev = torch.device("cuda:1")
+    active_device_stack: list[torch.device] = []
+    launches: list[tuple[str, torch.device | None]] = []
+
+    class _RecordingCudaDevice:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            active_device_stack.append(self.d)
+
+        def __exit__(self, exc_type, exc, tb):
+            active_device_stack.pop()
+            return False
+
+    def _forbid_cuda_device(_d):
+        raise AssertionError("torch.cuda.device must not be entered during FakeTensor tracing")
+
+    def fake_wrap_triton(kernel):
+        class _GridProxy:
+            def __getitem__(self, _grid):
+                def _launch(*_args, **_kwargs):
+                    launches.append(
+                        (kernel.__name__, active_device_stack[-1] if active_device_stack else None)
+                    )
+
+                return _launch
+
+        return _GridProxy()
+
+    monkeypatch.setattr(torch.library, "wrap_triton", fake_wrap_triton)
+
+    # 1) Active FakeTensorMode on cuda:1 must NOT enter torch.cuda.device.
+    monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
+    dev = torch.device("cuda:1")
+    with FakeTensorMode() as active_mode:
         att = torch.empty((4, 8, 256), dtype=torch.bfloat16, device=dev)
         qkv = torch.empty((4, 8 * 512 + 2 * 256), dtype=torch.bfloat16, device=dev)
         req = torch.empty((4,), dtype=torch.int32, device=dev)
+        out_active = qsa_gate_mask(att, qkv, req, q_heads=8)
+        assert isinstance(out_active, FakeTensor)
+        assert out_active.fake_mode is active_mode
+        assert out_active.device == dev
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
 
-        active_device_stack: list[torch.device] = []
-        launches: list[tuple[str, torch.device | None]] = []
+    # 2) Escaped FakeTensors on cuda:1 must keep their FakeTensorMode without touching CUDA.
+    launches.clear()
+    escaped_mode = FakeTensorMode()
+    with escaped_mode:
+        att_esc = torch.empty((4, 8, 256), dtype=torch.bfloat16, device=dev)
+        qkv_esc = torch.empty((4, 8 * 512 + 2 * 256), dtype=torch.bfloat16, device=dev)
+        req_esc = torch.empty((4,), dtype=torch.int32, device=dev)
+    out_esc = qsa_gate_mask(att_esc, qkv_esc, req_esc, q_heads=8)
+    assert isinstance(out_esc, FakeTensor)
+    assert out_esc.fake_mode is escaped_mode
+    assert out_esc.device == dev
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
 
-        class _FakeCudaDevice:
-            def __init__(self, d):
-                self.d = d
+    # 2b) Escaped FakeTensors wrapped in Python FunctionalTensor or C++ FunctionalTensorWrapper
+    # must also bypass torch.cuda.device on cuda:1.
+    launches.clear()
+    with FunctionalTensorMode():
+        att_py_func = FunctionalTensor.to_functional(att_esc)
+        qkv_py_func = FunctionalTensor.to_functional(qkv_esc)
+        req_py_func = FunctionalTensor.to_functional(req_esc)
+        out_py_func = qsa_gate_mask(att_py_func, qkv_py_func, req_py_func, q_heads=8)
+        assert out_py_func.device == dev
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
 
-            def __enter__(self):
-                active_device_stack.append(self.d)
+    launches.clear()
+    att_cpp_func = torch._to_functional_tensor(att_esc)
+    qkv_cpp_func = torch._to_functional_tensor(qkv_esc)
+    req_cpp_func = torch._to_functional_tensor(req_esc)
+    out_cpp_func = qsa_gate_mask(att_cpp_func, qkv_cpp_func, req_cpp_func, q_heads=8)
+    assert out_cpp_func.device == dev
+    assert launches == [("_qsa_gate_mask_bf16_kernel", None)]
 
-            def __exit__(self, exc_type, exc, tb):
-                active_device_stack.pop()
-                return False
+    # 3) Dynamo compiling enters and exits torch.cuda.device cleanly around kernel launch.
+    launches.clear()
+    monkeypatch.setattr(torch.cuda, "device", _RecordingCudaDevice)
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: True)
+    qsa_gate_mask(att_esc, qkv_esc, req_esc, q_heads=8)
+    assert launches == [("_qsa_gate_mask_bf16_kernel", dev)]
+    assert not active_device_stack
 
-        def fake_wrap_triton(kernel):
-            class _GridProxy:
-                def __getitem__(self, _grid):
-                    def _launch(*_args, **_kwargs):
-                        launches.append(
-                            (kernel.__name__, active_device_stack[-1] if active_device_stack else None)
-                        )
-
-                    return _launch
-
-            return _GridProxy()
-
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "device", _FakeCudaDevice)
-        monkeypatch.setattr(torch.library, "wrap_triton", fake_wrap_triton)
-
-        qsa_gate_mask(att, qkv, req, q_heads=8)
-        assert launches == [("_qsa_gate_mask_bf16_kernel", dev)]
-        assert not active_device_stack
+    # 4) Non-fake launch enters and exits torch.cuda.device cleanly.
+    launches.clear()
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: False)
+    monkeypatch.setattr(qsa_gate_mod, "_can_use_triton", lambda *_a, **_kw: True)
+    att_real = torch.empty((4, 8, 256), dtype=torch.bfloat16)
+    qkv_real = torch.empty((4, 8 * 512 + 2 * 256), dtype=torch.bfloat16)
+    req_real = torch.empty((4,), dtype=torch.int32)
+    qsa_gate_mask(att_real, qkv_real, req_real, q_heads=8)
+    assert launches == [("_qsa_gate_mask_bf16_kernel", torch.device("cpu"))]
+    assert not active_device_stack
 
 
 def test_qsa_gate_mask_rejects_invalid_inputs():
     attended = torch.zeros((4, 8, 256), dtype=torch.bfloat16)
     projected_qkv = torch.zeros((4, 8 * 512 + 512), dtype=torch.bfloat16)
     request_ids = torch.zeros((4,), dtype=torch.int32)
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        qsa_gate_mask(None, projected_qkv, request_ids, q_heads=8)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        qsa_gate_mask(attended, "not_a_tensor", request_ids, q_heads=8)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        qsa_gate_mask(attended, projected_qkv, [0, 1, 2, 3], q_heads=8)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="q_heads must be a positive int"):
+        qsa_gate_mask(attended, projected_qkv, request_ids, q_heads=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="head_dim must be a positive int"):
+        qsa_gate_mask(attended, projected_qkv, request_ids, q_heads=8, head_dim=0)
     with pytest.raises(ValueError, match="attended must have shape"):
         qsa_gate_mask(attended, projected_qkv, request_ids, q_heads=16)
     with pytest.raises(ValueError, match="projected_qkv must have shape"):
         qsa_gate_mask(attended, projected_qkv[:, :1024], request_ids, q_heads=8)
+    with pytest.raises(ValueError, match="request_ids must have shape"):
+        qsa_gate_mask(attended, projected_qkv, torch.zeros((3,), dtype=torch.int32), q_heads=8)
     with pytest.raises(ValueError, match="floating-point dtype"):
         qsa_gate_mask(
             torch.zeros((4, 8, 256), dtype=torch.int32),
@@ -325,6 +397,181 @@ def test_qsa_gate_mask_rejects_invalid_inputs():
             request_ids,
             q_heads=8,
         )
+    with pytest.raises(ValueError, match="must match projected_qkv dtype"):
+        qsa_gate_mask(
+            attended,
+            projected_qkv.to(torch.float32),
+            request_ids,
+            q_heads=8,
+        )
+    with pytest.raises(ValueError, match="request_ids must be int32 or int64"):
+        qsa_gate_mask(attended, projected_qkv, request_ids.to(torch.int16), q_heads=8)
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_gate_mask(
+            torch.zeros((4, 8, 512), dtype=torch.bfloat16)[..., ::2],
+            projected_qkv,
+            request_ids,
+            q_heads=8,
+        )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_gate_mask(
+            attended,
+            torch.zeros((4, (8 * 512) * 2), dtype=torch.bfloat16)[:, ::2],
+            request_ids,
+            q_heads=8,
+        )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_gate_mask(attended, projected_qkv, torch.zeros((8,), dtype=torch.int32)[::2], q_heads=8)
+
+
+def test_qsa_gate_mask_rejects_layout_neg_alignment_fake_mode_and_grid_overflow():
+    attended = torch.zeros((4, 2, 256), dtype=torch.bfloat16)
+    projected_qkv = torch.zeros((4, 2 * 512), dtype=torch.bfloat16)
+    request_ids = torch.zeros((4,), dtype=torch.int32)
+
+    # Sparse COO and nested tensors must be rejected.
+    sparse_att = attended.to_sparse()
+    with pytest.raises(ValueError, match="strided non-nested"):
+        qsa_gate_mask(sparse_att, projected_qkv, request_ids, q_heads=2)
+    nested_att = torch.nested.nested_tensor([torch.zeros((2, 256), dtype=torch.bfloat16)])
+    with pytest.raises(ValueError, match="strided non-nested"):
+        qsa_gate_mask(nested_att, projected_qkv, request_ids, q_heads=2)
+
+    # Lazy-negated views must be rejected (Triton ignores the PyTorch neg view bit).
+    with pytest.raises(ValueError, match="lazy negated or conjugated"):
+        qsa_gate_mask(torch._neg_view(attended), projected_qkv, request_ids, q_heads=2)
+    with pytest.raises(ValueError, match="lazy negated or conjugated"):
+        qsa_gate_mask(attended, torch._neg_view(projected_qkv), request_ids, q_heads=2)
+
+    # Misaligned concrete pointers must be rejected.
+    raw_att = bytearray(4 * 2 * 256 * 2 + 4)
+    misaligned_att = torch.frombuffer(raw_att, dtype=torch.bfloat16, count=4 * 2 * 256, offset=1).view(4, 2, 256)
+    with pytest.raises(ValueError, match="naturally aligned"):
+        qsa_gate_mask(misaligned_att, projected_qkv, request_ids, q_heads=2)
+    raw_req = bytearray(4 * 4 + 4)
+    misaligned_req = torch.frombuffer(raw_req, dtype=torch.int32, count=4, offset=2)
+    with pytest.raises(ValueError, match="naturally aligned"):
+        qsa_gate_mask(attended, projected_qkv, misaligned_req, q_heads=2)
+
+    # Heterogeneous FakeTensorMode combinations must be rejected.
+    fm1 = FakeTensorMode()
+    fm2 = FakeTensorMode()
+    with fm1:
+        f1_att = torch.empty((4, 2, 256), dtype=torch.bfloat16)
+        f1_qkv = torch.empty((4, 2 * 512), dtype=torch.bfloat16)
+    with fm2:
+        f2_req = torch.empty((4,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="share one real or FakeTensorMode"):
+        qsa_gate_mask(f1_att, projected_qkv, request_ids, q_heads=2)
+    with pytest.raises(ValueError, match="share one real or FakeTensorMode"):
+        qsa_gate_mask(f1_att, f1_qkv, f2_req, q_heads=2)
+
+    # Grid overflow tokens * q_heads > 2**31 - 1 on CUDA path must be rejected.
+    with FakeTensorMode():
+        big_tokens = (2**31 // 16) + 1
+        big_att = torch.empty((big_tokens, 16, 256), dtype=torch.bfloat16, device="cuda")
+        big_qkv = torch.empty((big_tokens, 16 * 512), dtype=torch.bfloat16, device="cuda")
+        big_req = torch.empty((big_tokens,), dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="grid size tokens \\* q_heads must fit int32"):
+            qsa_gate_mask(big_att, big_qkv, big_req, q_heads=16)
+
+
+def test_qsa_gate_mask_cpu_zero_tokens_strided_meta_and_autocast_isolation(monkeypatch):
+    # Zero tokens on CPU (BF16/FP32/FP64) and escaped CUDA FakeTensor without touching CUDA.
+    for dtype in (torch.bfloat16, torch.float32, torch.float64):
+        out0 = qsa_gate_mask(
+            torch.empty((0, 4, 256), dtype=dtype),
+            torch.empty((0, 4 * 512), dtype=dtype),
+            torch.empty((0,), dtype=torch.int32),
+            q_heads=4,
+        )
+        assert out0.shape == (0, 1024) and out0.dtype == dtype
+
+    def _forbid_cuda_device(_d):
+        raise AssertionError("zero-token path must not enter torch.cuda.device")
+
+    monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
+    fm = FakeTensorMode()
+    with fm:
+        att0 = torch.empty((0, 8, 256), dtype=torch.bfloat16, device="cuda:1")
+        qkv0 = torch.empty((0, 8 * 512), dtype=torch.bfloat16, device="cuda:1")
+        req0 = torch.empty((0,), dtype=torch.int32, device="cuda:1")
+    out0_fake = qsa_gate_mask(att0, qkv0, req0, q_heads=8)
+    assert isinstance(out0_fake, FakeTensor)
+    assert out0_fake.fake_mode is fm
+    assert out0_fake.shape == (0, 2048) and out0_fake.device == torch.device("cuda:1")
+
+    # Meta tensors pass cleanly through the reference path.
+    meta_out = qsa_gate_mask(
+        torch.empty((6, 4, 256), dtype=torch.bfloat16, device="meta"),
+        torch.empty((6, 4 * 512 + 512), dtype=torch.bfloat16, device="meta"),
+        torch.empty((6,), dtype=torch.int32, device="meta"),
+        q_heads=4,
+    )
+    assert meta_out.is_meta and meta_out.shape == (6, 1024)
+
+    # Padded outer strides on attended (stride(0) and stride(1)) and projected_qkv match contiguous.
+    att_c, qkv_c, req_c = _make_inputs(6, 4, 1, torch.device("cpu"), seed=23)
+    padded_att = torch.full((6, 6, 320), float("nan"), dtype=torch.bfloat16)
+    padded_att[:, :4, :256].copy_(att_c)
+    strided_att = padded_att[:, :4, :256]
+    padded_qkv = torch.full((6, qkv_c.shape[1] + 96), float("nan"), dtype=torch.bfloat16)
+    padded_qkv[:, : qkv_c.shape[1]].copy_(qkv_c)
+    strided_qkv = padded_qkv[:, : qkv_c.shape[1]]
+    assert strided_att.stride() == (6 * 320, 320, 1)
+    assert torch.equal(
+        qsa_gate_mask(strided_att, strided_qkv, req_c, q_heads=4),
+        qsa_gate_mask(att_c, qkv_c, req_c, q_heads=4),
+    )
+
+    # Autocast isolation: FP32 inputs inside CPU BF16 autocast remain bit-exact FP32.
+    att32 = att_c.float()
+    qkv32 = qkv_c.float()
+    eager_fp32 = qsa_gate_mask(att32, qkv32, req_c, q_heads=4)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        autocast_fp32 = qsa_gate_mask(att32, qkv32, req_c, q_heads=4)
+    assert autocast_fp32.dtype == torch.float32
+    assert torch.equal(autocast_fp32, eager_fp32)
+
+
+def test_qsa_gate_mask_cpu_make_fx_and_compile_dynamic_single_frame():
+    def _fn(a, q, r):
+        return qsa_gate_mask(a, q, r, q_heads=4)
+
+    a1, q1, r1 = _make_inputs(8, 4, 1, torch.device("cpu"), seed=51)
+    a2, q2, r2 = _make_inputs(12, 4, 1, torch.device("cpu"), seed=52)
+
+    gm_fake = make_fx(_fn, tracing_mode="fake")(a1, q1, r1)
+    gm_sym = make_fx(_fn, tracing_mode="symbolic")(a1, q1, r1)
+    assert torch.equal(gm_fake(a1, q1, r1), _fn(a1, q1, r1))
+    assert torch.equal(gm_sym(a2, q2, r2), _fn(a2, q2, r2))
+
+    cnt = CompileCounter()
+    compiled = torch.compile(_fn, backend=cnt, fullgraph=True, dynamic=True)
+    out1 = compiled(a1, q1, r1)
+    out2 = compiled(a2, q2, r2)
+    assert cnt.frame_count == 1
+    assert torch.equal(out1, _fn(a1, q1, r1))
+    assert torch.equal(out2, _fn(a2, q2, r2))
+
+    # Unbacked SymInts (shared and independent u0/u1/u2) whose range includes 0 must trace
+    # without GuardOnDataDependentSymNode.
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        u0 = shape_env.create_unbacked_symint()
+        u1 = shape_env.create_unbacked_symint()
+        u2 = shape_env.create_unbacked_symint()
+        torch._check(u0 >= 0)
+        torch._check(u0 <= 1024)
+        torch._check(u1 >= 0)
+        torch._check(u1 <= 1024)
+        torch._check(u2 >= 0)
+        torch._check(u2 <= 1024)
+        att_u = torch.empty((u0, 8, 256), dtype=torch.bfloat16, device="cuda")
+        qkv_u = torch.empty((u1, 8 * 512), dtype=torch.bfloat16, device="cuda")
+        req_u = torch.empty((u2,), dtype=torch.int32, device="cuda")
+        out_u = qsa_gate_mask(att_u, qkv_u, req_u, q_heads=8)
+        assert out_u.shape == (u0, 2048) and out_u.dtype == torch.bfloat16 and out_u.device == att_u.device
 
 
 @pytest.mark.skipif(not _CUDA_ENABLED, reason="CUDA tests disabled")
@@ -490,8 +737,9 @@ def test_prepared_attention_project_output_runtime_cuda_real_oproj(monkeypatch, 
             torch.testing.assert_close(fused_out, legacy_out, atol=5e-2, rtol=2e-2)
 
 
-def test_qsa_gate_mask_sm120_ptx_emits_evict_first():
-    import os
+@pytest.mark.parametrize("stride_type", ["i32", "i64"])
+@pytest.mark.parametrize("num_warps", [2, 4])
+def test_qsa_gate_mask_sm120_ptx_emits_evict_first(stride_type, num_warps):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
     from hyperflare_recipes.components import qsa_output_gate as qog
@@ -504,21 +752,152 @@ def test_qsa_gate_mask_sm120_ptx_emits_evict_first():
         "PROJECTED_QKV": "*bf16",
         "REQUEST_IDS": "*i32",
         "OUT": "*bf16",
-        "ATT_STRIDE_M": "i64",
-        "ATT_STRIDE_H": "i64",
-        "QKV_STRIDE_M": "i64",
-        "OUT_STRIDE_M": "i64",
+        "ATT_STRIDE_M": stride_type,
+        "ATT_STRIDE_H": stride_type,
+        "QKV_STRIDE_M": stride_type,
+        "OUT_STRIDE_M": stride_type,
     }
     constexprs = {"Q_HEADS": 16, "HEAD_DIM": 256}
     compiled = triton_compile(
         ASTSource(fn=qog._qsa_gate_mask_bf16_kernel, signature=signature, constexprs=constexprs),
         target=GPUTarget("cuda", 120, 32),
-        options={"num_warps": 2},
+        options={"num_warps": num_warps, "ptx_options": "--warn-on-spills --warning-as-error"},
     )
-    ptx = compiled.asm["ptx"]
-    assert any(
-        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    ttir_lines = compiled.asm["ttir"].splitlines()
+    ttir_evict_bf16_loads = [
+        line
+        for line in ttir_lines
+        if "tt.load" in line and "evictionPolicy = evict_first" in line and "bf16" in line
+    ]
+    ttir_evict_stores = [line for line in ttir_lines if "tt.store" in line and "evict_first" in line]
+    assert len(ttir_evict_bf16_loads) == 2
+    assert len(ttir_evict_stores) == 0
+
+    ptx_lines = compiled.asm["ptx"].splitlines()
+    evict_loads = [line for line in ptx_lines if "evict_first" in line and "ld.global" in line]
+    evict_stores = [line for line in ptx_lines if "evict_first" in line and "st.global" in line]
+    assert len(evict_loads) >= 2
+    assert len(evict_stores) == 0
+    assert len(compiled.asm["cubin"]) > 0
+
+
+@pytest.mark.skipif(not _CUDA_ENABLED, reason="CUDA tests disabled")
+def test_qsa_gate_mask_cuda_noncontiguous_zero_tokens_and_device_scope(monkeypatch):
+    device = torch.device("cuda", 0)
+
+    # Zero-token CUDA call returns an empty tensor cleanly without kernel launch.
+    out0 = qsa_gate_mask(
+        torch.empty((0, 8, 256), dtype=torch.bfloat16, device=device),
+        torch.empty((0, 8 * 512), dtype=torch.bfloat16, device=device),
+        torch.empty((0,), dtype=torch.int32, device=device),
+        q_heads=8,
     )
+    assert out0.shape == (0, 2048) and out0.dtype == torch.bfloat16 and out0.device == device
+
+    # Non-contiguous outer strides on attended (stride(0) and stride(1)) and projected_qkv.
+    att_c, qkv_c, req_c = _make_inputs(12, 8, 2, device, seed=71)
+    padded_att = torch.full((12, 10, 320), float("nan"), dtype=torch.bfloat16, device=device)
+    padded_att[:, :8, :256].copy_(att_c)
+    strided_att = padded_att[:, :8, :256]
+    padded_qkv = torch.full((12, qkv_c.shape[1] + 128), float("nan"), dtype=torch.bfloat16, device=device)
+    padded_qkv[:, : qkv_c.shape[1]].copy_(qkv_c)
+    strided_qkv = padded_qkv[:, : qkv_c.shape[1]]
+    strided_att[2].fill_(float("nan"))
+    strided_qkv[2].fill_(float("inf"))
+
+    # Confirm real CUDA launch enters and exits torch.cuda.device in balanced pairs.
+    real_cuda_device = torch.cuda.device
+    events: list[tuple[str, torch.device]] = []
+
+    class _TrackedCudaDevice:
+        def __init__(self, d):
+            self._inner = real_cuda_device(d)
+            self._d = d
+
+        def __enter__(self):
+            events.append(("enter", self._d))
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(("exit", self._d))
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "device", _TrackedCudaDevice)
+        fused = qsa_gate_mask(strided_att, strided_qkv, req_c, q_heads=8)
+    assert events == [("enter", device), ("exit", device)]
+    torch.cuda.synchronize(device)
+
+    ref = qsa_gate_mask_reference(strided_att, strided_qkv, req_c, q_heads=8)
+    assert torch.isfinite(fused).all()
+    assert torch.equal(fused, ref)
+
+
+@pytest.mark.skipif(not _CUDA_ENABLED, reason="CUDA tests disabled")
+def test_qsa_gate_mask_cuda_torch_compile_inductor_static_and_dynamic():
+    device = torch.device("cuda", 0)
+
+    def _fn(a, q, r):
+        return qsa_gate_mask(a, q, r, q_heads=16)
+
+    a8, q8, r8 = _make_inputs(8, 16, 2, device, seed=81)
+    a12, q12, r12 = _make_inputs(12, 16, 2, device, seed=82)
+    a8[2].fill_(float("nan"))
+    q8[2].fill_(float("inf"))
+    a12[2].fill_(float("nan"))
+    q12[2].fill_(float("inf"))
+
+    from torch._inductor.utils import run_and_get_code
+
+    static_cnt = CompileCounterWithBackend("inductor")
+    static_compiled = torch.compile(_fn, backend=static_cnt, fullgraph=True, dynamic=False)
+    out_static, static_codes = run_and_get_code(static_compiled, a8, q8, r8)
+    torch.cuda.synchronize(device)
+    assert static_cnt.frame_count == 1
+    assert any("_qsa_gate_mask_bf16_kernel" in code for code in static_codes)
+    assert torch.equal(out_static, qsa_gate_mask_reference(a8, q8, r8, q_heads=16))
+
+    dyn_cnt = CompileCounterWithBackend("inductor")
+    dyn_compiled = torch.compile(_fn, backend=dyn_cnt, fullgraph=True, dynamic=True)
+    out_dyn_8, dyn_codes = run_and_get_code(dyn_compiled, a8, q8, r8)
+    out_dyn_12 = dyn_compiled(a12, q12, r12)
+    assert dyn_cnt.frame_count == 1
+    assert any("_qsa_gate_mask_bf16_kernel" in code for code in dyn_codes)
+    out_dyn_0 = dyn_compiled(
+        torch.empty((0, 16, 256), dtype=torch.bfloat16, device=device),
+        torch.empty((0, 16 * 512), dtype=torch.bfloat16, device=device),
+        torch.empty((0,), dtype=torch.int32, device=device),
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_dyn_8, qsa_gate_mask_reference(a8, q8, r8, q_heads=16))
+    assert torch.equal(out_dyn_12, qsa_gate_mask_reference(a12, q12, r12, q_heads=16))
+    assert out_dyn_0.shape == (0, 4096) and out_dyn_0.dtype == torch.bfloat16
+
+    # Data-dependent unbacked token count (including runtime 0) must compile and execute cleanly.
+    def _fn_masked(a, q, r, mask):
+        return qsa_gate_mask(a[mask], q[mask], r[mask], q_heads=16)
+
+    compiled_masked = torch.compile(_fn_masked, backend="inductor", fullgraph=True)
+    mask_some = torch.tensor([True, False, True, False, True, False, False, False], device=device)
+    mask_empty = torch.zeros((8,), dtype=torch.bool, device=device)
+    out_some = compiled_masked(a8, q8, r8, mask_some)
+    out_empty = compiled_masked(a8, q8, r8, mask_empty)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_some, qsa_gate_mask_reference(a8[mask_some], q8[mask_some], r8[mask_some], q_heads=16))
+    assert out_empty.shape == (0, 4096) and out_empty.dtype == torch.bfloat16
+
+    # Lazy-negated views passed through compiled Inductor must materialize negation before Triton.
+    a_neg, q_neg, _ = _make_inputs(8, 16, 2, device, seed=83)
+    r_pos_neg = torch.tensor([1, -1, 2, -2, 3, -3, 4, -4], dtype=torch.int32, device=device)
+
+    def _fn_neg_all(a, q, r):
+        return qsa_gate_mask(torch._neg_view(a), torch._neg_view(q), torch._neg_view(r), q_heads=16)
+
+    compiled_neg = torch.compile(_fn_neg_all, backend="inductor", fullgraph=True)
+    out_neg = compiled_neg(a_neg, q_neg, r_pos_neg)
+    torch.cuda.synchronize(device)
+    expected_neg = qsa_gate_mask_reference(-a_neg, -q_neg, -r_pos_neg, q_heads=16)
+    assert torch.equal(out_neg, expected_neg)
 
 
 def test_qsa_gate_mask_evict_first_ptx_parity_and_cudagraph_cuda():

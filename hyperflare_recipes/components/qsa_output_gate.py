@@ -23,8 +23,14 @@ import contextlib
 import torch
 import triton
 import triton.language as tl
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch._subclasses.functional_tensor import FunctionalTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 _HEAD_DIM_SUPPORTED = 256
+_MAX_GRID_X = 2**31 - 1
 
 
 @triton.jit
@@ -41,24 +47,91 @@ def _qsa_gate_mask_bf16_kernel(
     HEAD_DIM: tl.constexpr,
 ):
     """Fused strided gate sigmoid * attended with inactive-row zeroing (BF16)."""
-    pid = tl.program_id(0)
-    m = (pid // Q_HEADS).to(tl.int64)
-    h = (pid % Q_HEADS).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    q_heads = tl.cast(Q_HEADS, tl.int64)
+    head_dim = tl.cast(HEAD_DIM, tl.int64)
+    m = pid // q_heads
+    h = pid % q_heads
 
-    d = tl.arange(0, HEAD_DIM)
-    out_ptrs = OUT + m * OUT_STRIDE_M + h * HEAD_DIM + d
+    att_stride_m = tl.cast(ATT_STRIDE_M, tl.int64)
+    att_stride_h = tl.cast(ATT_STRIDE_H, tl.int64)
+    qkv_stride_m = tl.cast(QKV_STRIDE_M, tl.int64)
+    out_stride_m = tl.cast(OUT_STRIDE_M, tl.int64)
+
+    d = tl.arange(0, HEAD_DIM).to(tl.int64)
+    out_ptrs = OUT + m * out_stride_m + h * head_dim + d
 
     req_id = tl.load(REQUEST_IDS + m)
     if req_id < 0:
         tl.store(out_ptrs, tl.zeros((HEAD_DIM,), dtype=tl.bfloat16))
         return
 
-    att = tl.load(ATTENDED + m * ATT_STRIDE_M + h * ATT_STRIDE_H + d, eviction_policy="evict_first").to(tl.float32)
-    gate_col = h * (2 * HEAD_DIM) + HEAD_DIM
-    gate = tl.load(PROJECTED_QKV + m * QKV_STRIDE_M + gate_col + d, eviction_policy="evict_first").to(tl.float32)
+    att = tl.load(
+        ATTENDED + m * att_stride_m + h * att_stride_h + d,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    gate_col = h * (2 * head_dim) + head_dim
+    gate = tl.load(
+        PROJECTED_QKV + m * qkv_stride_m + gate_col + d,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
     sig = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
     gated = (att * sig).to(tl.bfloat16)
     tl.store(out_ptrs, gated)
+
+
+def _unwrap_tensor(value: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    wrapped = False
+    while True:
+        if isinstance(value, FunctionalTensor):
+            wrapped = True
+            value = value.elem
+        elif torch._is_functional_tensor(value):
+            wrapped = True
+            torch._sync(value)
+            value = torch._from_functional_tensor(value)
+        elif torch._C._functorch.is_functorch_wrapped_tensor(value):
+            wrapped = True
+            value = torch._C._functorch.get_unwrapped(value)
+        else:
+            return value, wrapped
+
+
+def _check_operand_types(operands: tuple[torch.Tensor, ...]) -> None:
+    if any(not isinstance(value, torch.Tensor) for value in operands):
+        raise TypeError("qsa_gate_mask operands must be torch.Tensor instances")
+    if any(value.layout != torch.strided or value.is_nested for value in operands):
+        raise ValueError("qsa_gate_mask operands must be strided non-nested tensors")
+    if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+        modes = set()
+        for value in operands:
+            if value.is_neg() or value.is_conj():
+                raise ValueError("qsa_gate_mask operands must not be lazy negated or conjugated views")
+            inner, wrapped = _unwrap_tensor(value)
+            if inner.is_neg() or inner.is_conj():
+                raise ValueError("qsa_gate_mask operands must not be lazy negated or conjugated views")
+            modes.add(inner.fake_mode if isinstance(inner, FakeTensor) else None)
+            if not wrapped and not inner.is_meta and not is_fake(inner):
+                if inner.numel() > 0 and inner.data_ptr() % inner.element_size():
+                    raise ValueError("qsa_gate_mask operands require naturally aligned data pointers")
+        if len(modes) != 1:
+            raise ValueError("qsa_gate_mask operands must share one real or FakeTensorMode")
+
+
+def _check_token_dim_eq(
+    actual: int | torch.SymInt,
+    expected: int | torch.SymInt,
+    name: str,
+    tensor: torch.Tensor,
+    extra: str = "",
+) -> None:
+    if torch.compiler.is_compiling() or isinstance(actual, torch.SymInt) or isinstance(expected, torch.SymInt):
+        if statically_known_true(actual != expected):
+            raise ValueError(f"{name} must have shape [{expected}{extra}], got {tuple(tensor.shape)}")
+        torch._check(actual == expected)
+        return
+    if actual != expected:
+        raise ValueError(f"{name} must have shape [{expected}{extra}], got {tuple(tensor.shape)}")
 
 
 def _validate_inputs(
@@ -67,7 +140,8 @@ def _validate_inputs(
     request_ids: torch.Tensor,
     q_heads: int,
     head_dim: int,
-) -> tuple[int, int]:
+) -> tuple[int | torch.SymInt, int]:
+    _check_operand_types((attended, projected_qkv, request_ids))
     if type(q_heads) is not int or q_heads <= 0:
         raise ValueError(f"q_heads must be a positive int, got {q_heads!r}")
     if type(head_dim) is not int or head_dim <= 0:
@@ -76,16 +150,16 @@ def _validate_inputs(
         raise ValueError(
             f"attended must have shape [tokens, {q_heads}, {head_dim}], got {tuple(attended.shape)}"
         )
-    tokens = int(attended.shape[0])
+    tokens = attended.shape[0]
     q_width = q_heads * 2 * head_dim
-    if projected_qkv.ndim != 2 or projected_qkv.shape[0] != tokens or projected_qkv.shape[1] < q_width:
+    if projected_qkv.ndim != 2 or projected_qkv.shape[1] < q_width:
         raise ValueError(
             f"projected_qkv must have shape [{tokens}, >= {q_width}], got {tuple(projected_qkv.shape)}"
         )
-    if request_ids.ndim != 1 or request_ids.shape[0] != tokens:
-        raise ValueError(
-            f"request_ids must have shape [{tokens}], got {tuple(request_ids.shape)}"
-        )
+    _check_token_dim_eq(projected_qkv.shape[0], tokens, "projected_qkv", projected_qkv, f", >= {q_width}")
+    if request_ids.ndim != 1:
+        raise ValueError(f"request_ids must have shape [{tokens}], got {tuple(request_ids.shape)}")
+    _check_token_dim_eq(request_ids.shape[0], tokens, "request_ids", request_ids)
     if not (attended.device == projected_qkv.device == request_ids.device):
         raise ValueError("attended, projected_qkv, and request_ids must share one device")
     if not attended.is_floating_point():
@@ -112,13 +186,19 @@ def qsa_gate_mask_reference(
     """Reference PyTorch implementation of strided QSA gate + inactive-row masking."""
     tokens, k = _validate_inputs(attended, projected_qkv, request_ids, q_heads, head_dim)
     q_width = q_heads * 2 * head_dim
-    gate = projected_qkv[:, :q_width].view(tokens, q_heads, 2 * head_dim)[..., head_dim:]
-    if attended.dtype == torch.float64:
-        gated = (attended * torch.sigmoid(gate)).reshape(tokens, k)
-    else:
-        sig = torch.sigmoid(gate.float()).to(attended.dtype)
-        gated = (attended.float() * sig.float()).to(attended.dtype).reshape(tokens, k)
-    return torch.where((request_ids < 0)[:, None], torch.zeros_like(gated), gated)
+    gate = projected_qkv[:, :q_width].unflatten(-1, (q_heads, 2 * head_dim))[..., head_dim:]
+    autocast_ctx = (
+        contextlib.nullcontext()
+        if attended.is_meta
+        else torch.amp.autocast(device_type=attended.device.type, enabled=False)
+    )
+    with autocast_ctx:
+        if attended.dtype == torch.float64:
+            gated = (attended * torch.sigmoid(gate)).reshape(tokens, k)
+        else:
+            sig = torch.sigmoid(gate.float()).to(attended.dtype)
+            gated = (attended.float() * sig.float()).to(attended.dtype).reshape(tokens, k)
+        return torch.where((request_ids < 0)[:, None], torch.zeros_like(gated), gated)
 
 
 def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
@@ -129,8 +209,13 @@ def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
     )
 
 
-def _launch_device_context(device: torch.device):
-    return torch.cuda.device(device) if torch.cuda.is_available() else contextlib.nullcontext()
+def _launch_device_context(device: torch.device, *args: torch.Tensor):
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(device)
+    unwrapped = tuple(_unwrap_tensor(arg)[0] for arg in args)
+    if detect_fake_mode(unwrapped) is not None or any(is_fake(arg) for arg in unwrapped):
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
 
 
 def qsa_gate_mask(
@@ -147,10 +232,22 @@ def qsa_gate_mask(
         return qsa_gate_mask_reference(
             attended, projected_qkv, request_ids, q_heads=q_heads, head_dim=head_dim
         )
-    out = torch.empty((tokens, k), dtype=attended.dtype, device=attended.device)
-    if tokens == 0:
+    if torch.compiler.is_compiling() or isinstance(tokens, torch.SymInt):
+        torch._check(tokens >= 0)
+        torch._check(tokens * q_heads <= _MAX_GRID_X)
+        num_warps = 4
+    else:
+        if tokens * q_heads > _MAX_GRID_X:
+            raise ValueError("qsa_gate_mask grid size tokens * q_heads must fit int32")
+        num_warps = 2 if tokens >= 512 else 4
+    out = attended.new_empty((tokens, k))
+    if statically_known_true(tokens == 0):
         return out
-    with _launch_device_context(attended.device):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        attended = attended.resolve_neg()
+        projected_qkv = projected_qkv.resolve_neg()
+        request_ids = request_ids.resolve_neg()
+    with _launch_device_context(attended.device, attended, projected_qkv, request_ids, out):
         torch.library.wrap_triton(_qsa_gate_mask_bf16_kernel)[(tokens * q_heads,)](
             attended,
             projected_qkv,
@@ -162,6 +259,6 @@ def qsa_gate_mask(
             out.stride(0),
             Q_HEADS=q_heads,
             HEAD_DIM=head_dim,
-            num_warps=2 if tokens >= 512 else 4,
+            num_warps=num_warps,
         )
     return out
