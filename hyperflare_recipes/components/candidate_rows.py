@@ -74,14 +74,21 @@ def _unpack(Packed, Active, Counts, Exceptional, Values, Indices, Lengths,
         tl.store(Lengths + row, tl.where(active, tl.where(compact, total, WIDTH), 0))
 
 
-def _unwrap_functional(value):
+def _unwrap_tensor(value):
+    wrapped = False
     while True:
         if isinstance(value, FunctionalTensor):
+            wrapped = True
             value = value.elem
         elif torch._is_functional_tensor(value):
+            wrapped = True
+            torch._sync(value)
             value = torch._from_functional_tensor(value)
+        elif torch._C._functorch.is_functorch_wrapped_tensor(value):
+            wrapped = True
+            value = torch._C._functorch.get_unwrapped(value)
         else:
-            return value
+            return value, wrapped
 
 
 def _check_tensor_types(operands):
@@ -94,7 +101,7 @@ def _check_tensor_types(operands):
             raise ValueError("candidate operands must not be lazy negated views")
         modes = set()
         for value in operands:
-            inner = _unwrap_functional(value)
+            inner, _ = _unwrap_tensor(value)
             modes.add(inner.fake_mode if isinstance(inner, FakeTensor) else None)
         if len(modes) != 1:
             raise ValueError("candidate operands must share one FakeTensorMode")
@@ -120,22 +127,18 @@ def _check_operand_layouts(device, expected):
 
 
 def _byte_span(value):
-    functional = isinstance(value, FunctionalTensor) or torch._is_functional_tensor(value)
-    value = _unwrap_functional(value)
-    wrapped = False
-    while torch._C._functorch.is_functorch_wrapped_tensor(value):
-        wrapped = True
-        value = torch._C._functorch.get_unwrapped(value)
-    offset = value.storage_offset() * value.element_size()
-    if functional or value.is_meta or wrapped or is_fake(value) or get_proxy_mode() is not None:
-        storage, start = value.untyped_storage()._cdata, offset
+    inner, wrapped = _unwrap_tensor(value)
+    required = inner.element_size()
+    start = inner.storage_offset() * required
+    storage_span = (inner.untyped_storage()._cdata, start, start + inner.nbytes)
+    if not wrapped and not inner.is_meta and not is_fake(inner):
+        ptr = inner.data_ptr()
+        if ptr % required:
+            raise ValueError("candidate operands require naturally aligned storage addresses")
+        addr_span = (ptr, ptr + inner.nbytes)
     else:
-        # Independent storage objects can refer to the same foreign allocation.
-        storage, start = None, value.data_ptr()
-    required = value.element_size()
-    if offset % required or start % required:
-        raise ValueError("candidate operands require naturally aligned storage offsets and addresses")
-    return storage, start, start + value.nbytes
+        addr_span = None
+    return storage_span, addr_span
 
 
 def _check_disjoint(reads, writes):
@@ -146,13 +149,20 @@ def _check_disjoint(reads, writes):
         seen.append(tensor)
     if torch.compiler.is_compiling():
         return
-    # Storage identities also describe aliases during metadata-only compilation.
+    # Compare both storage offsets (covering wrapped, fake, meta, and proxy views)
+    # and concrete data_ptr spans (covering independent foreign-storage wrappers).
     spans = [_byte_span(tensor) for _, tensor, *_ in reads]
     for name, tensor, *_ in writes:
-        storage, begin, stop = _byte_span(tensor)
-        if any(storage == other and begin < right and left < stop for other, left, right in spans):
-            raise ValueError(f"candidate output or scratch {name} overlaps another operand")
-        spans.append((storage, begin, stop))
+        (storage, begin, stop), addr = _byte_span(tensor)
+        for (other_storage, left, right), other_addr in spans:
+            storage_overlap = storage == other_storage and begin < right and left < stop
+            addr_overlap = (
+                addr is not None and other_addr is not None
+                and addr[0] < other_addr[1] and other_addr[0] < addr[1]
+            )
+            if storage_overlap or addr_overlap:
+                raise ValueError(f"candidate output or scratch {name} overlaps another operand")
+        spans.append(((storage, begin, stop), addr))
 
 
 def _launch_device_context(device, *args):

@@ -168,14 +168,15 @@ def test_probability_reference_preserves_uniform_attention_across_split_boundari
     assert not empty.count_nonzero()
 
 
-def test_unpack_sm120_ptx_emits_evict_first():
+@pytest.mark.parametrize("width", [4096, 32768])
+def test_unpack_sm120_ptx_emits_evict_first(width):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
 
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
 
-    width, topk = 4096, 2048
+    topk = 2048
     tiles = triton.cdiv(width, cr._BLOCK)
     count_sig = {"Packed": "*fp32", "Active": "*i1", "Counts": "*i32", "Exceptional": "*i32"}
     unpack_sig = {**count_sig, "Values": "*fp32", "Indices": "*i32", "Lengths": "*i32"}
@@ -277,6 +278,57 @@ def test_disjoint_and_overlap_checks_across_tensor_wrappers(kind):
             check(torch.utils._pytree.tree_map(FunctionalTensor.to_functional, values))
     else:
         check(inputs(kind))
+
+
+def test_mixed_wrapped_and_concrete_overlap_and_alignment_checks():
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    # Functionalized input overlapping a closed-over concrete destination must be rejected.
+    concrete = inputs()
+    shared = torch.empty_like(concrete[0])
+    packed_view = shared
+    values_view = shared.view(-1)[: concrete[2].numel()].view_as(concrete[2])
+    assert values_view.untyped_storage()._cdata == packed_view.untyped_storage()._cdata
+
+    def run_functionalized(packed_arg):
+        operands = [packed_arg, *concrete[1:]]
+        operands[2] = values_view
+        validate_candidate_rows(*operands, topk=2048)
+
+    with pytest.raises(ValueError, match="overlaps"):
+        torch.func.functionalize(run_functionalized)(packed_view)
+
+    with FunctionalTensorMode():
+        wrapped_packed = FunctionalTensor.to_functional(packed_view)
+    operands_mixed = [wrapped_packed, *concrete[1:]]
+    operands_mixed[2] = values_view
+    with pytest.raises(ValueError, match="overlaps"):
+        validate_candidate_rows(*operands_mixed, topk=2048)
+
+    # An unrelated wrapped operand must not mask independent foreign-storage overlap between concrete operands.
+    foreign_buf = bytearray(max(concrete[2].nbytes, concrete[3].nbytes))
+    foreign_values = torch.frombuffer(
+        foreign_buf, dtype=concrete[2].dtype, count=concrete[2].numel()
+    ).view_as(concrete[2])
+    foreign_indices = torch.frombuffer(
+        foreign_buf, dtype=concrete[3].dtype, count=concrete[3].numel()
+    ).view_as(concrete[3])
+    assert foreign_values.untyped_storage()._cdata != foreign_indices.untyped_storage()._cdata
+    operands_foreign = [wrapped_packed, *concrete[1:]]
+    operands_foreign[2] = foreign_values
+    operands_foreign[3] = foreign_indices
+    with pytest.raises(ValueError, match="overlaps"):
+        validate_candidate_rows(*operands_foreign, topk=2048)
+
+    # Concrete operands in a mixed wrapped/concrete call still enforce natural pointer alignment.
+    unaligned_target = concrete[2]
+    unaligned = torch.frombuffer(
+        bytearray(unaligned_target.nbytes + 1), dtype=unaligned_target.dtype, count=unaligned_target.numel(), offset=1
+    ).view_as(unaligned_target)
+    operands_unaligned = [wrapped_packed, *concrete[1:]]
+    operands_unaligned[2] = unaligned
+    with pytest.raises(ValueError, match="naturally aligned"):
+        validate_candidate_rows(*operands_unaligned, topk=2048)
 
 
 def test_rejects_width_exceeding_cuda_tile_grid_limit():
@@ -501,7 +553,7 @@ def test_interpreted_count_and_unpack_match_reference(width, topk):
     packed.view(torch.int32)[:, :, 1].fill_(-1)
     active = torch.tensor([True, True, True, True, True, True, True, False], dtype=torch.bool)
     # Row 0: empty active row; Row 1: sparse compact with -0.0 and +0.0 across tiles
-    positions = torch.tensor([0, 7, min(width - 1, 513), width - 1])
+    positions = torch.tensor([0, 7, min(width - 2, 513), width - 1])
     packed[1, positions, 0] = torch.tensor([-0.0, 0.0, 2.5, -1.25])
     packed.view(torch.int32)[1, positions, 1] = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
     # Row 2: exact topk boundary
