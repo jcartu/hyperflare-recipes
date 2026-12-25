@@ -72,27 +72,29 @@ def test_glm54_swa_ring_kernels_sm120_ptx_eviction_policy():
     assert any("evict_first" in line and "ld.global" in line for line in commit_lines)
     assert any("evict_first" in line and "st.global" in line for line in commit_lines)
 
-    # _commit_spec_swa_ring_kernel: dead speculative records load and cold ring store are evict_first.
-    spec_c = triton_compile(
-        ASTSource(
-            fn=glm54_stack._commit_spec_swa_ring_kernel,
-            signature={
-                "records_u64_ptr": "*i64",
-                "ring_cache_u64_ptr": "*i64",
-                "positions_ptr": "*i64",
-                "query_start_loc_ptr": "*i32",
-                "state_slots_ptr": "*i64",
-                "emitted_counts_ptr": "*i32",
-                "memory_capacity_ptr": "*i64",
-                "total_tokens": "i32",
-                "window_size": "i32",
-                "ring_row_stride_u64": "i64",
-            },
-            constexprs=consts,
+    # Speculative records and ring destinations are cold for both commit layouts.
+    for kernel, ring_args in (
+        (glm54_stack._commit_spec_swa_ring_kernel, {"ring_cache_u64_ptr": "*i64"}),
+        (
+            glm54_stack._commit_spec_swa_ring_batched_kernel,
+            {"ring_base_u64_ptr": "*i64", "ring_layer_offsets_u64_ptr": "*i64"},
         ),
-        target=target,
-        options=opts,
-    )
-    spec_lines = spec_c.asm["ptx"].splitlines()
-    assert any("evict_first" in line and "ld.global" in line for line in spec_lines)
-    assert any("evict_first" in line and "st.global" in line for line in spec_lines)
+    ):
+        signature = {
+            "records_u64_ptr": "*i64",
+            **ring_args,
+            "positions_ptr": "*i64",
+            "query_start_loc_ptr": "*i32",
+            "state_slots_ptr": "*i64",
+            "emitted_counts_ptr": "*i32",
+            "memory_capacity_ptr": "*i64",
+            "total_tokens": "i32",
+            "window_size": "i32",
+            "ring_row_stride_u64": "i64",
+        }
+        spec_c = triton_compile(
+            ASTSource(fn=kernel, signature=signature, constexprs=consts), target=target, options=opts
+        )
+        spec_lines = spec_c.asm["ptx"].splitlines()
+        assert any("evict_first" in line and "ld.global" in line for line in spec_lines), kernel.__name__
+        assert any("evict_first" in line and "st.global" in line for line in spec_lines), kernel.__name__

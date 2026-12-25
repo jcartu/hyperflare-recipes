@@ -1060,6 +1060,19 @@
     for both `ring_swa` and `paged_swa`). Close once exported-core serving and
     SM120/SM103 CUDA runs pass.
 
+[ ] Qualify batched speculative SWA ring commits
+    (`_commit_spec_swa_ring_batched_kernel` and
+    `flare::glm54_commit_spec_swa_ring_batched` in
+    `hyperflare_recipes/recipes/glm54/stack.py`) through Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU speculative serving
+    on a GLM-5.4 checkpoint, and run
+    `tests/recipes/test_glm54_stack_cuda.py -k "speculative or dynamic_state_rows"`
+    (requires >32 GiB GPU memory for the 6-layer synthetic 256-expert bundle),
+    measure the 28-layer staged-record slab copy cost in compiled paths, and
+    run `tests/recipes/test_glm54_swa_ring_cuda.py` on high-memory SM120,
+    SM121, and SM103 hardware. Close once exported-core speculative serving
+    parity, throughput, and target-SKU CUDA runs pass.
+
 [ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
     (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
     `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3

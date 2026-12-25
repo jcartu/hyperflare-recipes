@@ -599,7 +599,7 @@ class PreparedSpeculativeDecode:
         self,
         slots: torch.Tensor,
         counts: torch.Tensor,
-        swa_records: tuple[torch.Tensor, ...] | None,
+        swa_records: torch.Tensor | tuple[torch.Tensor, ...] | None,
         metadata: DecoderMetadata,
         hidden: torch.Tensor,
     ) -> None:
