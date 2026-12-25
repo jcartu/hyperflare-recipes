@@ -224,14 +224,15 @@ def _validate_shared_sf(shared_sf, rows, sf_cols, shared_block_m, device):
     if type(shared_block_m) is not int or not 0 < shared_block_m < 2**31:
         raise ValueError("Ergo residual norm shared_block_m must be a positive int32")
     if (shared_sf.ndim != 2 or shared_sf.shape[1] != sf_cols or shared_sf.dtype != torch.int32
-            or shared_sf.device != device or (rows > 0 and shared_sf.shape[0] == 0)):
-        raise ValueError(f"Ergo residual norm shared_sf must be a writable int32 matrix with {sf_cols} columns on {device}")
+            or shared_sf.device != device or shared_sf.shape[0] < rows):
+        raise ValueError(
+            f"Ergo residual norm shared_sf must be a writable int32 matrix with at least {rows} rows and {sf_cols} columns on {device}"
+        )
 
     # MegaMoE exposes only the logical rows of a padded scale allocation.
     max_row = _max_shared_sf_row(rows, shared_block_m) if rows else -1
     _validate_scale_strides("shared_sf", shared_sf, max_row + 1)
-    if (rows and not torch.compiler.is_dynamo_compiling() and detect_fake_mode(shared_sf) is None
-            and shared_sf.device.type != "meta"):
+    if rows and not torch.compiler.is_dynamo_compiling() and detect_fake_mode(shared_sf) is None:
         last = shared_sf.storage_offset() + max_row * shared_sf.stride(0) + (sf_cols - 1) * shared_sf.stride(1)
         if last >= shared_sf.untyped_storage().nbytes() // shared_sf.element_size():
             raise ValueError("Ergo residual norm shared_sf storage does not cover the swizzled rows")

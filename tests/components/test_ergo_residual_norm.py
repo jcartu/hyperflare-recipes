@@ -4,6 +4,7 @@
 """CPU contracts, fake CUDA launches and offline compilation for Ergo residual normalization."""
 
 import contextlib
+import os
 
 import pytest
 import torch
@@ -157,9 +158,30 @@ def test_optional_tensors_are_not_silently_ignored(rows):
         for hidden in (64, 384):
             with pytest.raises(ValueError, match="128-aligned power-of-two"):
                 norm.ergo_residual_norm(**_inputs(rows, hidden, encoded=True))
+        for bad_rows in ((0, 1, rows - 1) if rows > 0 else ()):
+            short_sf = torch.empty((bad_rows, 2), dtype=torch.int32, device="cuda:0")
+            with pytest.raises(ValueError, match="shared_sf"):
+                norm.ergo_residual_norm(**args, shared_sf=short_sf, shared_block_m=128)
         for block_m in (0, -1, True, 1.0, 2**31):
             with pytest.raises(ValueError, match="shared_block_m"):
                 norm.ergo_residual_norm(**args, shared_sf=args["x_sf"], shared_block_m=block_m)
+
+
+def test_undersized_shared_sf_rejected_in_fake_mode_and_shared_storage():
+    with FakeTensorMode():
+        args = _inputs(rows=17, hidden=256, encoded=True)
+        backing = torch.empty((128, 2), dtype=torch.int32, device="cuda:0")
+        for bad_rows in (0, 1, 16):
+            with pytest.raises(ValueError, match="shared_sf"):
+                norm.ergo_residual_norm(**args, shared_sf=backing[:bad_rows], shared_block_m=128)
+        zero_args = _inputs(rows=0, hidden=256, encoded=True)
+        residual_out, next_input = norm.ergo_residual_norm(**zero_args, shared_sf=backing[:0], shared_block_m=128)
+        assert residual_out.shape == next_input.shape == (0, 256)
+    backing_cpu = torch.empty((128, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="shared_sf"):
+        norm._validate_shared_sf(backing_cpu[:1], 17, 2, 128, backing_cpu.device)
+    with pytest.raises(ValueError, match="shared_sf"):
+        norm._validate_shared_sf(backing_cpu[:16], 17, 2, 128, backing_cpu.device)
 
 
 @pytest.mark.parametrize("column_major", [False, True])
@@ -304,6 +326,8 @@ def test_fake_launch_and_fx_record_the_selected_kernel(monkeypatch, guard_cuda, 
 
 @pytest.mark.parametrize("encoded", [False, True])
 def test_offline_sm120_ptx_and_cubin(encoded):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX/CUBIN compilation is skipped under TRITON_INTERPRET=1")
     kernel = norm._ergo_residual_norm_mxfp8_kernel if encoded else norm._ergo_residual_norm_kernel
     pointers = {
         "branch_ptr": "*bf16", "shared_ptr": "*bf16", "shared_scale_ptr": "*fp32",

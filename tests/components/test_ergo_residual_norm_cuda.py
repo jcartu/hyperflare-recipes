@@ -232,3 +232,25 @@ def test_rejects_short_storage_and_shifted_residual_before_writing():
     with pytest.raises(ValueError, match="residual_out overlaps residual"):
         norm.ergo_residual_norm(branch, residual, **weights, residual_out=shifted)
     assert torch.equal(residual, before)
+
+
+def test_rejects_undersized_shared_sf_slice_in_eager_and_compiled_modes():
+    branch, residual, _, weights = _case(17, 256, shared=False)
+    x_fp8 = torch.empty_like(branch, dtype=torch.float8_e4m3fn)
+    x_sf = torch.full((17, 2), -1, device="cuda", dtype=torch.int32)
+    workspace = torch.full((128, 2), -1, device="cuda", dtype=torch.int32)
+
+    for bad_rows in (1, 16):
+        with pytest.raises(ValueError, match="shared_sf"):
+            norm.ergo_residual_norm(
+                branch, residual, **weights, x_fp8=x_fp8, x_sf=x_sf,
+                shared_sf=workspace[:bad_rows], shared_block_m=128,
+            )
+    assert (workspace == -1).all() and (x_sf == -1).all()
+
+    def compiled_bad(b, r, sf):
+        return norm.ergo_residual_norm(b, r, **weights, x_fp8=x_fp8, x_sf=x_sf, shared_sf=sf, shared_block_m=128)
+
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="shared_sf"):
+        torch.compile(compiled_bad, fullgraph=True, dynamic=False)(branch, residual, workspace[:1])
+    assert (workspace == -1).all() and (x_sf == -1).all()
