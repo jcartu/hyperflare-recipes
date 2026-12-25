@@ -2322,6 +2322,12 @@ class SharedExpertScheduleTuning:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
 
+    def bind_defaults(self) -> None:
+        """Bind each target's default without building trials or inspecting child plans."""
+        for entry in self._entries:
+            entry.apply_schedule(entry.default_schedule)
+        self._entries.clear()
+
     def _grouped_entries(
         self,
     ) -> list[tuple[SharedExpertScheduleKey, str, list[_ScheduleTargetEntry]]]:
@@ -2607,6 +2613,13 @@ def has_shared_expert_schedule_targets(session) -> bool:
         return False
     registry = _session_schedule_registry(session, create=False)
     return bool(registry)
+
+
+def bind_default_shared_expert_schedules(session) -> None:
+    """Drain schedule targets when preparation skips forward compilation."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is not None:
+        registry.bind_defaults()
 
 
 def tune_shared_expert_schedules(

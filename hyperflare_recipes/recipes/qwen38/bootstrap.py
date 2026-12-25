@@ -758,6 +758,27 @@ def _rebuild_weights(weights, mtp_weights, draft_weights, draft_head):
     }, layers=('layers', 'tree.model.language_model.layers'))
 
 
+def _tune_shared_expert_schedules(session, tuning, *, compile_decoder, coordinator, config,
+                                  progress, core_storage, report):
+    from hyperflare_recipes.components.expert_overlap import (
+        bind_default_shared_expert_schedules,
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if not has_shared_expert_schedule_targets(session):
+        return
+    if not compile_decoder:
+        bind_default_shared_expert_schedules(session)
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    torch.cuda.empty_cache()
+    report(f"shared-expert overlap schedules: {tuning['shared_expert_schedules']}")
+
+
 @with_autotune_effort
 def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    progress=None, compile_decoder: bool = True, rank: int = 0,
@@ -1349,6 +1370,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         transient_tune = transient_storage_context(core_storage)
         with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        _tune_shared_expert_schedules(
+            session, tuning, compile_decoder=compile_decoder, coordinator=coordinator, config=config,
+            progress=progress, core_storage=core_storage, report=report,
+        )
         workspaces.release_preparation()
         scratch = s = None
         vision_scratch.clear()
@@ -1402,7 +1427,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 else:
                     final_cache = {index: value.resize_pages_for_preparation(page_capacity)
                                    for index, value in cache.items()}
-                report(f"{page_capacity * page_bytes / (1 << 20):.1f} MiB per GPU · {page_capacity:,} pages")
+                report(f"{page_capacity * page_bytes / (1 << 20):.1f} MiB per GPU, {page_capacity:,} pages")
                 rebind_cache(final_cache)
                 for owner in owners:
                     if isinstance(owner, PreparedMaintenance):
