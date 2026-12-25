@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 
@@ -378,12 +378,14 @@ class PreparedMixedBatch:
         prompt_example = _role_example_inputs(inputs, prefill)
         decode_example = _role_example_inputs(inputs, batch * width)
         prompt_meta = Metadata.allocate(prefill, 1, blocks, device, samples=1, steering=steering)
+        # Decode validation selects one pending token per request. Verification
+        # packs its own candidate indices after the draft proposals are known.
         decode_meta = Metadata.allocate(
             batch * width,
             batch,
             blocks,
             device,
-            samples=batch * width,
+            samples=batch,
             max_query_tokens=width,
             steering=steering,
         )

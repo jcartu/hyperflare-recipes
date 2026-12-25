@@ -166,17 +166,20 @@ class PreparedAttention:
         if self.is_sliding:
             history_key, history_value = pool.attention(layer, config, shard=shard)
             self.history_key, self.history_value = history_key, history_value
-            if mode == "prefill":
+            if mode in ("prefill", "extend"):
                 from .config import PAGE_TOKENS
 
-                if batch != 1:
-                    raise ValueError("Gemma 4 sliding prefill requires batch size 1")
-                pages = (tokens + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
-                staged_key = zeros("staged_key", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
-                staged_value = zeros("staged_value", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
+                per_row_max_q = min(tokens, int(metadata.max_query_tokens))
+                if per_row_max_q <= 0:
+                    raise ValueError("Gemma 4 sliding attention requires positive per-request query capacity")
+                pages_per_row = (per_row_max_q + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
+                total_pages = batch * pages_per_row
+                staged_shape = (total_pages, PAGE_TOKENS, self.kv_heads, self.dim)
+                staged_key = zeros("staged_key", staged_shape, dtype=kv_dtype)
+                staged_value = zeros("staged_value", staged_shape, dtype=kv_dtype)
                 staged_lengths = zeros("staged_lengths", (batch,), dtype=torch.int32)
                 self.staged_pages = persistent_copy(
-                    torch.arange(pages, dtype=torch.int32, device=source.device).view(batch, -1)
+                    torch.arange(total_pages, dtype=torch.int32, device=source.device).view(batch, pages_per_row)
                 )
                 if not self.shared_kv:
                     self.value = zeros("value", (tokens, self.kv_heads, self.dim))
@@ -188,6 +191,7 @@ class PreparedAttention:
                         staged_key,
                         staged_value,
                         metadata,
+                        zero_pad=image_token is not None,
                         session=session,
                         name=name + ".window_stage",
                     )
@@ -206,11 +210,11 @@ class PreparedAttention:
                     name=name + ".attention",
                     workspace=workspace,
                     caller_owned_placeholders=True,
-                    tuning_page_count=pages,
+                    tuning_page_count=total_pages,
                     k_descale=k_descale_arg,
                     v_descale=unit_scale_arg,
                 )
-                if image_token is not None:
+                if mode == "prefill" and image_token is not None:
                     self.image_span_end = zeros("image_span_end", (tokens,), dtype=torch.int32)
                     self.row_request = zeros("row_request", (tokens,), dtype=torch.int32)
                     self.image_attention = PreparedImageSlidingAttention(
@@ -418,7 +422,7 @@ class PreparedAttention:
         q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
         query = apply_rotary_pos_emb(q, cos, sin)
         if self.is_sliding:
-            if self.mode == "prefill":
+            if self.mode in ("prefill", "extend"):
                 if not self.shared_kv:
                     key, value = self._project_kv(source, cos, sin, tokens)
                     staged_key, staged_value = self.staging(key, value, metadata=metadata)
@@ -447,8 +451,6 @@ class PreparedAttention:
                         image_span_end=image_span_end,
                         row_request=row_request,
                     )
-                if not self.shared_kv:
-                    commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
                 if self.is_sliding_donor and sliding_donor is not None:
                     sliding_donor[:] = [staged_key, staged_value]
             else:
@@ -460,13 +462,13 @@ class PreparedAttention:
                 else:
                     key, value = sliding_donor[0], sliding_donor[1]
                 attended = self.attention(query, key, value, metadata)
-                if not self.shared_kv:
-                    if self.mode == "verify" and deferred_sliding is not None:
-                        deferred_sliding.append((self.history_key, self.history_value, key, value))
-                    else:
-                        commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
                 if self.is_sliding_donor and sliding_donor is not None:
                     sliding_donor[:] = [key, value]
+            if not self.shared_kv:
+                if deferred_sliding is not None:
+                    deferred_sliding.append((self.history_key, self.history_value, key, value))
+                else:
+                    commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
         else:
             if not self.shared_kv:
                 key, value = self._project_kv(source, cos, sin, tokens)
