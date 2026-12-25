@@ -573,6 +573,24 @@ def test_misaligned_pages_rejected_under_tracing_and_compile(target):
     misaligned = buf[1:1 + n_elems].view(target_shape)
     aligned = buf[4:4 + n_elems].view(target_shape)
 
+    raw = bytearray(n_elems + 8)
+    base_ptr = torch.frombuffer(raw, dtype=torch.uint8, count=1).data_ptr()
+    aligned_off = (-base_ptr) % 4
+    unaligned_off = (aligned_off + 1) % 4
+    fb_aligned = torch.frombuffer(
+        raw, dtype=torch.uint8, count=n_elems, offset=aligned_off
+    ).view(target_shape)
+    fb_unaligned = torch.frombuffer(
+        raw, dtype=torch.uint8, count=n_elems, offset=unaligned_off
+    ).view(target_shape)
+    realign_slice = (-fb_unaligned.data_ptr()) % 4
+    fb_realigned = torch.frombuffer(
+        raw, dtype=torch.uint8, count=n_elems + realign_slice, offset=unaligned_off
+    )[realign_slice : realign_slice + n_elems].view(target_shape)
+    assert fb_aligned.storage_offset() == 0 and fb_aligned.data_ptr() % 4 == 0
+    assert fb_unaligned.storage_offset() == 0 and fb_unaligned.data_ptr() % 4 != 0
+    assert fb_realigned.storage_offset() == realign_slice != 0 and fb_realigned.data_ptr() % 4 == 0
+
     def make_fn():
         def fn(c, t, e, r, s, a, o, s0, s1, s2, s3):
             validate_planar_history(c, t, e, r, s, a, o, (s0, s1, s2, s3))
@@ -584,13 +602,21 @@ def test_misaligned_pages_rejected_under_tracing_and_compile(target):
         args[target_index] = replacement
         return args
 
+    # Fake-mode make_fx keeps the runtime alignment guard without rejecting valid
+    # non-zero-offset foreign slices whose effective data_ptr() is word-aligned.
+    gm = make_fx(make_fn(), tracing_mode="fake")(*build_args(aligned))
+    assert any(n.target is torch.ops.flare.planar_index_history_guard_storage.default for n in gm.graph.nodes)
+    assert gm(*build_args(fb_realigned)).shape == output.shape
     with pytest.raises(ValueError, match="word-aligned"):
-        make_fx(make_fn(), tracing_mode="fake")(*build_args(misaligned))
+        gm(*build_args(misaligned))
+    with pytest.raises(ValueError, match="word-aligned"):
+        gm(*build_args(fb_unaligned))
 
     # Warmed eager-backend compiled graph rejects a subsequent misaligned view.
     compiled_eager = torch.compile(make_fn(), backend="eager")
     assert compiled_eager(*build_args(aligned)).shape == output.shape
-    with pytest.raises((ValueError, RuntimeError), match=r"(word-aligned|divisible by 4)"):
+    assert compiled_eager(*build_args(fb_realigned)).shape == output.shape
+    with pytest.raises(ValueError, match="word-aligned"):
         compiled_eager(*build_args(misaligned))
 
     # In-graph misaligned slice creation is rejected under torch.compile.
@@ -601,14 +627,152 @@ def test_misaligned_pages_rejected_under_tracing_and_compile(target):
         validate_planar_history(*args, (s0, s1, s2, s3))
         return args[6] + 0
 
-    with pytest.raises((ValueError, RuntimeError), match=r"(word-aligned|divisible by 4)"):
+    with pytest.raises(ValueError, match="word-aligned"):
         torch.compile(internal_slice_fn, backend="eager")(buf, *values[:7], *signals)
+    with pytest.raises(ValueError, match="word-aligned"):
+        torch.compile(internal_slice_fn, backend="inductor", fullgraph=True, dynamic=False)(
+            buf, *values[:7], *signals
+        )
 
     # Aligned non-zero offset compiles in a single fullgraph=True frame.
     counter = CompileCounter()
     out = torch.compile(make_fn(), backend=counter, fullgraph=True)(*build_args(aligned))
     assert out.shape == output.shape
     assert counter.frame_count == 1
+
+    # Static Inductor accepts aligned non-zero-offset foreign slices and rejects both
+    # zero-offset unaligned foreign buffers and misaligned slices without recompiling.
+    compiled_realigned = torch.compile(make_fn(), backend="inductor", fullgraph=True, dynamic=False)
+    assert compiled_realigned(*build_args(fb_realigned)).shape == output.shape
+
+    compiled_fb = torch.compile(make_fn(), backend="inductor", fullgraph=True, dynamic=False)
+    assert compiled_fb(*build_args(fb_aligned)).shape == output.shape
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        with pytest.raises(ValueError, match="word-aligned"):
+            compiled_fb(*build_args(fb_unaligned))
+
+    compiled_slice = torch.compile(make_fn(), backend="inductor", fullgraph=True, dynamic=False)
+    assert compiled_slice(*build_args(aligned)).shape == output.shape
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        assert compiled_slice(*build_args(fb_realigned)).shape == output.shape
+        with pytest.raises(ValueError, match="word-aligned"):
+            compiled_slice(*build_args(misaligned))
+
+
+def test_compiled_and_real_traced_overlap_rejection_preserves_disjoint_shared_backing():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    values = operands(2, 2)
+    cache, table, end, rank, stage, addresses, output, signals = values
+    stage_bytes = stage.nbytes
+    out_bytes = output.nbytes
+
+    def validate_fn(c, t, e, r, s, a, o, s0, s1, s2, s3):
+        validate_planar_history(c, t, e, r, s, a, o, (s0, s1, s2, s3))
+        return o + 0
+
+    # 1. Separate torch.frombuffer storage wrappers overlapping by 4 bytes under real make_fx tracing
+    #    and on replay of the previously traced graph.
+    backing = bytearray(stage_bytes + out_bytes)
+    disjoint_stage = torch.frombuffer(backing, dtype=torch.uint8, count=stage_bytes).view_as(stage)
+    disjoint_output = torch.frombuffer(
+        backing, dtype=torch.uint8, offset=stage_bytes, count=out_bytes
+    ).view_as(output)
+    overlap_output = torch.frombuffer(
+        backing, dtype=torch.uint8, offset=stage_bytes - 4, count=out_bytes
+    ).view_as(output)
+    assert disjoint_stage.untyped_storage()._cdata != overlap_output.untyped_storage()._cdata
+
+    gm = make_fx(validate_fn, tracing_mode="real")(
+        cache, table, end, rank, disjoint_stage, addresses, disjoint_output, *signals
+    )
+    assert any(n.target is torch.ops.flare.planar_index_history_guard_storage.default for n in gm.graph.nodes)
+    with pytest.raises(ValueError, match="overlap"):
+        gm(cache, table, end, rank, disjoint_stage, addresses, overlap_output, *signals)
+    with pytest.raises(ValueError, match="overlap"):
+        make_fx(validate_fn, tracing_mode="real")(
+            cache, table, end, rank, disjoint_stage, addresses, overlap_output, *signals
+        )
+
+    # 2. Static Inductor allows disjoint shared-backing slices and rejects stage=output[:stage_pages]
+    #    and separate-wrapper byte overlaps without recompiling.
+    compiled_validate = torch.compile(validate_fn, backend="inductor", fullgraph=True, dynamic=False)
+    assert compiled_validate(cache, table, end, rank, stage, addresses, output, *signals).shape == output.shape
+    shared_backing = torch.zeros((stage.shape[0] + output.shape[0], pih.PAGE_BYTES), dtype=torch.uint8)
+    shared_stage = shared_backing[:stage.shape[0]]
+    shared_output = shared_backing[stage.shape[0]:]
+    assert compiled_validate(cache, table, end, rank, shared_stage, addresses, shared_output, *signals).shape == output.shape
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        with pytest.raises(ValueError, match="overlap"):
+            compiled_validate(
+                cache, table, end, rank, output[:stage.shape[0]], addresses, output, *signals
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            compiled_validate(
+                cache, table, end, rank, disjoint_stage, addresses, overlap_output, *signals
+            )
+
+    # 3. Compiled functional call rejects explicit table backed by stage without recompiling or mutating stage.
+    history = _prepare(values).functional()
+    history._copy = lambda t, e, o: stage.fill_(9)
+    history.consume = lambda sig: None
+
+    compiled_func = torch.compile(
+        lambda t, e: history(t, e), backend="inductor", fullgraph=True, dynamic=False
+    )
+    stage.fill_(3)
+    assert compiled_func(table, end).shape == output.shape
+    assert (stage == 9).all()
+    stage.fill_(3)
+    snapshot = stage.clone()
+    bad_table = stage.view(torch.int32).flatten()[:table.numel()]
+    assert bad_table is not stage and bad_table.shape == table.shape and bad_table.stride() == table.stride()
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        with pytest.raises(ValueError, match="overlap"):
+            compiled_func(bad_table, end)
+    assert torch.equal(stage, snapshot)
+
+    # 4. Eager torch.func.functionalize unwraps real buffers to enforce exact data_ptr alignment
+    #    and separate-wrapper overlap without rejecting aligned non-zero-offset foreign slices.
+    func_validate = torch.func.functionalize(validate_fn)
+    raw = bytearray(stage_bytes + 8)
+    base_ptr = torch.frombuffer(raw, dtype=torch.uint8, count=1).data_ptr()
+    unaligned_off = 1 if base_ptr % 4 == 0 else 0
+    fb_unaligned_stage = torch.frombuffer(
+        raw, dtype=torch.uint8, count=stage_bytes, offset=unaligned_off
+    ).view_as(stage)
+    realign = (-fb_unaligned_stage.data_ptr()) % 4
+    fb_realigned_stage = torch.frombuffer(
+        raw, dtype=torch.uint8, count=stage_bytes + realign, offset=unaligned_off
+    )[realign : realign + stage_bytes].view_as(stage)
+    assert func_validate(cache, table, end, rank, fb_realigned_stage, addresses, output, *signals).shape == output.shape
+    with pytest.raises(ValueError, match="word-aligned"):
+        func_validate(cache, table, end, rank, fb_unaligned_stage, addresses, output, *signals)
+    with pytest.raises(ValueError, match="overlap"):
+        func_validate(cache, table, end, rank, disjoint_stage, addresses, overlap_output, *signals)
+
+    # 5. Dynamic-shape fullgraph Inductor derives slice offset from a symbolic input dimension,
+    #    admitting aligned offsets and rejecting misaligned offsets without recompiling.
+    dyn_backing = torch.zeros(stage_bytes + 32, dtype=torch.uint8)
+
+    def dynamic_offset_fn(backing_buf, offset_carrier, c, t, e, r, a, o, s0, s1, s2, s3):
+        off = offset_carrier.shape[0]
+        sliced = backing_buf[off : off + stage_bytes].view_as(stage)
+        validate_planar_history(c, t, e, r, sliced, a, o, (s0, s1, s2, s3))
+        return o + 0
+
+    compiled_dyn = torch.compile(dynamic_offset_fn, backend="inductor", fullgraph=True, dynamic=True)
+    assert compiled_dyn(
+        dyn_backing, torch.empty(12, dtype=torch.uint8), cache, table, end, rank, addresses, output, *signals
+    ).shape == output.shape
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        assert compiled_dyn(
+            dyn_backing, torch.empty(16, dtype=torch.uint8), cache, table, end, rank, addresses, output, *signals
+        ).shape == output.shape
+        with pytest.raises(ValueError, match="word-aligned"):
+            compiled_dyn(
+                dyn_backing, torch.empty(5, dtype=torch.uint8), cache, table, end, rank, addresses, output, *signals
+            )
 
 
 if __name__ == "__main__":

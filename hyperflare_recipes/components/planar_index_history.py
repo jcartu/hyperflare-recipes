@@ -9,8 +9,11 @@ import torch
 import triton
 import triton.language as tl
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._higher_order_ops.effects import EffectType, _register_effectful_op
+from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 
@@ -400,21 +403,100 @@ def _check_identity(values):
             raise ValueError("index history source, metadata, staging and outputs must not overlap")
 
 
-def _check_disjoint(values, *, allow_data_ptr=True):
-    spans = []
-    for value in values:
-        # Real storage wrappers can refer to the same bytes. Symbolic and proxy
-        # tensors avoid data_ptr(), so offsets within one storage are comparable.
-        if value.is_meta or isinstance(value, FakeTensor) or not allow_data_ptr:
-            storage = value.untyped_storage()._cdata
-            begin = value.storage_offset() * value.element_size()
+def _unwrap_tensor(value):
+    while True:
+        if isinstance(value, FunctionalTensor):
+            value = value.elem
+        elif torch._is_functional_tensor(value):
+            torch._sync(value)
+            value = torch._from_functional_tensor(value)
+        elif torch._C._functorch.is_functorch_wrapped_tensor(value):
+            value = torch._C._functorch.get_unwrapped(value)
         else:
-            storage = None
-            begin = value.data_ptr()
-        end = begin + value.nbytes
-        if any(storage == other and begin < hi and lo < end for other, lo, hi in spans):
-            raise ValueError("index history source, metadata, staging and outputs must not overlap")
-        spans.append((storage, begin, end))
+            return value
+
+
+def _span_nbytes(value: torch.Tensor):
+    n = value.element_size()
+    for dim in value.shape:
+        n = n * dim
+    return n
+
+
+def _check_alignment(pages: Sequence[torch.Tensor], *, check_symbolic_offset: bool) -> None:
+    for value in pages:
+        inner = _unwrap_tensor(value)
+        if not inner.is_meta and not is_fake(inner):
+            if inner.data_ptr() % 4:
+                raise ValueError("index history pages must be word-aligned")
+        elif check_symbolic_offset:
+            offset = inner.storage_offset()
+            if isinstance(offset, int) and offset % 4:
+                raise ValueError("index history pages must be word-aligned")
+
+
+def _check_spans(operands: Sequence[torch.Tensor]) -> None:
+    spans = []
+    for value in operands:
+        inner = _unwrap_tensor(value)
+        s_begin = inner.storage_offset() * inner.element_size()
+        s_end = s_begin + _span_nbytes(inner)
+        storage_span = (inner.untyped_storage()._cdata, s_begin, s_end)
+        if not inner.is_meta and not is_fake(inner):
+            ptr = inner.data_ptr()
+            addr_span = (ptr, ptr + inner.nbytes)
+        else:
+            addr_span = None
+        for (other_storage, left, right), other_addr in spans:
+            storage_overlap = False
+            if storage_span[0] == other_storage:
+                if all(isinstance(bound, int) for bound in (s_begin, s_end, left, right)):
+                    storage_overlap = s_begin < right and left < s_end
+                else:
+                    storage_overlap = (
+                        statically_known_true(s_begin < right)
+                        and statically_known_true(left < s_end)
+                    )
+            addr_overlap = (
+                addr_span is not None and other_addr is not None
+                and addr_span[0] < other_addr[1] and other_addr[0] < addr_span[1]
+            )
+            if storage_overlap or addr_overlap:
+                raise ValueError("index history source, metadata, staging and outputs must not overlap")
+        spans.append((storage_span, addr_span))
+
+
+def _check_storage(pages: list[torch.Tensor], operands: list[torch.Tensor]) -> None:
+    _check_alignment(pages, check_symbolic_offset=True)
+    _check_spans(operands)
+
+
+def _check_storage_fake(pages: list[torch.Tensor], operands: list[torch.Tensor]) -> None:
+    # FakeTensor omits the concrete base address, so storage_offset() % 4 would reject valid
+    # aligned slices of unaligned foreign buffers. Enforce real pointer alignment at runtime.
+    for value in pages:
+        inner = _unwrap_tensor(value)
+        if inner.is_meta:
+            offset = inner.storage_offset()
+            if isinstance(offset, int) and offset % 4:
+                raise ValueError("index history pages must be word-aligned")
+    _check_spans(operands)
+
+
+# EffectType.ORDERED keeps this non-mutating guard ahead of writes without cloning shared views
+# or letting Inductor drop it when a later op overwrites a buffer completely.
+_guard_storage = torch.library.custom_op(
+    "flare::planar_index_history_guard_storage", _check_storage, mutates_args=()
+)
+_guard_storage.register_fake(_check_storage_fake)
+_register_effectful_op(torch.ops.flare.planar_index_history_guard_storage.default, EffectType.ORDERED)
+
+
+def _validate_storage(pages, operands):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        _guard_storage(pages, operands)
+    else:
+        _check_storage(pages, operands)
 
 
 def validate_planar_history(cache, table, end, rank, stage, addresses, output, signals):
@@ -438,21 +520,7 @@ def validate_planar_history(cache, table, end, rank, stage, addresses, output, s
     if any(value.shape != (1, 8) or value.dtype != torch.bfloat16 for value in signals):
         raise ValueError("index history requires four BF16 collective signal rows")
     _check_identity(operands)
-    if torch.compiler.is_compiling():
-        for value in (cache, stage, output):
-            # view(torch.int32) validates storage_offset() % 4 inside Dynamo
-            # without graph-breaking on Tensor.storage_offset().
-            try:
-                value.view(torch.int32)
-            except RuntimeError as error:
-                raise ValueError("index history pages must be word-aligned") from error
-    else:
-        proxy = get_proxy_mode() is not None
-        for value in (cache, stage, output):
-            symbolic = proxy or value.is_meta or isinstance(value, FakeTensor)
-            if (value.storage_offset() if symbolic else value.data_ptr()) % 4:
-                raise ValueError("index history pages must be word-aligned")
-        _check_disjoint(operands, allow_data_ptr=not proxy)
+    _validate_storage([cache, stage, output], list(operands))
 
 
 def global_index_pages(model_pages, columns, output, *, world, cache_pages):
@@ -539,11 +607,9 @@ class PreparedPlanarIndexHistory:
                 self.completed,
             )
             _check_identity(explicit)
-            if not torch.compiler.is_compiling():
-                proxy = get_proxy_mode() is not None
-                if not proxy:
-                    _require_homogeneous_fake_mode(self.cache, table, end)
-                _check_disjoint(explicit, allow_data_ptr=not proxy)
+            if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+                _require_homogeneous_fake_mode(self.cache, table, end)
+            _validate_storage([self.cache, self.stage], list(explicit))
             shape, dtype = self.output_layout
             output = self.cache.new_empty(shape, dtype=dtype)
         with _launch_device_context(self.cache, table, end, output):
