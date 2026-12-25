@@ -496,3 +496,155 @@ def test_unpack_evict_first_ptx_parity_and_cudagraph():
         assert torch.equal(lengths, expected_l)
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("functional", [False, True], ids=["bound", "functional"])
+@torch.no_grad()
+def test_prepared_candidate_rows_bound_and_functional_inductor_and_cudagraph(monkeypatch, functional):
+    from torch._inductor import config
+    from torch._inductor.fx_passes import post_grad
+
+    from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
+    from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+    from tests.components.test_candidate_rows import _reference_candidate_rows
+
+    device = torch.device("cuda", 0)
+    rows, width, topk = 8, 1500, 64
+    packed = torch.full((rows, width, 2), -torch.inf, dtype=torch.float32, device=device)
+    packed.view(torch.int32)[:, :, 1].fill_(-1)
+    active = torch.tensor([True, True, True, True, True, True, True, False], dtype=torch.bool, device=device)
+    positions = torch.tensor([0, 7, 513, 1025, width - 1], device=device)
+    packed[1, positions, 0] = torch.tensor([-0.0, 0.0, 2.5, -1.25, 3.0], device=device)
+    packed.view(torch.int32)[1, positions, 1] = torch.tensor([10, 20, 30, 40, 50], dtype=torch.int32, device=device)
+    packed[2, :topk, 0] = torch.linspace(-1.0, 1.0, topk, device=device)
+    packed.view(torch.int32)[2, :topk, 1] = torch.arange(topk, dtype=torch.int32, device=device)
+    packed[3, :topk + 1, 0] = torch.linspace(0.0, 2.0, topk + 1, device=device)
+    packed.view(torch.int32)[3, :topk + 1, 1] = torch.arange(topk + 1, dtype=torch.int32, device=device)
+    packed.view(torch.int32)[4, 3, 0] = 0x7FC12345
+    packed.view(torch.int32)[4, 3, 1] = 99
+    packed[5, 2, 0] = float("inf")
+    packed.view(torch.int32)[5, 2, 1] = 7
+    packed[6, 4, 0] = 123.0
+    packed.view(torch.int32)[6, 5, 1] = -2
+    packed[7, 0, 0] = 42.0
+    packed.view(torch.int32)[7, 0, 1] = 1
+
+    values = torch.empty((rows, width), dtype=torch.float32, device=device)
+    indices = torch.empty((rows, width), dtype=torch.int32, device=device)
+    lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+    operation = PreparedCandidateRows(
+        packed, active, values, indices, lengths, topk=topk, buffers=SharedBuffers({}, device),
+    )
+    if functional:
+        operation.functional()
+    args = (packed, active) if functional else ()
+
+    expected_v, expected_i, expected_l = _reference_candidate_rows(packed.cpu(), active.cpu(), topk)
+
+    def reset():
+        if not functional:
+            operation.values.fill_(123.0)
+            operation.indices.fill_(-7)
+            operation.lengths.fill_(-8)
+            operation.counts.fill_(-9)
+            operation.exceptional.fill_(-9)
+
+    def run(*inputs):
+        return operation(*inputs)
+
+    reset()
+    eager_v, eager_i, eager_l = run(*args)
+    assert torch.equal(eager_v.cpu().view(torch.int32), expected_v.view(torch.int32))
+    assert torch.equal(eager_i.cpu(), expected_i)
+    assert torch.equal(eager_l.cpu(), expected_l)
+
+    clones = []
+    decompose = post_grad.decompose_triton_kernel_wrapper_functional
+
+    def record_clones(graph):
+        for node in graph.nodes:
+            if node.target == torch.ops.higher_order.triton_kernel_wrapper_functional:
+                clones.append(set(node.kwargs["tensors_to_clone"]))
+        return decompose(graph)
+
+    reset()
+    torch._dynamo.reset_code(run.__code__)
+    with monkeypatch.context() as patch, config.patch(force_disable_caches=True):
+        patch.setattr(post_grad, "decompose_triton_kernel_wrapper_functional", record_clones)
+        compiled = torch.compile(run, backend="inductor", fullgraph=True, dynamic=False)
+        out_v, out_i, out_l = compiled(*args)
+    assert len(clones) == 2
+    assert all(names.isdisjoint({"Values", "Indices", "Lengths", "Counts", "Exceptional"}) for names in clones), clones
+    if functional:
+        assert out_v.data_ptr() != eager_v.data_ptr()
+    else:
+        assert out_v.data_ptr() == operation.values.data_ptr()
+        assert out_i.data_ptr() == operation.indices.data_ptr()
+        assert out_l.data_ptr() == operation.lengths.data_ptr()
+    assert torch.equal(out_v.cpu().view(torch.int32), expected_v.view(torch.int32))
+    assert torch.equal(out_i.cpu(), expected_i)
+    assert torch.equal(out_l.cpu(), expected_l)
+
+    replay = []
+
+    def capture():
+        v_out, i_out, l_out = compiled(*args)
+        replay.extend((v_out.view(torch.int32), i_out, l_out))
+
+    def reset_replay():
+        reset()
+        if functional:
+            replay[0].view(torch.float32).fill_(123.0)
+            replay[1].fill_(-7)
+            replay[2].fill_(-8)
+
+    assert_cuda_graph_zero_alloc_replay(capture, replay, reset=reset_replay, check_determinism=True)
+    assert torch.equal(replay[0].cpu(), expected_v.view(torch.int32))
+    assert torch.equal(replay[1].cpu(), expected_i)
+    assert torch.equal(replay[2].cpu(), expected_l)
+
+
+def test_prepared_candidate_rows_enters_tensor_cuda_device_context(monkeypatch):
+    from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
+    from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
+
+    device = torch.device("cuda", 0)
+    rows, width, topk = 2, 512, 16
+    packed = torch.full((rows, width, 2), -torch.inf, dtype=torch.float32, device=device)
+    packed.view(torch.int32)[:, :, 1].fill_(-1)
+    active = torch.ones((rows,), dtype=torch.bool, device=device)
+    values = torch.empty((rows, width), dtype=torch.float32, device=device)
+    indices = torch.empty((rows, width), dtype=torch.int32, device=device)
+    lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+
+    operation = PreparedCandidateRows(
+        packed, active, values, indices, lengths, topk=topk, buffers=SharedBuffers({}, device),
+    )
+    entered, exited = [], []
+    real_device = torch.cuda.device
+
+    class TrackDevice(real_device):
+        def __init__(self, target):
+            self._target = torch.device(target)
+            super().__init__(target)
+
+        def __enter__(self):
+            entered.append(self._target)
+            return super().__enter__()
+
+        def __exit__(self, *exc):
+            try:
+                return super().__exit__(*exc)
+            finally:
+                exited.append(self._target)
+
+    monkeypatch.setattr(torch.cuda, "device", TrackDevice)
+    operation()
+    assert entered == [device] and exited == [device]
+
+    entered.clear()
+    exited.clear()
+    operation.functional()
+    operation(packed, active)
+    assert entered == [device] and exited == [device]
