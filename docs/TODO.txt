@@ -1195,3 +1195,9 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
+    `tests/components/test_ring_commit_cuda.py` with qualification-enabled
+    Heliopause on discrete SM103 and SM121 hardware. Close once byte parity,
+    staging reuse after commit, and stable replay allocations pass across all
+    cases on both architectures.
