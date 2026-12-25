@@ -517,6 +517,100 @@ def test_validate_planar_history_compiles_single_fullgraph_frame():
     assert counter.frame_count == 1
 
 
+@pytest.mark.parametrize("case", ["stage_from_cache", "stage_from_output", "explicit_table_from_stage", "explicit_end_is_rank"])
+def test_view_overlap_rejected_under_make_fx_fake_tracing(case):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    values = operands(2, 2)
+    cache, table, end, rank, stage, addresses, output, signals = values
+    if case == "stage_from_cache":
+        def fn(c, t, e, r, a, o, s0, s1, s2, s3):
+            validate_planar_history(c, t, e, r, c[:stage.shape[0]], a, o, (s0, s1, s2, s3))
+            return o
+        for mode in ("fake", "real"):
+            with pytest.raises(ValueError, match="overlap"):
+                make_fx(fn, tracing_mode=mode)(cache, table, end, rank, addresses, output, *signals)
+    elif case == "stage_from_output":
+        def fn(c, t, e, r, a, o, s0, s1, s2, s3):
+            validate_planar_history(c, t, e, r, o[:stage.shape[0]], a, o, (s0, s1, s2, s3))
+            return o
+        for mode in ("fake", "real"):
+            with pytest.raises(ValueError, match="overlap"):
+                make_fx(fn, tracing_mode=mode)(cache, table, end, rank, addresses, output, *signals)
+    elif case == "explicit_table_from_stage":
+        def fn(c, t, e, r, s, a, o, s0, s1, s2, s3):
+            history = _prepare((c, t, e, r, s, a, o, (s0, s1, s2, s3))).functional()
+            bad_table = s.view(torch.int32).flatten()[:t.numel()]
+            return history(bad_table, e)
+        with pytest.raises(ValueError, match="overlap"):
+            make_fx(fn, tracing_mode="fake")(cache, table, end, rank, stage, addresses, output, *signals)
+    else:
+        eager_history = _prepare(values).functional()
+        with pytest.raises(ValueError, match="overlap"):
+            eager_history(table, rank)
+        with pytest.raises(ValueError, match="overlap"):
+            eager_history(cache.view(torch.int32).flatten()[:table.numel()], end)
+
+        def fn(c, t, e, r, s, a, o, s0, s1, s2, s3):
+            history = _prepare((c, t, e, r, s, a, o, (s0, s1, s2, s3))).functional()
+            return history(t, r)
+        with pytest.raises(ValueError, match="overlap"):
+            make_fx(fn, tracing_mode="fake")(cache, table, end, rank, stage, addresses, output, *signals)
+
+
+@pytest.mark.parametrize("target", ["cache", "stage", "output"])
+def test_misaligned_pages_rejected_under_tracing_and_compile(target):
+    from torch._dynamo.testing import CompileCounter
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    values = operands(1, 2)
+    cache, table, end, rank, stage, addresses, output, signals = values
+    target_tensor = {"cache": cache, "stage": stage, "output": output}[target]
+    n_elems = target_tensor.numel()
+    target_shape = tuple(target_tensor.shape)
+    target_index = {"cache": 0, "stage": 4, "output": 6}[target]
+    buf = torch.zeros(n_elems + 8, dtype=torch.uint8)
+    misaligned = buf[1:1 + n_elems].view(target_shape)
+    aligned = buf[4:4 + n_elems].view(target_shape)
+
+    def make_fn():
+        def fn(c, t, e, r, s, a, o, s0, s1, s2, s3):
+            validate_planar_history(c, t, e, r, s, a, o, (s0, s1, s2, s3))
+            return o + 0
+        return fn
+
+    def build_args(replacement):
+        args = [cache, table, end, rank, stage, addresses, output, *signals]
+        args[target_index] = replacement
+        return args
+
+    with pytest.raises(ValueError, match="word-aligned"):
+        make_fx(make_fn(), tracing_mode="fake")(*build_args(misaligned))
+
+    # Warmed eager-backend compiled graph rejects a subsequent misaligned view.
+    compiled_eager = torch.compile(make_fn(), backend="eager")
+    assert compiled_eager(*build_args(aligned)).shape == output.shape
+    with pytest.raises((ValueError, RuntimeError), match=r"(word-aligned|divisible by 4)"):
+        compiled_eager(*build_args(misaligned))
+
+    # In-graph misaligned slice creation is rejected under torch.compile.
+    def internal_slice_fn(backing, c, t, e, r, s, a, o, s0, s1, s2, s3):
+        bad = backing[1:1 + n_elems].view(target_shape)
+        args = [c, t, e, r, s, a, o]
+        args[target_index] = bad
+        validate_planar_history(*args, (s0, s1, s2, s3))
+        return args[6] + 0
+
+    with pytest.raises((ValueError, RuntimeError), match=r"(word-aligned|divisible by 4)"):
+        torch.compile(internal_slice_fn, backend="eager")(buf, *values[:7], *signals)
+
+    # Aligned non-zero offset compiles in a single fullgraph=True frame.
+    counter = CompileCounter()
+    out = torch.compile(make_fn(), backend=counter, fullgraph=True)(*build_args(aligned))
+    assert out.shape == output.shape
+    assert counter.frame_count == 1
+
+
 if __name__ == "__main__":
     _check_prepared_copies()
     for world in (2, 4, 8, 16):

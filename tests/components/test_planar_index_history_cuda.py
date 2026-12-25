@@ -23,8 +23,6 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
 def test_invalid_rank_skips_poisoned_peers_and_releases_signals(world):
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("requires SM120")
     check_invalid_ranks(world, "cuda")
 
 

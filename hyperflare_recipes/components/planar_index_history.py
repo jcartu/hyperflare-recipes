@@ -400,12 +400,12 @@ def _check_identity(values):
             raise ValueError("index history source, metadata, staging and outputs must not overlap")
 
 
-def _check_disjoint(values):
+def _check_disjoint(values, *, allow_data_ptr=True):
     spans = []
     for value in values:
-        # Real storage wrappers can refer to the same bytes. Symbolic tensors
-        # have no address, so only offsets within one storage are comparable.
-        if value.is_meta or isinstance(value, FakeTensor):
+        # Real storage wrappers can refer to the same bytes. Symbolic and proxy
+        # tensors avoid data_ptr(), so offsets within one storage are comparable.
+        if value.is_meta or isinstance(value, FakeTensor) or not allow_data_ptr:
             storage = value.untyped_storage()._cdata
             begin = value.storage_offset() * value.element_size()
         else:
@@ -438,14 +438,21 @@ def validate_planar_history(cache, table, end, rank, stage, addresses, output, s
     if any(value.shape != (1, 8) or value.dtype != torch.bfloat16 for value in signals):
         raise ValueError("index history requires four BF16 collective signal rows")
     _check_identity(operands)
-    if not torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
+        for value in (cache, stage, output):
+            # view(torch.int32) validates storage_offset() % 4 inside Dynamo
+            # without graph-breaking on Tensor.storage_offset().
+            try:
+                value.view(torch.int32)
+            except RuntimeError as error:
+                raise ValueError("index history pages must be word-aligned") from error
+    else:
         proxy = get_proxy_mode() is not None
         for value in (cache, stage, output):
             symbolic = proxy or value.is_meta or isinstance(value, FakeTensor)
             if (value.storage_offset() if symbolic else value.data_ptr()) % 4:
                 raise ValueError("index history pages must be word-aligned")
-        if not proxy:
-            _check_disjoint(operands)
+        _check_disjoint(operands, allow_data_ptr=not proxy)
 
 
 def global_index_pages(model_pages, columns, output, *, world, cache_pages):
@@ -519,11 +526,24 @@ class PreparedPlanarIndexHistory:
         else:
             _validate_operands(self.cache, table, end)
             _validate_table_end(table, end, self.world, self.maximum)
-            explicit = (table, end, self.stage, self.packed, self.ready, self.copied, self.completed)
+            explicit = (
+                self.cache,
+                table,
+                end,
+                self.rank,
+                self.stage,
+                self.addresses,
+                self.packed,
+                self.ready,
+                self.copied,
+                self.completed,
+            )
             _check_identity(explicit)
-            if not torch.compiler.is_compiling() and get_proxy_mode() is None:
-                _require_homogeneous_fake_mode(self.cache, table, end)
-                _check_disjoint(explicit)
+            if not torch.compiler.is_compiling():
+                proxy = get_proxy_mode() is not None
+                if not proxy:
+                    _require_homogeneous_fake_mode(self.cache, table, end)
+                _check_disjoint(explicit, allow_data_ptr=not proxy)
             shape, dtype = self.output_layout
             output = self.cache.new_empty(shape, dtype=dtype)
         with _launch_device_context(self.cache, table, end, output):
