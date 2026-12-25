@@ -110,9 +110,8 @@ def _normalize_device(device: torch.device | str | None) -> torch.device | None:
     if device is None:
         return None
     resolved = torch.device(device)
-    if resolved.type == "cuda" and resolved.index is None:
-        index = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
-        return torch.device("cuda", index)
+    if resolved.type == "cuda" and resolved.index is None and torch.cuda.is_initialized():
+        return torch.device("cuda", torch.cuda.current_device())
     return resolved
 
 
@@ -199,6 +198,8 @@ def _validate_swa_outputs(
     for output in (indices, lengths):
         if output is not None:
             if device is None:
+                device = output.device
+            elif device.type == "cuda" and device.index is None and output.device.type == "cuda":
                 device = output.device
             elif device != output.device:
                 raise ValueError("SWA slot builder output buffers must match the CUDA device")
@@ -478,10 +479,16 @@ class PreparedSwaSlotBuilder:
             max_window=max_window,
             device=_normalize_device(device),
         )
+        is_fake = detect_fake_mode((extra_selected_indices, extra_selected_lengths)) is not None
+        if self.device is not None and self.device.type == "cuda" and self.device.index is None:
+            if is_fake:
+                self.device = torch.device("cuda", 0)
+            elif warmup:
+                self.device = torch.device("cuda", torch.cuda.current_device())
         self.extra_selected_indices = extra_selected_indices
         self.extra_selected_lengths = extra_selected_lengths
 
-        if warmup and self.device is not None:
+        if warmup and self.device is not None and not is_fake:
             self._warmup()
 
     def _warmup(self) -> None:
@@ -542,7 +549,9 @@ class PreparedSwaSlotBuilder:
             raise ValueError(f"PreparedSwaSlotBuilder positions must have dtype {self.positions_dtype}")
         if not isinstance(requests, torch.Tensor) or requests.dtype != self.requests_dtype:
             raise ValueError(f"PreparedSwaSlotBuilder requests must have dtype {self.requests_dtype}")
-        if self.device is not None and positions.device != self.device:
+        if self.device is not None and (
+            positions.device.type != "cuda" if self.device.index is None else positions.device != self.device
+        ):
             raise ValueError(f"PreparedSwaSlotBuilder positions must be on device {self.device}")
         if extra_selected_indices is None:
             extra_selected_indices = self.extra_selected_indices

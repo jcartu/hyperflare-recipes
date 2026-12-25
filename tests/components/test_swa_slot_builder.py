@@ -98,6 +98,62 @@ def test_largest_block_and_signed_scalar_arguments(fake_inputs):
         assert indices.dtype == lengths.dtype == torch.int32
 
 
+def test_bare_cuda_device_preserves_nonzero_gpu_before_lazy_init(monkeypatch):
+    # Live warmup=True with uninitialized CUDA must resolve bare "cuda" via current_device()
+    # after validation (respecting set_device / torch.cuda.device) instead of hardcoding cuda:0.
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    calls = []
+
+    def fake_current_device():
+        calls.append("current_device")
+        return 2
+
+    warmed = []
+    monkeypatch.setattr(torch.cuda, "current_device", fake_current_device)
+    monkeypatch.setattr(PreparedSwaSlotBuilder, "_warmup", lambda self: warmed.append(self.device))
+
+    builder_warm = PreparedSwaSlotBuilder(**_CONFIG, device="cuda", warmup=True)
+    assert calls == ["current_device"]
+    assert builder_warm.device == torch.device("cuda", 2)
+    assert warmed == [torch.device("cuda", 2)]
+
+    # Live warmup=False with uninitialized CUDA must neither initialize CUDA nor pin to cuda:0.
+    calls.clear()
+    warmed.clear()
+    builder_cold = PreparedSwaSlotBuilder(**_CONFIG, device="cuda", warmup=False)
+    assert calls == []
+    assert warmed == []
+    assert builder_cold.device == torch.device("cuda")
+    assert builder_cold.device.index is None
+
+    with FakeTensorMode():
+        p1, r1, t1 = _inputs(device="cuda:1")
+        p0, r0, t0 = _inputs(device="cuda:0")
+        p_cpu, r_cpu, t_cpu = _inputs(device="cpu")
+        s1, l1 = builder_cold(p1, r1, t1)
+        s0, l0 = builder_cold(p0, r0, t0)
+        assert s1.device == l1.device == torch.device("cuda", 1)
+        assert s0.device == l0.device == torch.device("cuda", 0)
+        with pytest.raises(ValueError, match="device"):
+            builder_cold(p_cpu, r_cpu, t_cpu)
+        with pytest.raises(ValueError, match="device"):
+            builder_warm(p0, r0, t0)
+        p2, r2, t2 = _inputs(device="cuda:2")
+        s2, l2 = builder_warm(p2, r2, t2)
+        assert s2.device == l2.device == torch.device("cuda", 2)
+
+        # Bare "cuda" with explicit output buffer on cuda:1 adopts cuda:1.
+        idx1 = torch.empty((3, 16), dtype=torch.int32, device="cuda:1")
+        builder_bound = PreparedSwaSlotBuilder(**_CONFIG, device="cuda", extra_selected_indices=idx1, warmup=False)
+        assert builder_bound.device == torch.device("cuda", 1)
+
+    # Validation failure must still happen before calling current_device() for warmup.
+    calls.clear()
+    with pytest.raises(ValueError, match="window_size"):
+        PreparedSwaSlotBuilder(page_size=64, window_size=0, device="cuda", warmup=True)
+    assert calls == []
+
+
 @pytest.mark.parametrize("name", ["positions", "requests", "page_tables", "extra_selected_indices", "extra_selected_lengths"])
 def test_non_tensor_rejected_before_allocation(fake_inputs, monkeypatch, name):
     args = dict(zip(("positions", "requests", "page_tables"), fake_inputs, strict=True))
