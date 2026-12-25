@@ -3,12 +3,26 @@
 
 """Commit accepted token prefixes from packed staging into multiple byte rings."""
 
+import contextlib
+
 import torch
+from torch._guards import detect_fake_mode
 import triton
 import triton.language as tl
 
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+def _launch_device_context(tensor: torch.Tensor):
+    device = tensor.device
+    if device.type != "cuda":
+        return contextlib.nullcontext()
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(device)
+    if detect_fake_mode(tensor) is not None:
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
 
 
 @triton.jit
@@ -119,7 +133,7 @@ class PreparedRingCommit:
                 or staging.stride(2) != 1 or staging.stride(1) < 0 or staging.stride(0) < 0):
             raise ValueError("ring commit staging requires contiguous record bytes of the prepared shape on the backing device")
 
-        with torch.cuda.device(self.backing.device):
+        with _launch_device_context(self.backing):
             torch.library.wrap_triton(_commit)[self.grid](
                 staging, self.backing, self.offsets, rows, starts, counts,
                 self.backing.stride(0), staging.stride(1), staging.stride(0),
