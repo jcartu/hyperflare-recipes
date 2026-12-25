@@ -71,3 +71,252 @@ def test_loop_gate_kernels_sm120_ptx_emit_evict_first_on_streaming_loads():
     damp_lines = damp_compiled.asm["ptx"].splitlines()
     assert any("evict_first" in line and "ld.global" in line for line in damp_lines)
     assert not any("evict_first" in line and "st.global" in line for line in damp_lines)
+
+
+def test_loop_gate_kernels_sm120_ttir_int64_no_divisibility_and_zero_spills():
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 TTIR/PTX compilation check requires Triton JIT compiler")
+
+    import pathlib
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    import triton
+
+    target = GPUTarget("cuda", 120, 32)
+    compile_opts = {
+        "enable_fp_fusion": False,
+        "num_warps": lg._LAUNCH_OPTIONS["num_warps"],
+        "num_ctas": lg._LAUNCH_OPTIONS["num_ctas"],
+        "num_stages": lg._LAUNCH_OPTIONS["num_stages"],
+    }
+    ptxas = shutil.which("ptxas-blackwell")
+    if ptxas is None:
+        candidate = (
+            pathlib.Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas-blackwell"
+        )
+        if candidate.is_file():
+            ptxas = str(candidate)
+    assert ptxas is not None, "ptxas-blackwell binary not found"
+
+    for beta_ty in ("*fp32", "*bf16"):
+        for stride_ty in ("i32", "i64"):
+            specs = [
+                (
+                    lg._loop_gate_beta_kernel,
+                    {
+                        "cycle_input_ptr": "*bf16",
+                        "weight_ptr": "*bf16",
+                        "bias_ptr": "*bf16",
+                        "out_beta_ptr": beta_ty,
+                        "stride_in_row": stride_ty,
+                        "stride_out_row": stride_ty,
+                        "hidden_size": "i32",
+                        "eps": "fp32",
+                    },
+                ),
+                (
+                    lg._loop_damp_residual_kernel,
+                    {
+                        "cycle_input_ptr": "*bf16",
+                        "cycle_output_ptr": "*bf16",
+                        "beta_ptr": beta_ty,
+                        "out_ptr": "*bf16",
+                        "stride_in_row": stride_ty,
+                        "stride_out_in_row": stride_ty,
+                        "stride_beta_row": stride_ty,
+                        "stride_dst_row": stride_ty,
+                        "hidden_size": "i32",
+                    },
+                ),
+            ]
+            for fn, sig in specs:
+                compiled = triton_compile(
+                    ASTSource(fn=fn, signature=sig, constexprs={"BLOCK_D": lg._BLOCK_D}),
+                    target=target,
+                    options=compile_opts,
+                )
+                ttir = compiled.asm["ttir"]
+                assert not re.findall(r"tt\.addptr\b[^\n]*i32", ttir), f"i32 tt.addptr in {fn.__name__}"
+                assert "tt.divisibility" not in ttir, f"tt.divisibility in {fn.__name__}"
+                with tempfile.TemporaryDirectory() as td:
+                    ptx_path = pathlib.Path(td) / "kernel.ptx"
+                    cubin_path = pathlib.Path(td) / "kernel.cubin"
+                    ptx_path.write_text(compiled.asm["ptx"])
+                    proc = subprocess.run(
+                        [
+                            ptxas,
+                            "--gpu-name=sm_120a",
+                            "--warn-on-spills",
+                            "--warning-as-error",
+                            str(ptx_path),
+                            "-o",
+                            str(cubin_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    assert proc.returncode == 0, f"{fn.__name__} ptxas failed: {proc.stderr}"
+
+
+def test_loop_gate_eps_hygiene_overlap_device_and_fake_contracts_cpu(monkeypatch):
+    import contextlib
+
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # 1. FP32 eps validation covers bools, huge ints, FP32 underflow/overflow, NaN/Inf, and non-positives.
+    for bad_eps in (True, False, "1e-6", 0.0, -1e-6, float("nan"), float("inf"), 10**400, 1e-50, 1e39):
+        with pytest.raises(ValueError, match="eps"):
+            lg._validate_eps(bad_eps)  # type: ignore[arg-type]
+    assert lg._validate_eps(None) == lg.DEFAULT_LOOP_GATE_EPS
+    assert lg._validate_eps(1e-6) == 1e-6
+
+    # 2. Exact stride-aware byte-interval overlap and singleton-stride identical view semantics.
+    buf = torch.empty((4, 512), dtype=torch.bfloat16)
+    left = buf[:, :256]
+    right = buf[:, 256:]
+    overlap_one = buf[:, :257]
+    assert not lg._spans_overlap(left, right)
+    assert lg._spans_overlap(overlap_one, right)
+    assert lg._spans_overlap(buf.view(torch.float32)[:, :1], buf[:, :2])
+    assert not lg._spans_overlap(buf.view(torch.float32)[:, 128:129], buf[:, :256])
+
+    # Unequal row strides: stride=1024 vs stride=1536 (both overlapping at row 0 and disjoint at shifted offset).
+    even_rows = buf[0::2, :128]
+    odd_rows = buf[1::2, :128]
+    assert not lg._spans_overlap(even_rows, odd_rows)
+    buf_wide = torch.empty((6, 512), dtype=torch.bfloat16)
+    s2 = buf_wide[0::2, :128]  # stride = 1024 elements
+    s3_overlap = buf_wide[0::3, :128]  # stride = 1536 elements, shares row 0
+    s3_disjoint = buf_wide[1::3, 256:384]  # stride = 1536 elements, cols 256..384 never hit cols 0..128
+    assert s2.stride(0) != s3_overlap.stride(0)
+    assert lg._spans_overlap(s2, s3_overlap)
+    assert not lg._spans_overlap(s2, s3_disjoint)
+
+    # Contiguous transposed singleton-column [T, 1] with stride=(1, T) is accepted cleanly.
+    beta_t_storage = torch.empty((1, 4), dtype=torch.float32)
+    beta_t = beta_t_storage.T
+    assert beta_t.shape == (4, 1) and beta_t.stride() == (1, 4) and beta_t.is_contiguous()
+    assert lg._spans_overlap(beta_t, beta_t_storage)
+    assert not lg._spans_overlap(beta_t, buf[:, :2])
+
+    # Identical view ignores singleton-dimension strides.
+    single = torch.empty((1, 16), dtype=torch.bfloat16)
+    single_alias = single.as_strided((1, 16), (999, 1))
+    assert lg._identical_view(single, single_alias)
+
+    # 3. Non-tensor and lazy-view hygiene checks before any allocation.
+    w_cpu = torch.zeros((1, 16), dtype=torch.bfloat16)
+    b_cpu = torch.zeros((1,), dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        lg.compute_loop_gate_beta([[1.0] * 16], w_cpu, b_cpu)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="warmup"):
+        lg.PreparedLoopDampGate(w_cpu, b_cpu, warmup=1)  # type: ignore[arg-type]
+
+    # 4. FakeTensorMode validation across public wrappers, PreparedLoopDampGate, and all 4 custom ops.
+    with FakeTensorMode() as mode_a:
+        x = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        y = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+        w = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0")
+        b = torch.empty((1,), dtype=torch.bfloat16, device="cuda:0")
+        beta = torch.empty((4, 1), dtype=torch.float32, device="cuda:0")
+        out = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:0")
+
+        # Valid fake custom-op calls pass register_fake metadata validation cleanly.
+        torch.ops.flare.loop_gate_beta.default(x, w, b, beta, lg.DEFAULT_LOOP_GATE_EPS)
+        torch.ops.flare.loop_damp_residual.default(x, y, beta, out)
+        torch.ops.flare.loop_damp_residual_inplace.default(x, y, beta)
+        torch.ops.flare.loop_damp_residual_inplace_input.default(x, y, beta)
+
+        # Direct custom ops reject invalid eps, wrong shapes, lazy neg views, and self-overlapping destinations.
+        with pytest.raises(ValueError, match="eps"):
+            torch.ops.flare.loop_gate_beta.default(x, w, b, beta, 0.0)
+        with pytest.raises(ValueError, match="weight"):
+            torch.ops.flare.loop_gate_beta.default(x, w[:, :128].contiguous(), b, beta, 1e-6)
+        neg_x = torch._neg_view(x)
+        assert neg_x.is_neg()
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            lg.compute_loop_gate_beta(neg_x, w, b, beta)
+        with pytest.raises(ValueError, match="negated or conjugated"):
+            torch.ops.flare.loop_gate_beta.default(neg_x, w, b, beta, 1e-6)
+        with pytest.raises(ValueError, match="self-overlap"):
+            torch.ops.flare.loop_damp_residual.default(x, y, beta, out[:1].expand(4, 256))
+        with pytest.raises(ValueError, match="self-overlap"):
+            torch.ops.flare.loop_damp_residual.default(
+                x, y, beta, out.as_strided((4, 256), (128, 1))
+            )
+        with pytest.raises(ValueError, match="self-overlap"):
+            torch.ops.flare.loop_damp_residual_inplace.default(x, y[:1].expand(4, 256), beta)
+        with pytest.raises(ValueError, match="self-overlap"):
+            torch.ops.flare.loop_damp_residual_inplace_input.default(x[:1].expand(4, 256), y, beta)
+
+        # Grid limits enforced on huge FakeTensor dimensions without allocating GPU memory.
+        huge_hidden = lg._MAX_HIDDEN_SIZE + 1
+        x_huge_h = torch.empty((1, huge_hidden), dtype=torch.bfloat16, device="cuda:0")
+        w_huge_h = torch.empty((1, huge_hidden), dtype=torch.bfloat16, device="cuda:0")
+        beta_1 = torch.empty((1, 1), dtype=torch.float32, device="cuda:0")
+        with pytest.raises(ValueError, match="hidden_size"):
+            torch.ops.flare.loop_gate_beta.default(x_huge_h, w_huge_h, b, beta_1, 1e-6)
+
+        huge_tokens = lg._MAX_TOKENS + 1
+        x_huge_t = torch.empty((huge_tokens, 16), dtype=torch.bfloat16, device="cuda:0")
+        w_16 = torch.empty((1, 16), dtype=torch.bfloat16, device="cuda:0")
+        beta_huge_t = torch.empty((huge_tokens, 1), dtype=torch.float32, device="cuda:0")
+        with pytest.raises(ValueError, match="tokens"):
+            torch.ops.flare.loop_gate_beta.default(x_huge_t, w_16, b, beta_huge_t, 1e-6)
+
+        # PreparedLoopDampGate enforces prepared device, hidden_size, beta_dtype, inplace bool, and non-self-overlap.
+        with pytest.raises(ValueError, match="self-overlap"):
+            lg.PreparedLoopDampGate(w, b, out=out[:1].expand(4, 256), warmup=False)
+
+        gate = lg.PreparedLoopDampGate(w, b, beta_dtype=torch.float32, out_beta=beta, out=out, warmup=False)
+        with pytest.raises(ValueError, match="2D BF16"):
+            gate.compute_beta(torch.empty((256,), dtype=torch.bfloat16, device="cuda:0"))
+        with pytest.raises(ValueError, match="beta_dtype"):
+            gate.compute_beta(x, out_beta=torch.empty((4, 1), dtype=torch.bfloat16, device="cuda:0"))
+        with pytest.raises(TypeError, match="inplace"):
+            gate.apply_residual(x, y, beta, inplace=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="distinct out tensor"):
+            gate.apply_residual(x, y, beta, out=out, inplace=True)
+        with pytest.raises(ValueError, match="beta_dtype"):
+            gate.apply_residual(x, y, torch.empty((4, 1), dtype=torch.bfloat16, device="cuda:0"))
+        with pytest.raises(ValueError, match="hidden_size"):
+            x128 = torch.empty((4, 128), dtype=torch.bfloat16, device="cuda:0")
+            y128 = torch.empty((4, 128), dtype=torch.bfloat16, device="cuda:0")
+            gate.apply_residual(x128, y128, beta)
+
+        # Foreign device rejected cleanly.
+        x_d1 = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:1")
+        y_d1 = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda:1")
+        beta_d1 = torch.empty((4, 1), dtype=torch.float32, device="cuda:1")
+        with pytest.raises(ValueError, match="prepared device"):
+            gate.apply_residual(x_d1, y_d1, beta_d1)
+
+    with FakeTensorMode() as mode_b:
+        assert mode_b is not mode_a
+        w_other_mode = torch.empty((1, 256), dtype=torch.bfloat16, device="cuda:0")
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        lg.compute_loop_gate_beta(x, w_other_mode, b, beta)
+
+    # 5. Multi-GPU _launch_device_context scopes cuda:1 when available.
+    seen_devices: list[torch.device] = []
+
+    @contextlib.contextmanager
+    def _fake_cuda_device(dev):
+        seen_devices.append(torch.device(dev))
+        yield
+
+    monkeypatch.setattr(lg, "_cuda_is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+    with lg._launch_device_context(torch.device("cuda", 1)):
+        pass
+    assert seen_devices == [torch.device("cuda", 1)]
