@@ -227,6 +227,110 @@ def test_functional_rejects_metadata_overlapping_persistent_writes(monkeypatch, 
         history(*values[1:3])
 
 
+def test_functionalize_and_mixed_wrapped_operands_reject_overlap_and_alignment(monkeypatch):
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    values = operands()
+    history = _prepare(values).functional()
+    monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("allocated before wrapped overlap check"))
+
+    # 1. torch.func.functionalize wraps explicit table/end while persistent stage/signals stay plain.
+    for destination in ("stage", "packed"):
+        target = getattr(history, destination)
+        aliased_table = target.view(torch.int32).flatten()[: values[1].numel()]
+        with pytest.raises(ValueError, match="overlap"):
+            torch.func.functionalize(lambda t, e: history(t, e))(aliased_table, values[2])
+
+    # 2. Mixed wrapped and plain tensors in validate_history (C++ functional, Python FunctionalTensor, nested).
+    aliased_table = values[4].view(torch.int32).flatten()[: values[1].numel()]
+    mixed_cpp = list(values)
+    mixed_cpp[1] = torch._to_functional_tensor(aliased_table)
+    with pytest.raises(ValueError, match="overlap"):
+        validate_history(*mixed_cpp)
+
+    with FunctionalTensorMode():
+        mixed_py = list(values)
+        mixed_py[1] = FunctionalTensor.to_functional(aliased_table)
+        with pytest.raises(ValueError, match="overlap"):
+            validate_history(*mixed_py)
+
+    level = torch._C._functorch._grad_increment_nesting()
+    try:
+        mixed_grad = list(values)
+        mixed_grad[1] = torch._C._functorch._wrap_for_grad(aliased_table, level)
+        with pytest.raises(ValueError, match="overlap"):
+            validate_history(*mixed_grad)
+
+        mixed_nested = list(values)
+        mixed_nested[1] = torch._C._functorch._wrap_for_grad(torch._to_functional_tensor(aliased_table), level)
+        with pytest.raises(ValueError, match="overlap"):
+            validate_history(*mixed_nested)
+    finally:
+        torch._C._functorch._grad_decrement_nesting()
+
+    # 3. Wrapped real tensors still use concrete data_ptr() for foreign-buffer alignment and overlap.
+    unaligned_stage = torch.frombuffer(
+        bytearray(values[4].nbytes + 1), dtype=torch.uint8, count=values[4].numel(), offset=1
+    ).view_as(values[4])
+    assert unaligned_stage.storage_offset() == 0 and unaligned_stage.data_ptr() % 4 != 0
+    with pytest.raises(ValueError, match="word-aligned"):
+        torch.func.functionalize(lambda s: validate_history(values[0], values[1], values[2], values[3], s, values[5], values[6], values[7]))(unaligned_stage)
+
+    backing = bytearray(values[4].nbytes + values[1].nbytes)
+    foreign_stage = torch.frombuffer(backing, dtype=torch.uint8, count=values[4].numel()).view_as(values[4])
+    foreign_table = torch.frombuffer(backing, dtype=torch.int32, count=values[1].numel(), offset=values[4].nbytes - 8)
+    with pytest.raises(ValueError, match="overlap"):
+        torch.func.functionalize(lambda t: validate_history(values[0], t, values[2], values[3], foreign_stage, values[5], values[6], values[7]))(foreign_table)
+
+
+@pytest.mark.parametrize("case", ["real_vs_fake", "distinct_fake_modes"])
+def test_rejects_wrapped_fake_tensor_mode_mismatches_before_allocating(monkeypatch, case):
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    mode_a, mode_b = FakeTensorMode(), FakeTensorMode()
+    if case == "real_vs_fake":
+        base = operands(4)
+        with mode_a:
+            other = operands(4)
+    else:
+        with mode_a:
+            base = operands(4, device="cuda:0")
+        with mode_b:
+            other = operands(4, device="cuda:0")
+
+    history = _prepare(base).functional()
+    monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("allocated before wrapped FakeTensorMode check"))
+
+    cpp_wrapped = torch._to_functional_tensor(other[1])
+    mixed = list(base)
+    mixed[1] = cpp_wrapped
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        validate_history(*mixed)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        history(cpp_wrapped, base[2])
+
+    with FunctionalTensorMode():
+        py_wrapped = FunctionalTensor.to_functional(other[1])
+        mixed_py = list(base)
+        mixed_py[1] = py_wrapped
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            validate_history(*mixed_py)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            history(py_wrapped, base[2])
+
+    level = torch._C._functorch._grad_increment_nesting()
+    try:
+        nested_wrapped = torch._C._functorch._wrap_for_grad(torch._to_functional_tensor(other[1]), level)
+        mixed_nested = list(base)
+        mixed_nested[1] = nested_wrapped
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            validate_history(*mixed_nested)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            history(nested_wrapped, base[2])
+    finally:
+        torch._C._functorch._grad_decrement_nesting()
+
+
 def test_ordered_guard_checks_runtime_storage_after_dead_code_elimination():
     values = operands()
     guard = torch.ops.flare.interleaved_history_guard_storage.default
@@ -253,6 +357,8 @@ def test_fake_cuda_launch_does_not_enter_a_real_device(monkeypatch, escaped):
             output = history(*values[1:3])
     assert output.fake_mode is mode and output.device == values[0].device
     assert output.dtype == values[0].dtype and output.shape == values[6].shape
+    with ih._launch_device_context(values[0].device, torch._to_functional_tensor(values[0])):
+        pass
 
 
 @pytest.mark.skipif(os.getenv("TRITON_INTERPRET") == "1", reason="FX capture requires Triton JIT")

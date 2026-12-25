@@ -274,6 +274,19 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
         tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
 
 
+def _unwrap_tensor(value):
+    while True:
+        if isinstance(value, FunctionalTensor):
+            value = value.elem
+        elif torch._is_functional_tensor(value):
+            torch._sync(value)
+            value = torch._from_functional_tensor(value)
+        elif torch._C._functorch.is_functorch_wrapped_tensor(value):
+            value = torch._C._functorch.get_unwrapped(value)
+        else:
+            return value
+
+
 def _check_tensors(cache, *others):
     operands = (cache, *others)
     if any(not isinstance(value, torch.Tensor) for value in operands):
@@ -285,7 +298,7 @@ def _check_tensors(cache, *others):
     if not torch.compiler.is_compiling() and get_proxy_mode() is None:
         modes = set()
         for value in operands:
-            inner = value.elem if isinstance(value, FunctionalTensor) else value
+            inner = _unwrap_tensor(value)
             modes.add(inner.fake_mode if isinstance(inner, FakeTensor) else None)
         if len(modes) != 1:
             raise ValueError("history transfer operands must share one FakeTensorMode")
@@ -299,13 +312,9 @@ def _check_metadata(table, end, page, rows):
 
 
 def _byte_span(value):
-    if isinstance(value, FunctionalTensor):
-        value = value.elem
-    wrapped = torch._C._functorch.is_functorch_wrapped_tensor(value)
-    if wrapped and not torch._is_functional_tensor(value):
-        value = torch._C._functorch.get_unwrapped(value)
+    value = _unwrap_tensor(value)
     offset = value.storage_offset() * value.element_size()
-    if value.is_meta or wrapped or torch._is_functional_tensor(value) or is_fake(value):
+    if value.is_meta or is_fake(value):
         storage, start = value.untyped_storage()._cdata, offset
     else:
         # Independent storage objects can refer to the same foreign allocation.
@@ -336,7 +345,8 @@ _guard_storage.register_effect(torch.library.EffectType.ORDERED)
 def _launch_device_context(device, *args):
     if torch.compiler.is_dynamo_compiling():
         return torch.cuda.device(device)
-    if detect_fake_mode(args) is not None:
+    unwrapped = tuple(_unwrap_tensor(arg) for arg in args)
+    if detect_fake_mode(unwrapped) is not None or any(is_fake(arg) for arg in unwrapped):
         return nullcontext()
     return torch.cuda.device(device)
 
