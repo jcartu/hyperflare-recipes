@@ -82,3 +82,41 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
 - **Other flags:** `--enable-offload`, `--row-shard-prefill`,
   `--expert-scale-compression`, `--no-stream-overlap`,
   `--native-dense-activations`.
+
+### Residual steering
+
+`--steering-sidecar PATH` loads safetensors directions for selected zero-based
+MLP layers. Each rank checks the loaded bytes against the SHA-256 digest in the
+preparation parameters. Omitting the flag leaves the request contract unchanged.
+With a sidecar, `core_parameters.steering_scale` sets the request scale in
+`[0, 2.5]` (default `0`). Distinct scales use separate prefix-cache histories.
+
+`layers.L` targets the mix immediately after MLP `L`: the input to attention
+in layer `L + 1`, or the final pre-logit mix for `L = 92`. It does not target
+that layer's attention output or the mix before its MLP. The `read_site`
+metadata selects one of two projection inputs:
+
+- `post_attn_res_mix` (default): project the BF16 softmax mixture before the
+  output RMSNorm. Scores, the running sum and committed blocks remain raw.
+  `attn_res` taps, including windowed DSpark after layers 75/79/83/87/91,
+  receive the projected mixture. Full-context DSpark reads the raw `prefix`.
+  A zero effective scale selects the original mixture and normalized output
+  from the same reducer, including fused reductions with a shared-expert addend.
+- `post_mlp_residual`: project the reduced running sum before scoring and
+  block publication. Both prefix and mixture taps reflect the changed sum.
+  Corrections can accumulate within a block. This site uses a separate
+  reduction when steering and does not guarantee parity with a fused export.
+
+Attention-projection sites (`pre_o_proj` and `post_o_proj`) are invalid.
+A probe reads the RMS-normalized raw mixture without the norm gain at
+`post_attn_res_mix`, or the unnormalized running sum at `post_mlp_residual`.
+For probe dot product `p`, `gate_mode=soft` (default) multiplies the request
+scale by `sigmoid((p - gate_tau) / gate_temp)`. `gate_mode=hard` uses `1` when
+`p >= gate_tau` and `0` otherwise.
+
+`gate_latch=true` (default) keeps the largest probe response for each token
+across layers of one forward. A selected layer without a probe inherits that
+response, or uses the full request scale before the first probe. Unselected
+layers leave it unchanged. With `gate_latch=false`, only the local probe
+applies. Gates never carry across token rows, draft columns or forwards.
+[GPU replay and tensor-parallel serving](../TODO.txt) require qualification.

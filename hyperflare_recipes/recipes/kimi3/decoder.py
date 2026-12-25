@@ -1052,6 +1052,40 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         m, c = metadata, self.weights.config.text
+        sidecar = getattr(self.weights, "steering", None)
+        read_site = getattr(sidecar, "read_site", "post_attn_res_mix")
+        if sidecar is not None:
+            token_scale = getattr(m, "steering_scale", None)
+            if token_scale is None:
+                raise ValueError("Kimi K3.1 steering requires steering_scale in the target metadata")
+            if self.row_shard_prefill:
+                token_scale = torch.cat([token_scale.index_select(0, rows) for rows in self.shard_rows])
+        gate_state = None
+
+        def mix_mlp(stream, update, mode, layer, *, half=None, **kwargs):
+            nonlocal gate_state
+            if layer is None:
+                return stream.mix(update, mode, **kwargs)
+            # Keep gates in the same row order as the residual. Split or join only
+            # when switching between a pipelined pair and a full-stream mix.
+            if half is None:
+                if isinstance(gate_state, list):
+                    gate_state = None if gate_state[0] is None else torch.cat(gate_state)
+                scale, state = token_scale, gate_state
+            else:
+                if not isinstance(gate_state, list):
+                    gate_state = [None, None] if gate_state is None else list(gate_state.chunk(2))
+                rows = update.shape[0]
+                scale, state = token_scale[half * rows:(half + 1) * rows], gate_state[half]
+            output, state = stream.mix(update, mode, steering=layer, token_scale=scale, gate_state=state,
+                                       gate_latch=sidecar.gate_latch, gate_mode=sidecar.gate_mode,
+                                       read_site=read_site, return_gate_state=True, **kwargs)
+            if half is None:
+                gate_state = state
+            else:
+                gate_state[half] = state
+            return output
+
         d = DeltaMetadata.allocate(self.sequences, m.token_ids.device, verification_columns=self.verification_columns)
         active = m.lengths > 0
         d.query_start_loc.copy_(m.query_start_loc)
@@ -1128,7 +1162,13 @@ class PreparedDecoder:
             residual = ResidualStream(prefix, blocks, torch.empty_like(delta))
             auxiliary = (None if not self.auxiliary_layers else
                 torch.empty((self.tokens, len(self.auxiliary_layers) * self.hidden), dtype=delta.dtype, device=delta.device))
+        # The embedding has no steering layer. Each MLP update is consumed by
+        # the following pre-attention mix, or by the output mix for the last MLP.
+        next_steering = None
         for index, (w, attention, mlp, reduce, concurrent_reduce, row_shard_ops) in enumerate(self.layers):
+            prev_steering = next_steering
+            if sidecar is not None:
+                next_steering = sidecar.layers.get(index)
             committed, boundary = -(-index // size), index % size == 0
             captured = None
             if index in self.auxiliary_layers:
@@ -1226,7 +1266,8 @@ class PreparedDecoder:
                     cap_chunk = None if captured is None else captured[begin:end]
                     chunk_stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end],
                         torch.empty((half_st, self.hidden), dtype=delta_sh_half.dtype, device=delta_sh_half.device))
-                    mixed = chunk_stream.mix(delta_sh_half, mode, sources=committed, write=write_block,
+                    mixed = mix_mlp(chunk_stream, delta_sh_half, mode, prev_steering, half=half_idx,
+                        sources=committed, write=write_block,
                         score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                         mixture=cap_chunk if self.auxiliary_stream == "attn_res" else None)
                     if cap_chunk is not None and self.auxiliary_stream == "prefix":
@@ -1245,14 +1286,24 @@ class PreparedDecoder:
                         score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps)
 
                 has_aux_stream = bool(getattr(self, "_has_aux_stream", False))
+                # The auxiliary kernel exposes no mixture. Join its reduce-scatter before a steered read.
+                can_chain_next = (
+                    defer_to_next
+                    and sc == 1
+                    and split_kda
+                    and (next_steering is None or (read_site == "post_attn_res_mix" and not has_aux_stream))
+                    and self.weights.config.layers[index + 1] == "kda"
+                    and not isinstance(self.layers[index + 1][2], PreparedMLP)
+                    and (index + 1) not in self.auxiliary_layers
+                )
 
-                def aux_mix_sh(half_idx, delta_sh_half, *, mix_mode, sources, write, score, norm):
+                def aux_mix_sh(half_idx, delta_sh_half, *, mix_mode, sources, write, score, norm, layer=None):
                     begin, end = half_idx * half_st, (half_idx + 1) * half_st
                     out = torch.empty((half_st, self.hidden), dtype=delta_sh_half.dtype, device=delta_sh_half.device)
                     if not has_aux_stream:
-                        return ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end], out).mix(
-                            delta_sh_half, mix_mode, sources=sources, write=write,
-                            score=score, norm=norm, eps=eps, output_eps=eps)
+                        stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end], out)
+                        return mix_mlp(stream, delta_sh_half, mix_mode, layer, half=half_idx,
+                                       sources=sources, write=write, score=score, norm=norm, eps=eps, output_eps=eps)
                     _aux_residual_mix(
                         residual.prefix[begin:end], delta_sh_half, residual.blocks[begin:end],
                         score, norm, out, float(eps), float(eps), sources, write, mix_mode,
@@ -1365,16 +1416,7 @@ class PreparedDecoder:
                     out_0 = mlp.post_moe_sharded(col_0, shared_0)
                     latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
 
-                    can_chain_next = (
-                        defer_to_next
-                        and sc == 1
-                        and split_kda
-                        and self.weights.config.layers[index + 1] == "kda"
-                        and not isinstance(self.layers[index + 1][2], PreparedMLP)
-                        and (index + 1) not in self.auxiliary_layers
-                        and er_rs is not None
-                    )
-                    if can_chain_next:
+                    if can_chain_next and er_rs is not None:
                         next_w, _, _, _, _, next_rs_ops = self.layers[index + 1]
                         next_cag_sm_0 = (next_rs_ops[5] if len(next_rs_ops) == 6 else next_rs_ops[3])[:sc]
                         next_committed = -(-(index + 1) // size)
@@ -1384,7 +1426,7 @@ class PreparedDecoder:
                         next_h_sh_0 = aux_mix_sh(
                             0, p_mlp_rs_0[0].output, mix_mode=ADD, sources=next_committed,
                             write=next_write_block, score=next_w["attention_res_score"],
-                            norm=next_w["input_layernorm"],
+                            norm=next_w["input_layernorm"], layer=next_steering,
                         )
                         p_next_ag_0 = start_ag_half(
                             next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
@@ -1534,16 +1576,7 @@ class PreparedDecoder:
                     out_0 = mlp.post_moe_sharded(col_0, shared_0)
                     latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
 
-                    can_chain_next = (
-                        defer_to_next
-                        and sc == 1
-                        and split_kda
-                        and self.weights.config.layers[index + 1] == "kda"
-                        and not isinstance(self.layers[index + 1][2], PreparedMLP)
-                        and (index + 1) not in self.auxiliary_layers
-                        and er_rs is not None
-                    )
-                    if can_chain_next:
+                    if can_chain_next and er_rs is not None:
                         next_w, _, _, _, _, next_rs_ops = self.layers[index + 1]
                         next_cag_sm_0 = (next_rs_ops[5] if len(next_rs_ops) == 6 else next_rs_ops[3])[:sc]
                         next_committed = -(-(index + 1) // size)
@@ -1553,7 +1586,7 @@ class PreparedDecoder:
                         next_h_sh_0 = aux_mix_sh(
                             0, p_mlp_rs_0[0].output, mix_mode=ADD, sources=next_committed,
                             write=next_write_block, score=next_w["attention_res_score"],
-                            norm=next_w["input_layernorm"],
+                            norm=next_w["input_layernorm"], layer=next_steering,
                         )
                         p_next_ag_0 = start_ag_half(
                             next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
@@ -1679,7 +1712,8 @@ class PreparedDecoder:
                     cap_chunk = None if captured is None else captured[begin:end]
                     chunk_stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end],
                         torch.empty((h, self.hidden), dtype=delta_chunk.dtype, device=delta_chunk.device))
-                    hidden_chunk = chunk_stream.mix(delta_chunk, mode, sources=committed, write=write_block,
+                    hidden_chunk = mix_mlp(chunk_stream, delta_chunk, mode, prev_steering, half=chunk_index,
+                        sources=committed, write=write_block,
                         score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                         mixture=cap_chunk if self.auxiliary_stream == "attn_res" else None)
                     if cap_chunk is not None and self.auxiliary_stream == "prefix":
@@ -1798,7 +1832,7 @@ class PreparedDecoder:
                 preceding, preceding_addend = None, None
                 mode = ADD
                 continue
-            hidden = residual.mix(delta, mode, sources=committed, write=index // size if boundary else -1,
+            hidden = mix_mlp(residual, delta, mode, prev_steering, sources=committed, write=index // size if boundary else -1,
                 score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                 mixture=captured if self.auxiliary_stream == "attn_res" else None, output=torch.empty_like(delta),
                 reduction_choice=preceding, addend=preceding_addend)
@@ -1825,9 +1859,10 @@ class PreparedDecoder:
             mlp_kwargs = {"num_valid_tokens": m.live_counts[:1]}
             if offload_rt is not None:
                 mlp_kwargs["pending_pred_out"] = pending_pred
-            if preceding is not None and preceding.fused and isinstance(mlp, PreparedLatentMoE):
+            fuse_add = isinstance(mlp, PreparedLatentMoE) and (next_steering is None or read_site == "post_attn_res_mix")
+            if fuse_add and preceding is not None and preceding.fused:
                 delta, preceding_addend = mlp(hidden, fuse_add=True, **mlp_kwargs)
-            elif (preceding is None and isinstance(mlp, PreparedLatentMoE)
+            elif (fuse_add and preceding is None
                   and mlp_reduce is not None and getattr(mlp_reduce, "fused_addend", False)):
                 delta, shared = mlp(hidden, fuse_add=True, **mlp_kwargs)
                 delta, preceding_addend = mlp_reduce(delta, addend=shared), None
@@ -1862,7 +1897,7 @@ class PreparedDecoder:
             hidden = None
             if self.sample or self.scoring is not None:
                 delta_sh = torch.cat(sharded_deltas, dim=0)
-                hidden_sh = residual.mix(delta_sh, mode, sources=-(-len(self.layers) // size), write=-1,
+                hidden_sh = mix_mlp(residual, delta_sh, mode, next_steering, sources=-(-len(self.layers) // size), write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta_sh))
                 hidden, gather_deps = gather_all_subchunks(hidden_sh)
@@ -1876,7 +1911,7 @@ class PreparedDecoder:
                 auxiliary = torch.cat(aux_cols, dim=1)
         else:
             hidden = (
-                residual.mix(delta, mode, sources=-(-len(self.layers) // size), write=-1,
+                mix_mlp(residual, delta, mode, next_steering, sources=-(-len(self.layers) // size), write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta), reduction_choice=preceding, addend=preceding_addend)
                 if (self.sample or self.scoring is not None or preceding is not None)

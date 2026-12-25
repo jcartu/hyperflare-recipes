@@ -37,6 +37,12 @@ class ModelWeights:
     allocated_bytes: int
     vision: object = None
     draft: object = None
+    steering: object = None
+
+    def verify_steering(self, expected_steering_sha256: str | None) -> None:
+        actual = None if self.steering is None else self.steering.sha256.hex()
+        if actual != expected_steering_sha256:
+            raise ValueError("loaded steering sidecar SHA-256 does not match the preparation manifest")
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
@@ -44,7 +50,7 @@ class ModelWeights:
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
-             replicate_routers=False):
+             replicate_routers=False, steering_sidecar=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -57,6 +63,12 @@ class ModelWeights:
                               offload_packer=offload_packer, share_expert_slabs=share_expert_slabs,
                               replicate_routers=replicate_routers) as loader:
             config = loader.config
+            steering = None
+            if steering_sidecar is not None:
+                from hyperflare_recipes.recipes.kimi31.steering import Kimi31SteeringSidecar
+
+                steering = Kimi31SteeringSidecar.load(steering_sidecar, device, hidden_size=config.hidden,
+                                                       layer_count=len(config.layers))
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
             output_res_score = loader.score(f"{PREFIX}.output_attn_res_norm.weight",
@@ -123,7 +135,8 @@ class ModelWeights:
             draft = DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,
                                       online_mxfp8=draft_online_mxfp8, **draft_args)
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
-                   loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft)
+                   loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft,
+                   steering=steering)
 
 
 class KimiWeightLoader(DirectWeightLoader):

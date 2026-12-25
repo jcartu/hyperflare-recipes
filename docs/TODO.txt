@@ -71,6 +71,12 @@
     reads for identical context windows. Verify record order and byte equality
     as live counts change across graph replays before choosing a transport.
 
+[ ] Qualify Kimi K3.1 Pro steering on SM120 TP8 and TP16 exports. Compare
+    disabled and hard-closed mixture rows with a sidecar-free core, including
+    fused reductions, draft taps, prefix hits and rejected draft columns.
+    Verify both read sites under compiled replay with changing request scales
+    and no steady-state allocation, then measure native serving parity.
+
 [ ] Measure Kimi K3.1 Pro DSpark numerical parity and acceptance with opt-in
     unit-scale E4M3 full-context draft history against the BF16 default on a
     TP16 export before changing the default draft history precision.

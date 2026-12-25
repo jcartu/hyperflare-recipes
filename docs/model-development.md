@@ -119,7 +119,9 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
+  `core_parameters.steering_scale` in `[0, 1]` by default. Kimi K3.1 declares
+  `[0, 2.5]` for [AttnRes mixture or running-sum steering](models/kimi.md#residual-steering).
+  Schema v2 admits rank 1..3
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
   GLM-5.3 also accepts `pre_o_proj` with a required input-width `read_basis`.
