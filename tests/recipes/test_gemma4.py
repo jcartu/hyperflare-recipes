@@ -18,6 +18,7 @@ from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from hyperflare_recipes.recipes import resolve
 from hyperflare_recipes.recipes.gemma4.attention import (
+    _mixed_staged_pages,
     apply_rotary_pos_emb,
     attention_descales,
     rms_norm,
@@ -1241,6 +1242,23 @@ def test_gemma4_prefill_plan_and_preparation_catalog(flags, mtp, tmp_path):
             assert tokens <= config.all_reduce_tokens
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_gemma4_mixed_staged_pages_follow_prompt_row(dtype):
+    config = ModelConfig.from_dict(_dense_31b_raw())
+    prompt_row = torch.zeros((), dtype=dtype)
+    pages_for = torch.compile(_mixed_staged_pages, backend="eager", fullgraph=True, dynamic=False)
+    for row in range(4):
+        prompt_row.fill_(row)
+        pages = pages_for(prompt_row, 4, 40, 9)
+        assert pages.shape == (4, 40) and pages.dtype == torch.int32 and pages.is_contiguous()
+        torch.testing.assert_close(pages[row], torch.arange(40, dtype=torch.int32))
+        decode = pages[torch.arange(4) != row]
+        torch.testing.assert_close(decode[:, :9], torch.arange(40, 67, dtype=torch.int32).view(3, 9))
+        assert (decode[:, 9:] == decode[:, 8:9]).all()
+        slots = pages.unique().numel() * PAGE_TOKENS
+        assert slots * config.layer_kv_heads(0) * config.layer_head_dim(0) * 2 * 2 == 134 << 20
+
+
 @pytest.fixture
 def sliding_decoder_weights(monkeypatch):
     """Run the decoder's metadata, layer and sampling paths with CPU embedding and head operations."""
@@ -1301,6 +1319,7 @@ def test_gemma4_decoder_sliding_commit_modes(sliding_decoder_weights, mode, defe
     [
         (0, 7, [0, 2, 4, 0], [7, 2, 4, 0]),
         (1, 7, [2, 0, 1, 0], [2, 7, 1, 0]),
+        (2, 7, [2, 1, 0, 4], [2, 1, 7, 4]),
         (3, 7, [1, 3, 2, 0], [1, 3, 2, 7]),
         (-1, 0, [2, 4, 1, 0], [2, 4, 1, 0]),
         (0, 7, [0, 0, 0, 0], [7, 0, 0, 0]),
@@ -1373,6 +1392,8 @@ def test_gemma4_mixed_round_sliding_commits(
     step = speculative.PreparedMixedRound(
         owner, batch, width, prefill, "mixed", prompt_completion=None, decode_completion=None
     )
+    assert step.metadata.max_query_tokens == prefill and step.metadata.mixed_decode_width == width
+    torch.testing.assert_close(step.metadata.mixed_prompt_row, torch.tensor(0, dtype=torch.int64))
     step.validation.functional(session=None)
     step.mixed_batch.functional()
     history = torch.full((batch + 1, 512), -1, dtype=torch.long)
@@ -1396,6 +1417,8 @@ def test_gemma4_mixed_round_sliding_commits(
         assert commit.called
         assert accepted.dtype == torch.int32 and accepted.tolist() == expected
         assert metadata.lengths.tolist() == lengths.tolist()
+        assert metadata.mixed_decode_width == width and metadata.max_query_tokens == prefill
+        torch.testing.assert_close(metadata.mixed_prompt_row, torch.tensor(max(prompt_row, 0)))
         for row, count in enumerate(accepted.tolist()):
             begin = int(metadata.query_start_loc[row])
             slots = (metadata.starts[row] + torch.arange(count)) % 512

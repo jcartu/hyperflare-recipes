@@ -798,7 +798,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     blocks,
                     device,
                     samples=sample_count,
-                    max_query_tokens=prefill_tokens,
+                    max_query_tokens=max(prefill_tokens, width),
+                    mixed_decode_width=width,
                 )
                 scratch = Scratch.allocate(
                     mixed_tokens,

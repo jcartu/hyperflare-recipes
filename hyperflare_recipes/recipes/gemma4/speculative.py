@@ -542,7 +542,9 @@ class PreparedMixedRound:
             session=o.session,
             name=name + ".validation",
         )
-        self.metadata = Metadata.allocate(tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w))
+        self.metadata = Metadata.allocate(
+            tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w), mixed_decode_width=w
+        )
         scratch = Scratch.allocate(tokens, samples, o.weights.config, shard=o.weights.shard, device=device, examples=o.examples)
         self.decoder = PreparedDecoder(
             o.weights,

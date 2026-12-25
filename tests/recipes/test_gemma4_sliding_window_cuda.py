@@ -22,7 +22,6 @@ from hyperflare_recipes.recipes.gemma4.attention import PreparedAttention, atten
 from hyperflare_recipes.recipes.gemma4.config import PAGE_TOKENS, ModelConfig
 from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder
 from hyperflare_recipes.recipes.gemma4.pool import ContinuationPool
-from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
 from tests.recipes.test_gemma4 import _e2b_raw
 
 CUDA = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned GPU")
@@ -85,12 +84,18 @@ def _assert_sliding_output(actual, query, history, candidates, metadata):
     assert not actual[offsets[-1] :].any()
 
 
-def _replay_sliding_pair(metadata, kv_dtype, committed, *, sliding_counts=None):
-    """Replay one Gemma donor and its shared consumer with independently checkable projections."""
-    mode = "prefill" if sliding_counts is None else "extend"
-    device = metadata.starts.device
-    tokens, batch = metadata.token_ids.numel(), metadata.lengths.numel()
-    heads, groups, dim, window = 4, 2, 256, 512
+def _replay_sliding_pair(cases, kv_dtype, *, window=512):
+    """Run a donor and its shared consumer on changing request layouts in one capture."""
+    final, committed = cases[-1]
+    width = final.mixed_decode_width
+    mode = "prefill" if width is None else "extend"
+    device = final.starts.device
+    tokens, batch = final.token_ids.numel(), final.lengths.numel()
+    metadata = Metadata.allocate(
+        tokens, batch, 8, device, max_query_tokens=final.max_query_tokens, mixed_decode_width=width
+    )
+    sliding_counts = torch.empty_like(metadata.lengths) if width is not None and width > 1 else None
+    heads, groups, dim = 4, 2, 256
     raw = _e2b_raw()
     raw["text_config"].update(
         hidden_size=heads * dim,
@@ -107,8 +112,8 @@ def _replay_sliding_pair(metadata, kv_dtype, committed, *, sliding_counts=None):
     initial = tuple(
         torch.randn(ring.shape, device=device) * scale for ring, scale in zip(history, (0.1, 0.2), strict=True)
     )
-    starts, states = metadata.starts.tolist(), metadata.state_rows.tolist()
-    offsets = metadata.query_start_loc.tolist()
+    starts, states = final.starts.tolist(), final.state_rows.tolist()
+    offsets = final.query_start_loc.tolist()
     for row, count in enumerate(committed):
         if count and count < offsets[row + 1] - offsets[row]:
             # The oldest visible entry at follow-up decode aliases the second rejected candidate.
@@ -133,6 +138,9 @@ def _replay_sliding_pair(metadata, kv_dtype, committed, *, sliding_counts=None):
     sin = torch.zeros_like(cos)
     unit, descale, _ = attention_descales(config, device)
     outputs = (torch.empty_like(source), torch.empty_like(source))
+    query = source.roll(dim // 2, 1).view(tokens, heads, dim) * weights["q_norm"]
+    key, value = source.view(tokens, heads, dim).split(groups, dim=1)
+    candidates = ((key * weights["k_norm"]).to(kv_dtype), value.to(kv_dtype))
     arena = ScratchArena(device)
     with RecordedPreparationSession(
         device=device, checkpoint=f"gemma4-{mode}-{kv_dtype}", workload_schema="gemma4", numerical_policy="default"
@@ -158,6 +166,11 @@ def _replay_sliding_pair(metadata, kv_dtype, committed, *, sliding_counts=None):
             )
             for layer in (0, 2)
         )
+        assert consumer.staging is None
+        if width is not None:
+            pages = 67 if width == 1 else 21
+            assert donor.staging.page_shapes == ((pages, PAGE_TOKENS, groups, dim),) * 2
+            assert donor.attention.tuning_page_count == consumer.attention.tuning_page_count == pages
         session.tune()
         examples.clear()
         arena.release_preparation()
@@ -172,30 +185,49 @@ def _replay_sliding_pair(metadata, kv_dtype, committed, *, sliding_counts=None):
                 assert len(deferred) == 1
                 PreparedDecoder.commit_sliding(deferred, metadata, sliding_counts)
 
-        def reset():
+        def reset(case, accepted):
+            for name in ("starts", "state_rows", "lengths", "query_start_loc"):
+                getattr(metadata, name).copy_(getattr(case, name))
+            if width is not None:
+                metadata.mixed_prompt_row.copy_(case.mixed_prompt_row)
+            if sliding_counts is not None:
+                sliding_counts.copy_(torch.tensor(accepted, device=device, dtype=torch.int32))
             for ring, seed in zip(history, initial, strict=True):
                 ring.copy_(seed)
             for output in outputs:
                 output.fill_(float("nan"))
 
+        reset(*cases[0])
         compiled = compile_forward(forward)
         compiled()
-        assert_cuda_graph_zero_alloc_replay(compiled, reset=reset, capture_context=session.capture())
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        try:
+            for case, accepted in cases:
+                reset(case, accepted)
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+                for output, q in zip(outputs, (query, -query), strict=True):
+                    _assert_sliding_output(output.view_as(q), q, initial, candidates, case)
 
-    query = source.roll(dim // 2, 1).view(tokens, heads, dim) * weights["q_norm"]
-    key, value = source.view(tokens, heads, dim).split(groups, dim=1)
-    candidates = ((key * weights["k_norm"]).to(kv_dtype), value.to(kv_dtype))
-    for output, q in zip(outputs, (query, -query), strict=True):
-        _assert_sliding_output(output.view_as(q), q, initial, candidates, metadata)
-
-    for ring, expected, current in zip(history, initial, candidates, strict=True):
-        for row, count in enumerate(committed):
-            slots = (starts[row] + torch.arange(count, device=device)) % window
-            begin = offsets[row]
-            expected[states[row]].view(torch.uint8)[slots] = current[begin : begin + count].view(torch.uint8)
-        # Check both entire rings, including rejected slots, inactive requests and the null row.
-        assert torch.equal(ring.view(torch.uint8), expected.view(torch.uint8))
-    return history, initial
+                expected = tuple(seed.clone() for seed in initial)
+                offsets = case.query_start_loc.tolist()
+                states = case.state_rows.tolist()
+                for ring, ref, current in zip(history, expected, candidates, strict=True):
+                    for row, count in enumerate(accepted):
+                        keep = min(count, window)
+                        slots = (case.starts[row] + torch.arange(count - keep, count, device=device)) % window
+                        end = offsets[row] + count
+                        ref[states[row]].view(torch.uint8)[slots] = current[end - keep : end].view(torch.uint8)
+                    # Rejected candidates must leave even the oldest visible history byte intact.
+                    assert torch.equal(ring.view(torch.uint8), ref.view(torch.uint8))
+        finally:
+            graph.reset()
+    return history, expected
 
 
 @CUDA
@@ -205,7 +237,41 @@ def test_packed_sliding_prefill_multi_request_wraparound_and_inactive_parity(kv_
     torch.manual_seed(707)
     lengths = [128, 91, 113, 0]
     metadata = _pack_rows([691, 479, 0, 539], lengths, [3, 1, 4, 2], 128, capacity=384)
-    _replay_sliding_pair(metadata, kv_dtype, lengths)
+    _replay_sliding_pair([(metadata, lengths)], kv_dtype)
+
+
+def _mixed_sliding_cases(width, prefill):
+    device = torch.device("cuda:0")
+    starts = [1023, 447, 715, 641] if width == 4 else [2047, 1022, 1040, 0]
+    states = [3, 1, 4, 2]
+    cases = []
+    for role in (0, 2, 3, -1, 1):
+        row = max(0, role)
+        length = 0 if role < 0 else (prefill if role == 0 else 223)
+        prompt = _pack_rows([starts[row]], [length], [states[row]], prefill)
+        lengths = [width] * 4
+        accepted = [2, 4, 1, 3] if width == 4 else [1] * 4
+        if length:
+            lengths[row] = 0
+            accepted[row] = length
+        if role == 1:
+            lengths[3] = accepted[3] = 0
+        decode = _pack_rows(starts, lengths, states, width)
+        combined, _ = combine_mixed_metadata(
+            prompt, decode, prompt_row=torch.tensor([row], device=device),
+            tokens=mixed_token_capacity(4, width, prefill), width=width,
+            live_rows=torch.tensor([3 if role == 1 else 4], dtype=torch.int32, device=device),
+        )
+        cases.append((combined, accepted))
+    return cases
+
+
+@CUDA
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@torch.no_grad()
+def test_mixed_extend_sliding_inline_commit_prompt_rotation_and_decode_only(kv_dtype):
+    torch.manual_seed(809)
+    _replay_sliding_pair(_mixed_sliding_cases(1, 4096), kv_dtype, window=1024)
 
 
 @CUDA
@@ -214,23 +280,10 @@ def test_packed_sliding_prefill_multi_request_wraparound_and_inactive_parity(kv_
 def test_mixed_extend_sliding_deferred_commit_rollback_and_followup_decode_parity(kv_dtype):
     torch.manual_seed(808)
     device = torch.device("cuda:0")
-    batch, width, prefill = 4, 4, 256
-    prompt_row = torch.tensor([1], device=device)
-    prompt = _pack_rows([447], [223], [1], prefill)
-    decode = _pack_rows([1023, 0, 715, 641], [width, 0, width, 0], [3, 0, 4, 2], width)
-    combined, _ = combine_mixed_metadata(
-        prompt,
-        decode,
-        prompt_row=prompt_row,
-        tokens=mixed_token_capacity(batch, width, prefill),
-        width=width,
-        live_rows=torch.tensor([3], dtype=torch.int32, device=device),
-    )
-    assert combined.query_start_loc.tolist() == [0, 4, 227, 231, 231]
-    counts = torch.tensor([2, 0, 1, 0], dtype=torch.int32, device=device)
-    is_prompt_row = (prompt.lengths[0] > 0) & (torch.arange(batch, device=device) == prompt_row)
-    sliding_counts = torch.where(is_prompt_row, prompt.lengths[0], counts)
-    history, expected = _replay_sliding_pair(combined, kv_dtype, [2, 223, 1, 0], sliding_counts=sliding_counts)
+    batch = 4
+    cases = _mixed_sliding_cases(4, 256)
+    assert cases[-1][0].query_start_loc.tolist() == [0, 4, 227, 231, 231]
+    history, expected = _replay_sliding_pair(cases, kv_dtype)
 
     # Aim the first and third requests at the oldest entry that survived rejection.
     followup = _pack_rows([1025, 670, 716, 641], [1, 1, 1, 0], [3, 1, 4, 2], 1)

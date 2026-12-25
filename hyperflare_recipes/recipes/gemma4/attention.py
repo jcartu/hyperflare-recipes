@@ -64,6 +64,16 @@ def cache_bindings(metadata):
     return CacheBindings(slots, lengths)
 
 
+def _mixed_staged_pages(prompt_row, batch, long_pages, short_pages):
+    """Index the prompt region first and skip its request when numbering decode slots."""
+    pr = prompt_row.clamp(0, batch - 1)
+    rows = torch.arange(batch, device=pr.device, dtype=torch.int32)[:, None]
+    columns = torch.arange(long_pages, device=pr.device, dtype=torch.int32)[None, :]
+    slots = rows - (rows > pr).int()
+    decode_pages = long_pages + slots * short_pages + columns.clamp_max(short_pages - 1)
+    return torch.where(rows == pr, columns, decode_pages)
+
+
 class PreparedAttention:
     def __init__(
         self,
@@ -169,18 +179,29 @@ class PreparedAttention:
             if mode in ("prefill", "extend"):
                 from .config import PAGE_TOKENS
 
-                per_row_max_q = min(tokens, int(metadata.max_query_tokens))
-                if per_row_max_q <= 0:
+                long_q = min(tokens, int(metadata.max_query_tokens))
+                if long_q <= 0:
                     raise ValueError("Gemma 4 sliding attention requires positive per-request query capacity")
-                pages_per_row = (per_row_max_q + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
-                total_pages = batch * pages_per_row
+                short_q = long_q
+                if mode == "extend" and batch > 1 and metadata.mixed_decode_width is not None:
+                    short_q = min(tokens, int(metadata.mixed_decode_width))
+                long_pages = (long_q + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
+                self.short_pages = None
+                if long_q > short_q:
+                    self.short_pages = (short_q + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
+                    total_pages = long_pages + (batch - 1) * self.short_pages
+                    self.staged_pages = _mixed_staged_pages(
+                        torch.zeros((), device=source.device, dtype=torch.int64), batch, long_pages, self.short_pages
+                    )
+                else:
+                    total_pages = batch * long_pages
+                    self.staged_pages = persistent_copy(
+                        torch.arange(total_pages, dtype=torch.int32, device=source.device).view(batch, long_pages)
+                    )
                 staged_shape = (total_pages, PAGE_TOKENS, self.kv_heads, self.dim)
                 staged_key = zeros("staged_key", staged_shape, dtype=kv_dtype)
                 staged_value = zeros("staged_value", staged_shape, dtype=kv_dtype)
                 staged_lengths = zeros("staged_lengths", (batch,), dtype=torch.int32)
-                self.staged_pages = persistent_copy(
-                    torch.arange(total_pages, dtype=torch.int32, device=source.device).view(batch, pages_per_row)
-                )
                 if not self.shared_kv:
                     self.value = zeros("value", (tokens, self.kv_heads, self.dim))
                     self.staging = PreparedWindowStaging(
@@ -192,6 +213,7 @@ class PreparedAttention:
                         staged_value,
                         metadata,
                         zero_pad=image_token is not None,
+                        short_capacity=None if self.short_pages is None else self.short_pages * PAGE_TOKENS,
                         session=session,
                         name=name + ".window_stage",
                     )
@@ -428,6 +450,10 @@ class PreparedAttention:
                     staged_key, staged_value = self.staging(key, value, metadata=metadata)
                 else:
                     staged_key, staged_value = sliding_donor[0], sliding_donor[1]
+                staged_pages = self.staged_pages
+                if self.short_pages is not None:
+                    batch, long_pages = staged_pages.shape
+                    staged_pages = _mixed_staged_pages(metadata.mixed_prompt_row, batch, long_pages, self.short_pages)
                 staged_lengths = torch.where(
                     metadata.lengths > 0, metadata.starts.clamp(max=self.window).int() + metadata.lengths, 0
                 )
@@ -436,7 +462,7 @@ class PreparedAttention:
                     paged_query,
                     k_cache=staged_key,
                     v_cache=staged_value,
-                    page_table=self.staged_pages,
+                    page_table=staged_pages,
                     cache_seqlens=staged_lengths,
                     cu_seqlens_q=metadata.query_start_loc,
                 )
@@ -446,7 +472,7 @@ class PreparedAttention:
                         attended,
                         k_cache=staged_key,
                         v_cache=staged_value,
-                        page_table=self.staged_pages,
+                        page_table=staged_pages,
                         positions=staged_positions,
                         image_span_end=image_span_end,
                         row_request=row_request,
