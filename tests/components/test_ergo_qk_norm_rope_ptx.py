@@ -674,6 +674,8 @@ def test_make_fx_unbacked_symint_storage_guard_and_escaped_fake_cuda(monkeypatch
         )
 
     # make_fx emits flare::ergo_qk_norm_rope_guard_storage BEFORE Triton launch across all 4 kernel wrappers
+    # and scatter_kv variants, with BLOCK_T=1 for concrete decode (t=1), BLOCK_T=16 for unbacked SymInt u0,
+    # non-aliasing read-only qkv placeholder pointers for partial scatter_kv, and check_outputs=False on fresh-only wrappers
     with FakeTensorMode():
         dev = torch.device("cuda", 1)
         t, hq, hkv, d, hidden = 8, 4, 2, 128, 256
@@ -683,19 +685,73 @@ def test_make_fx_unbacked_symint_storage_guard_and_escaped_fake_cuda(monkeypatch
         pos_s = torch.empty((t,), dtype=torch.int64, device=dev)
         inv_s = torch.empty((d // 2,), dtype=torch.float64, device=dev)
         qo_s = torch.empty((t, hq, d), dtype=torch.bfloat16, device=dev)
+        ko_s = torch.empty((t, hkv, d), dtype=torch.bfloat16, device=dev)
+        vo_s = torch.empty((t, hkv, d), dtype=torch.bfloat16, device=dev)
+        kc_s = torch.empty((2, 16, hkv, d), dtype=torch.bfloat16, device=dev)
+        vc_s = torch.empty((2, 16, hkv, d), dtype=torch.bfloat16, device=dev)
+        slots_s = torch.empty((t,), dtype=torch.int32, device=dev)
         x_s = torch.empty((t, hidden), dtype=torch.bfloat16, device=dev)
         w_s = torch.empty((hidden,), dtype=torch.bfloat16, device=dev)
-        for fn_tr, args_tr in (
+        width_s = hkv * d
+        kv5_s = torch.empty((t, 5 * 2 * width_s), dtype=torch.bfloat16, device=dev)
+        kn5_s = torch.empty((5, d), dtype=torch.bfloat16, device=dev)
+        k5_s = tuple(torch.empty((2, 16, hkv, d), dtype=torch.bfloat16, device=dev) for _ in range(5))
+        v5_s = tuple(torch.empty((2, 16, hkv, d), dtype=torch.bfloat16, device=dev) for _ in range(5))
+        for fn_tr, args_tr, exp_check_outputs, exp_out_count in (
             (
                 lambda a, b, c, p, f, qo: eq.ergo_qk_norm_rope(
                     a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
                     eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo,
                 ),
                 (qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s),
+                True,
+                3,
+            ),
+            (
+                lambda a, b, c, p, f, qo, kc, vc, sl: eq.ergo_qk_norm_rope(
+                    a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                    eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo,
+                    k_cache=kc, v_cache=vc, cache_slots=sl,
+                ),
+                (qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, kc_s, vc_s, slots_s),
+                True,
+                3,
+            ),
+            (
+                lambda a, b, c, p, f, qo, ko, kc, vc, sl: eq.ergo_qk_norm_rope(
+                    a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                    eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo, k_out=ko,
+                    k_cache=kc, v_cache=vc, cache_slots=sl,
+                ),
+                (qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, ko_s, kc_s, vc_s, slots_s),
+                True,
+                4,
+            ),
+            (
+                lambda a, b, c, p, f, qo, vo, kc, vc, sl: eq.ergo_qk_norm_rope(
+                    a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                    eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo, v_out=vo,
+                    k_cache=kc, v_cache=vc, cache_slots=sl,
+                ),
+                (qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, vo_s, kc_s, vc_s, slots_s),
+                True,
+                4,
+            ),
+            (
+                lambda a, b, c, p, f, qo, ko, vo, kc, vc, sl: eq.ergo_qk_norm_rope(
+                    a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                    eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo, k_out=ko, v_out=vo,
+                    k_cache=kc, v_cache=vc, cache_slots=sl,
+                ),
+                (qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, ko_s, vo_s, kc_s, vc_s, slots_s),
+                True,
+                5,
             ),
             (
                 lambda a, b: eq.dspark_rms_norm(a, b, 1e-6),
                 (x_s, w_s),
+                False,
+                1,
             ),
             (
                 lambda a, b, c, f, p: eq.dspark_qk_norm_neox_rope(
@@ -703,20 +759,115 @@ def test_make_fx_unbacked_symint_storage_guard_and_escaped_fake_cuda(monkeypatch
                     num_q_heads=hq, num_kv_heads=hkv, eps=1e-6,
                 ),
                 (qkv_s, qw_s.to(torch.bfloat16), kw_s.to(torch.bfloat16), inv_s, pos_s),
+                False,
+                3,
+            ),
+            (
+                lambda kv, kn, inv, pos, sl, *caches: eq.dspark_context_kv_norm_rope_write_5l(
+                    kv, key_norms=kn, inv_freq=inv, positions=pos, slots=sl,
+                    k_caches=caches[:5], v_caches=caches[5:],
+                    num_kv_heads=hkv, head_dim=d, eps=1e-6,
+                ),
+                (kv5_s, kn5_s, inv_s, pos_s, slots_s, *k5_s, *v5_s),
+                True,
+                10,
             ),
         ):
             gm = make_fx(fn_tr, tracing_mode="fake")(*args_tr)
-            targets = [node.target for node in gm.graph.nodes]
+            nodes = list(gm.graph.nodes)
+            targets = [node.target for node in nodes]
             guard_idx = targets.index(torch.ops.flare.ergo_qk_norm_rope_guard_storage.default)
             triton_idx = targets.index(torch.ops.higher_order.triton_kernel_wrapper_mutation)
             assert guard_idx < triton_idx
+            guard_node = nodes[guard_idx]
+            assert len(guard_node.args[0]) == exp_out_count
+            got_check_outputs = guard_node.args[2] if len(guard_node.args) > 2 else True
+            assert got_check_outputs is exp_check_outputs
 
-    # Runtime storage guard rejects odd-byte misaligned BF16 input pointers directly
+        # Partial scatter_kv under make_fx must pass read-only qkv (never mutated q_out) for the unused pointer
+        gm_k_only = make_fx(
+            lambda a, b, c, p, f, qo, ko, kc, vc, sl: eq.ergo_qk_norm_rope(
+                a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo, k_out=ko,
+                k_cache=kc, v_cache=vc, cache_slots=sl,
+            ),
+            tracing_mode="fake",
+        )(qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, ko_s, kc_s, vc_s, slots_s)
+        triton_k = next(n for n in gm_k_only.graph.nodes if n.target == torch.ops.higher_order.triton_kernel_wrapper_mutation)
+        tk_kwargs = triton_k.kwargs["kwargs"]
+        assert tk_kwargs["v_out_ptr"] is not tk_kwargs["q_out_ptr"]
+        assert tk_kwargs["v_out_ptr"] is tk_kwargs["qkv_ptr"]
+
+        gm_v_only = make_fx(
+            lambda a, b, c, p, f, qo, vo, kc, vc, sl: eq.ergo_qk_norm_rope(
+                a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                eps=1e-6, positions=p, cos_sin_cache=f, q_out=qo, v_out=vo,
+                k_cache=kc, v_cache=vc, cache_slots=sl,
+            ),
+            tracing_mode="fake",
+        )(qkv_s, qw_s, kw_s, pos_s, inv_s, qo_s, vo_s, kc_s, vc_s, slots_s)
+        triton_v = next(n for n in gm_v_only.graph.nodes if n.target == torch.ops.higher_order.triton_kernel_wrapper_mutation)
+        tv_kwargs = triton_v.kwargs["kwargs"]
+        assert tv_kwargs["k_out_ptr"] is not tv_kwargs["q_out_ptr"]
+        assert tv_kwargs["k_out_ptr"] is tv_kwargs["qkv_ptr"]
+
+        # Concrete static-shape decode (t=1 and t=3) under make_fx selects BLOCK_T=1 and BLOCK_T=4 (not 16)
+        for dec_t, exp_bt in ((1, 1), (3, 4)):
+            qkv_d = torch.empty((dec_t, (hq + 2 * hkv) * d), dtype=torch.bfloat16, device=dev)
+            pos_d = torch.empty((dec_t,), dtype=torch.int64, device=dev)
+            sl_d = torch.empty((dec_t,), dtype=torch.int32, device=dev)
+            kv5_d = torch.empty((dec_t, 5 * 2 * width_s), dtype=torch.bfloat16, device=dev)
+            for fn_d, args_d in (
+                (
+                    lambda a, b, c, p, f: eq.ergo_qk_norm_rope(
+                        a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                        eps=1e-6, positions=p, cos_sin_cache=f,
+                    ),
+                    (qkv_d, qw_s, kw_s, pos_d, inv_s),
+                ),
+                (
+                    lambda a, b, c, f, p: eq.dspark_qk_norm_neox_rope(
+                        a, q_weight=b, k_weight=c, inv_freq=f, positions=p,
+                        num_q_heads=hq, num_kv_heads=hkv, eps=1e-6,
+                    ),
+                    (qkv_d, qw_s.to(torch.bfloat16), kw_s.to(torch.bfloat16), inv_s, pos_d),
+                ),
+                (
+                    lambda kv, kn, inv, pos, sl, *caches: eq.dspark_context_kv_norm_rope_write_5l(
+                        kv, key_norms=kn, inv_freq=inv, positions=pos, slots=sl,
+                        k_caches=caches[:5], v_caches=caches[5:],
+                        num_kv_heads=hkv, head_dim=d, eps=1e-6,
+                    ),
+                    (kv5_d, kn5_s, inv_s, pos_d, sl_d, *k5_s, *v5_s),
+                ),
+            ):
+                gm_d = make_fx(fn_d, tracing_mode="fake")(*args_d)
+                tn_d = next(n for n in gm_d.graph.nodes if n.target == torch.ops.higher_order.triton_kernel_wrapper_mutation)
+                assert tn_d.kwargs["kwargs"]["BLOCK_T"] == exp_bt
+
+    # Helper unit checks on concrete ints and unbacked SymInt u0 under FakeTensorMode
+    env_bt = ShapeEnv()
+    with FakeTensorMode(shape_env=env_bt):
+        u_bt = env_bt.create_unbacked_symint()
+        assert eq._select_block_t(u_bt) == 16
+        assert eq._select_block_t(0) == 1
+        assert eq._select_block_t(1) == 1
+        assert eq._select_block_t(2) == 2
+        assert eq._select_block_t(3) == 4
+        assert eq._select_block_t(4) == 4
+        assert eq._select_block_t(5) == 8
+        assert eq._select_block_t(8) == 8
+        assert eq._select_block_t(9) == 16
+        assert eq._select_block_t(16) == 16
+
+    # Runtime storage guard rejects odd-byte misaligned BF16 input pointers directly (both check_outputs=True and False)
     raw_bytes = bytearray(8 * 128 * 2 + 4)
     odd_bf16 = torch.frombuffer(raw_bytes, dtype=torch.bfloat16, count=8 * 128, offset=1).view(8, 128)
     ok_out = torch.empty((8, 128), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="naturally aligned"):
         eq._ergo_qk_norm_rope_guard_storage([ok_out], [odd_bf16])
+    with pytest.raises(ValueError, match="naturally aligned"):
+        eq._ergo_qk_norm_rope_guard_storage([ok_out], [odd_bf16], False)
 
     escaped_mode = FakeTensorMode()
     with escaped_mode:
@@ -725,6 +876,45 @@ def test_make_fx_unbacked_symint_storage_guard_and_escaped_fake_cuda(monkeypatch
         w_esc = torch.empty((256,), dtype=torch.bfloat16, device=dev)
     out_esc = eq.dspark_rms_norm(x_esc, w_esc, 1e-6)
     assert isinstance(out_esc, FakeTensor) and out_esc.fake_mode is escaped_mode and out_esc.device == dev
+
+
+def test_dynamo_select_block_t_static_and_dynamic():
+    # TorchDynamo fullgraph dynamic=True keeps BLOCK_T=16 in a single symbolic graph across small token counts (3, 5)
+    # without specializing num_tokens, whereas dynamic=False selects BLOCK_T=1 for t=1 and BLOCK_T=4 for t=3
+    captured_dyn: list[int] = []
+    captured_static: list[int] = []
+
+    def _capture_bt_backend(store: list[int]):
+        def _backend(gm, example_inputs):
+            add_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+            store.append(int(add_node.args[1]))
+            return gm.forward
+
+        return _backend
+
+    try:
+        torch._dynamo.reset()
+
+        @torch.compile(backend=_capture_bt_backend(captured_dyn), fullgraph=True, dynamic=True)
+        def _dyn_bt(x_t):
+            return x_t + eq._select_block_t(x_t.shape[0])
+
+        _dyn_bt(torch.zeros(3))
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            _dyn_bt(torch.zeros(5))
+        assert captured_dyn == [16]
+
+        torch._dynamo.reset()
+
+        @torch.compile(backend=_capture_bt_backend(captured_static), fullgraph=True, dynamic=False)
+        def _static_bt(x_t):
+            return x_t + eq._select_block_t(x_t.shape[0])
+
+        _static_bt(torch.zeros(1))
+        _static_bt(torch.zeros(3))
+        assert captured_static == [1, 4]
+    finally:
+        torch._dynamo.reset()
 
 
 def test_triton_interpret_numerical_parity_and_rope_table_bounds():

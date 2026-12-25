@@ -40,8 +40,11 @@ def _require_power_of_two(value: object, name: str, *, min_value: int = 2) -> in
 def _require_positive_finite_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a positive finite float, got {value!r}")
-    fval = float(value)
-    if not math.isfinite(fval) or fval <= 0.0:
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a positive finite float, got {value!r}") from exc
+    if not (fval > 0.0) or fval == float("inf"):
         raise ValueError(f"{name} must be a positive finite float, got {value!r}")
     return fval
 
@@ -408,9 +411,17 @@ def _check_no_overlap(
 def _ergo_qk_norm_rope_guard_storage(
     outputs: list[torch.Tensor],
     inputs: list[torch.Tensor],
+    check_outputs: bool = True,
 ) -> None:
-    named_outputs = [(f"output[{idx}]", tensor) for idx, tensor in enumerate(outputs)]
     named_inputs = [(f"input[{idx}]", tensor) for idx, tensor in enumerate(inputs)]
+    if not check_outputs:
+        for name, tensor in named_inputs:
+            inner, _ = _unwrap_tensor(tensor)
+            if not inner.is_meta and not is_fake(inner):
+                if inner.numel() > 0 and inner.data_ptr() % inner.element_size():
+                    raise ValueError(f"{name} requires naturally aligned data pointer")
+        return
+    named_outputs = [(f"output[{idx}]", tensor) for idx, tensor in enumerate(outputs)]
     _check_mutable_output_flags(named_outputs)
     for name, tensor in (*named_outputs, *named_inputs):
         inner, _ = _unwrap_tensor(tensor)
@@ -434,6 +445,7 @@ def _ergo_qk_norm_rope_guard_storage(
 def _ergo_qk_norm_rope_guard_storage_fake(
     outputs: list[torch.Tensor],
     inputs: list[torch.Tensor],
+    check_outputs: bool = True,
 ) -> None:
     return None
 
@@ -441,9 +453,11 @@ def _ergo_qk_norm_rope_guard_storage_fake(
 def _emit_compiled_storage_guard(
     outputs: Sequence[torch.Tensor],
     inputs: Sequence[torch.Tensor],
+    *,
+    check_outputs: bool = True,
 ) -> None:
     if (torch.compiler.is_compiling() or get_proxy_mode() is not None) and outputs:
-        _ergo_qk_norm_rope_guard_storage(list(outputs), list(inputs))
+        _ergo_qk_norm_rope_guard_storage(list(outputs), list(inputs), check_outputs)
 
 
 def _cuda_is_available() -> bool:
@@ -474,8 +488,14 @@ def _launch_device_context(device: torch.device, *args: torch.Tensor):
 def _select_block_t(num_tokens: int | torch.SymInt) -> int:
     if statically_known_true(num_tokens >= 16):
         return 16
-    if not torch.compiler.is_compiling() and type(num_tokens) is int:
-        return max(1, triton.next_power_of_2(num_tokens))
+    if statically_known_true(num_tokens <= 1):
+        return 1
+    if statically_known_true(num_tokens <= 2):
+        return 2
+    if statically_known_true(num_tokens <= 4):
+        return 4
+    if statically_known_true(num_tokens <= 8):
+        return 8
     return 16
 
 
@@ -1199,8 +1219,8 @@ def ergo_qk_norm_rope(
             return q_out, None, None
         write_k = k_out is not None
         write_v = v_out is not None
-        k_ptr = k_out if write_k else q_out
-        v_ptr = v_out if write_v else q_out
+        k_ptr = k_out if write_k else qkv
+        v_ptr = v_out if write_v else qkv
         if write_k:
             assert k_out is not None
             launch_args.append(k_out)
@@ -1342,7 +1362,7 @@ def dspark_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
     if statically_known_true(rows == 0):
         return out
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        _emit_compiled_storage_guard([out], [x, weight])
+        _emit_compiled_storage_guard([out], [x, weight], check_outputs=False)
         x = x.resolve_neg()
         weight = weight.resolve_neg()
     block_h = min(2048, triton.next_power_of_2(hidden))
@@ -1511,7 +1531,11 @@ def dspark_qk_norm_neox_rope(
         return q_out, k_out, v_out
 
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        _emit_compiled_storage_guard([q_out, k_out, v_out], [qkv, q_weight, k_weight, inv_freq, positions])
+        _emit_compiled_storage_guard(
+            [q_out, k_out, v_out],
+            [qkv, q_weight, k_weight, inv_freq, positions],
+            check_outputs=False,
+        )
         qkv = qkv.resolve_neg()
         q_weight = q_weight.resolve_neg()
         k_weight = k_weight.resolve_neg()

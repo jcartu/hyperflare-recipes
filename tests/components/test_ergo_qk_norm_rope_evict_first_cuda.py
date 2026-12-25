@@ -335,3 +335,145 @@ def test_dspark_cuda_parity_singleton_page_and_inductor_guards():
     compiled_ergo_scatter(qkv, qw32, kw32, kc_ok, vc_ok, slots)
     with pytest.raises(ValueError, match="overlap"):
         compiled_ergo_scatter(qkv, qw32, kw32, kc_ok, kc_ok, slots)
+
+    # 6) Compiled fullgraph static-shape decode (num_tokens=1) captures BLOCK_T=1 directly in the
+    #    compiled FX graph (and dynamic=True across t=3,5 compiles once with BLOCK_T=16 without recompile)
+    def _extract_triton_block_t(gm) -> list[int]:
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        bts: list[int] = []
+        for n in gm.graph.nodes:
+            if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation:
+                kw = n.kwargs.get("kwargs", {})
+                if "BLOCK_T" in kw:
+                    bts.append(int(kw["BLOCK_T"]))
+                elif "constant_args_idx" in n.kwargs:
+                    const_kw = kernel_side_table.get_constant_args(n.kwargs["constant_args_idx"])
+                    if "BLOCK_T" in const_kw:
+                        bts.append(int(const_kw["BLOCK_T"]))
+        return bts
+
+    static_bts: list[int] = []
+    dyn_bts: list[int] = []
+    dyn_compiles = 0
+
+    def _inspect_and_inductor(store: list[int], count_compiles: bool = False):
+        def _backend(gm, example_inputs):
+            nonlocal dyn_compiles
+            if count_compiles:
+                dyn_compiles += 1
+            store.extend(_extract_triton_block_t(gm))
+            return torch._inductor.compile(gm, example_inputs)
+
+        return _backend
+
+    try:
+        torch._dynamo.reset()
+        compiled_dec1 = torch.compile(
+            lambda a, b, c, p, f: eq.ergo_qk_norm_rope(
+                a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                eps=eps, positions=p, cos_sin_cache=f,
+            ),
+            backend=_inspect_and_inductor(static_bts),
+            fullgraph=True,
+            dynamic=False,
+        )
+        qkv_1 = qkv[:1].contiguous()
+        pos_1 = positions[:1].contiguous()
+        dq1, dk1, dv1 = compiled_dec1(qkv_1, qw32, kw32, pos_1, inv_freq)
+        assert static_bts == [1]
+        eq1, ek1, ev1 = eq.ergo_qk_norm_rope(
+            qkv_1, q_weight=qw32, k_weight=kw32, num_q_heads=hq, num_kv_heads=hkv,
+            eps=eps, positions=pos_1, cos_sin_cache=inv_freq,
+        )
+        assert torch.equal(dq1, eq1) and torch.equal(dk1, ek1) and torch.equal(dv1, ev1)
+
+        torch._dynamo.reset()
+        compiled_dyn = torch.compile(
+            lambda a, b, c, p, f: eq.ergo_qk_norm_rope(
+                a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+                eps=eps, positions=p, cos_sin_cache=f,
+            ),
+            backend=_inspect_and_inductor(dyn_bts, count_compiles=True),
+            fullgraph=True,
+            dynamic=True,
+        )
+        qkv_3, pos_3 = qkv[:3].contiguous(), positions[:3].contiguous()
+        qkv_5, pos_5 = qkv[:5].contiguous(), positions[:5].contiguous()
+        dq3, dk3, dv3 = compiled_dyn(qkv_3, qw32, kw32, pos_3, inv_freq)
+        compiles_after_first = dyn_compiles
+        assert compiles_after_first >= 1 and dyn_bts and all(bt == 16 for bt in dyn_bts)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            dq5, dk5, dv5 = compiled_dyn(qkv_5, qw32, kw32, pos_5, inv_freq)
+        assert dyn_compiles == compiles_after_first and all(bt == 16 for bt in dyn_bts)
+        eq3, ek3, ev3 = eq.ergo_qk_norm_rope(
+            qkv_3, q_weight=qw32, k_weight=kw32, num_q_heads=hq, num_kv_heads=hkv,
+            eps=eps, positions=pos_3, cos_sin_cache=inv_freq,
+        )
+        eq5, ek5, ev5 = eq.ergo_qk_norm_rope(
+            qkv_5, q_weight=qw32, k_weight=kw32, num_q_heads=hq, num_kv_heads=hkv,
+            eps=eps, positions=pos_5, cos_sin_cache=inv_freq,
+        )
+        assert torch.equal(dq3, eq3) and torch.equal(dk3, ek3) and torch.equal(dv3, ev3)
+        assert torch.equal(dq5, eq5) and torch.equal(dk5, ek5) and torch.equal(dv5, ev5)
+    finally:
+        torch._dynamo.reset()
+
+    # 7) Compiled fullgraph partial scatter_kv (k_out-only and v_out-only) preserves exact parity
+    #    without aliasing q_out or mutating read-only qkv
+    qkv_snap = qkv.clone()
+    compiled_scatter_k_only = torch.compile(
+        lambda a, b, c, p, f, qo, ko, kc, vc, sl: eq.ergo_qk_norm_rope(
+            a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+            eps=eps, positions=p, cos_sin_cache=f, q_out=qo, k_out=ko,
+            k_cache=kc, v_cache=vc, cache_slots=sl,
+        ),
+        backend="inductor",
+        fullgraph=True,
+    )
+    compiled_scatter_v_only = torch.compile(
+        lambda a, b, c, p, f, qo, vo, kc, vc, sl: eq.ergo_qk_norm_rope(
+            a, q_weight=b, k_weight=c, num_q_heads=hq, num_kv_heads=hkv,
+            eps=eps, positions=p, cos_sin_cache=f, q_out=qo, v_out=vo,
+            k_cache=kc, v_cache=vc, cache_slots=sl,
+        ),
+        backend="inductor",
+        fullgraph=True,
+    )
+    qo_ck = torch.empty((tokens, hq, d), dtype=torch.bfloat16, device=device)
+    ko_ck = torch.empty((tokens, hkv, d), dtype=torch.bfloat16, device=device)
+    kc_ck = torch.zeros((2, 8, hkv, d), dtype=torch.bfloat16, device=device)
+    vc_ck = torch.zeros((2, 8, hkv, d), dtype=torch.bfloat16, device=device)
+    compiled_scatter_k_only(qkv, qw32, kw32, positions, inv_freq, qo_ck, ko_ck, kc_ck, vc_ck, slots)
+    assert torch.equal(qkv, qkv_snap)
+
+    qo_rk = torch.empty_like(qo_ck)
+    ko_rk = torch.empty_like(ko_ck)
+    kc_rk = torch.zeros_like(kc_ck)
+    vc_rk = torch.zeros_like(vc_ck)
+    eq.ergo_qk_norm_rope(
+        qkv, q_weight=qw32, k_weight=kw32, num_q_heads=hq, num_kv_heads=hkv,
+        eps=eps, positions=positions, cos_sin_cache=inv_freq, q_out=qo_rk, k_out=ko_rk,
+        k_cache=kc_rk, v_cache=vc_rk, cache_slots=slots,
+    )
+    assert torch.equal(qo_ck, qo_rk) and torch.equal(ko_ck, ko_rk)
+    assert torch.equal(kc_ck, kc_rk) and torch.equal(vc_ck, vc_rk)
+
+    qo_cv = torch.empty((tokens, hq, d), dtype=torch.bfloat16, device=device)
+    vo_cv = torch.empty((tokens, hkv, d), dtype=torch.bfloat16, device=device)
+    kc_cv = torch.zeros((2, 8, hkv, d), dtype=torch.bfloat16, device=device)
+    vc_cv = torch.zeros((2, 8, hkv, d), dtype=torch.bfloat16, device=device)
+    compiled_scatter_v_only(qkv, qw32, kw32, positions, inv_freq, qo_cv, vo_cv, kc_cv, vc_cv, slots)
+    assert torch.equal(qkv, qkv_snap)
+
+    qo_rv = torch.empty_like(qo_cv)
+    vo_rv = torch.empty_like(vo_cv)
+    kc_rv = torch.zeros_like(kc_cv)
+    vc_rv = torch.zeros_like(vc_cv)
+    eq.ergo_qk_norm_rope(
+        qkv, q_weight=qw32, k_weight=kw32, num_q_heads=hq, num_kv_heads=hkv,
+        eps=eps, positions=positions, cos_sin_cache=inv_freq, q_out=qo_rv, v_out=vo_rv,
+        k_cache=kc_rv, v_cache=vc_rv, cache_slots=slots,
+    )
+    assert torch.equal(qo_cv, qo_rv) and torch.equal(vo_cv, vo_rv)
+    assert torch.equal(kc_cv, kc_rv) and torch.equal(vc_cv, vc_rv)
