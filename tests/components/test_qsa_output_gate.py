@@ -555,23 +555,149 @@ def test_qsa_gate_mask_cpu_make_fx_and_compile_dynamic_single_frame():
     assert torch.equal(out2, _fn(a2, q2, r2))
 
     # Unbacked SymInts (shared and independent u0/u1/u2) whose range includes 0 must trace
-    # without GuardOnDataDependentSymNode.
-    shape_env = ShapeEnv()
-    with FakeTensorMode(shape_env=shape_env):
-        u0 = shape_env.create_unbacked_symint()
-        u1 = shape_env.create_unbacked_symint()
-        u2 = shape_env.create_unbacked_symint()
-        torch._check(u0 >= 0)
-        torch._check(u0 <= 1024)
-        torch._check(u1 >= 0)
-        torch._check(u1 <= 1024)
-        torch._check(u2 >= 0)
-        torch._check(u2 <= 1024)
-        att_u = torch.empty((u0, 8, 256), dtype=torch.bfloat16, device="cuda")
-        qkv_u = torch.empty((u1, 8 * 512), dtype=torch.bfloat16, device="cuda")
-        req_u = torch.empty((u2,), dtype=torch.int32, device="cuda")
-        out_u = qsa_gate_mask(att_u, qkv_u, req_u, q_heads=8)
-        assert out_u.shape == (u0, 2048) and out_u.dtype == torch.bfloat16 and out_u.device == att_u.device
+    # without GuardOnDataDependentSymNode on both Triton (CUDA) and reference (CPU) paths.
+    for dev in ("cuda", "cpu"):
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            u2 = shape_env.create_unbacked_symint()
+            torch._check(u0 >= 0)
+            torch._check(u0 <= 1024)
+            torch._check(u1 >= 0)
+            torch._check(u1 <= 1024)
+            torch._check(u2 >= 0)
+            torch._check(u2 <= 1024)
+            att_u = torch.empty((u0, 8, 256), dtype=torch.bfloat16, device=dev)
+            qkv_u = torch.empty((u1, 8 * 512), dtype=torch.bfloat16, device=dev)
+            req_u = torch.empty((u2,), dtype=torch.int32, device=dev)
+            out_u = qsa_gate_mask(att_u, qkv_u, req_u, q_heads=8)
+            assert out_u.shape == (u0, 2048) and out_u.dtype == torch.bfloat16 and out_u.device == att_u.device
+
+
+def _extract_triton_num_warps(gm) -> list[int]:
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+    warps = []
+    for node in gm.graph.nodes:
+        if node.target is torch.ops.higher_order.triton_kernel_wrapper_mutation:
+            kernel = kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
+            if hasattr(kernel, "configs") and kernel.configs:
+                warps.append(kernel.configs[0].num_warps)
+            else:
+                const_args = kernel_side_table.get_constant_args(node.kwargs["constant_args_idx"])
+                warps.append(const_args.get("num_warps", node.kwargs["kwargs"].get("num_warps")))
+    return warps
+
+
+def test_qsa_gate_mask_compiled_num_warps_grid_overflow_and_single_validation(monkeypatch):
+    from hyperflare_recipes.components import qsa_output_gate as qog
+
+    # 1. Statically known tokens >= 512 preserves num_warps == 2 while static < 512
+    # and unconstrained dynamic SymInt both use num_warps == 4 without specializing.
+    def _triton_fn(a, q, r):
+        return qsa_gate_mask(a, q, r, q_heads=8)
+
+    with FakeTensorMode():
+        a512 = torch.empty((512, 8, 256), dtype=torch.bfloat16, device="cuda")
+        q512 = torch.empty((512, 8 * 512), dtype=torch.bfloat16, device="cuda")
+        r512 = torch.empty((512,), dtype=torch.int32, device="cuda")
+        gm_static_512 = make_fx(_triton_fn, tracing_mode="fake")(a512, q512, r512)
+        assert _extract_triton_num_warps(gm_static_512) == [2]
+
+        a256 = torch.empty((256, 8, 256), dtype=torch.bfloat16, device="cuda")
+        q256 = torch.empty((256, 8 * 512), dtype=torch.bfloat16, device="cuda")
+        r256 = torch.empty((256,), dtype=torch.int32, device="cuda")
+        gm_static_256 = make_fx(_triton_fn, tracing_mode="fake")(a256, q256, r256)
+        assert _extract_triton_num_warps(gm_static_256) == [4]
+
+    sym_env = ShapeEnv()
+    with FakeTensorMode(shape_env=sym_env):
+        u_tok = sym_env.create_unbacked_symint()
+        torch._check(u_tok >= 0)
+        torch._check(u_tok <= 1024)
+        a_sym = torch.empty((u_tok, 8, 256), dtype=torch.bfloat16, device="cuda")
+        q_sym = torch.empty((u_tok, 8 * 512), dtype=torch.bfloat16, device="cuda")
+        r_sym = torch.empty((u_tok,), dtype=torch.int32, device="cuda")
+        gm_dyn = make_fx(_triton_fn, tracing_mode="fake")(a_sym, q_sym, r_sym)
+        assert _extract_triton_num_warps(gm_dyn) == [4]
+
+    # 2. Statically known grid overflow under compilation raises ValueError (not RuntimeError).
+    def _overflow_fn(a, q, r):
+        return qsa_gate_mask(a, q, r, q_heads=4)
+
+    with FakeTensorMode():
+        a_big = torch.empty((2**30, 4, 256), dtype=torch.bfloat16, device="cuda")
+        q_big = torch.empty((2**30, 4 * 512), dtype=torch.bfloat16, device="cuda")
+        r_big = torch.empty((2**30,), dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="int32"):
+            make_fx(_overflow_fn, tracing_mode="fake")(a_big, q_big, r_big)
+        with pytest.raises(ValueError, match="int32"):
+            torch.compile(_overflow_fn, backend="eager", fullgraph=False, dynamic=False)(a_big, q_big, r_big)
+
+    # 3. Both reference fallback and public qsa_gate_mask_reference validate inputs exactly once.
+    validate_calls = 0
+    orig_validate = qog._validate_inputs
+
+    def _counted_validate(*args, **kwargs):
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(*args, **kwargs)
+
+    a_cpu, q_cpu, r_cpu = _make_inputs(4, 4, 1, torch.device("cpu"), seed=53)
+    with monkeypatch.context() as mp:
+        mp.setattr(qog, "_validate_inputs", _counted_validate)
+        qsa_gate_mask(a_cpu, q_cpu, r_cpu, q_heads=4)
+        assert validate_calls == 1
+        validate_calls = 0
+        qsa_gate_mask_reference(a_cpu, q_cpu, r_cpu, q_heads=4)
+        assert validate_calls == 1
+
+    # 4. Mixed real + fake operands and conflicting FakeTensorModes (both across
+    # operands and inside a traceable wrapper subclass) under an active
+    # FakeTensorMode all raise ValueError (never masked or turned into AssertionError).
+    class _DualLeafWrapper(torch.Tensor):
+        @staticmethod
+        def __new__(cls, primary: torch.Tensor, aux: torch.Tensor):
+            return torch.Tensor._make_wrapper_subclass(
+                cls,
+                primary.shape,
+                strides=primary.stride(),
+                dtype=primary.dtype,
+                device=primary.device,
+                layout=primary.layout,
+            )
+
+        def __init__(self, primary: torch.Tensor, aux: torch.Tensor):
+            self._primary = primary
+            self._aux = aux
+
+        def __tensor_flatten__(self):
+            return ["_primary", "_aux"], None
+
+        @classmethod
+        def __tensor_unflatten__(cls, inner_tensors, meta, outer_size, outer_stride):
+            return cls(inner_tensors["_primary"], inner_tensors["_aux"])
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            return NotImplemented
+
+    m1, m2 = FakeTensorMode(), FakeTensorMode()
+    with m1:
+        a_m1 = torch.empty((4, 4, 256), dtype=torch.bfloat16, device="cpu")
+    with m2:
+        a_m2 = torch.empty((4, 4, 256), dtype=torch.bfloat16, device="cpu")
+        q_m2 = torch.empty((4, 4 * 512), dtype=torch.bfloat16, device="cpu")
+        r_m2 = torch.empty((4,), dtype=torch.int32, device="cpu")
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            qsa_gate_mask(a_m2, q_cpu, r_cpu, q_heads=4)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            qsa_gate_mask(a_m1, q_m2, r_m2, q_heads=4)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            qsa_gate_mask(_DualLeafWrapper(a_m1, a_m2), q_m2, r_m2, q_heads=4)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            qsa_gate_mask(_DualLeafWrapper(a_cpu, a_m2), q_m2, r_m2, q_heads=4)
 
 
 @pytest.mark.skipif(not _CUDA_ENABLED, reason="CUDA tests disabled")
@@ -857,12 +983,49 @@ def test_qsa_gate_mask_cuda_torch_compile_inductor_static_and_dynamic():
     assert any("_qsa_gate_mask_bf16_kernel" in code for code in static_codes)
     assert torch.equal(out_static, qsa_gate_mask_reference(a8, q8, r8, q_heads=16))
 
+    # Static compiled prefill (tokens >= 512) preserves num_warps=2 on live SM120 Inductor.
+    a512, q512, r512 = _make_inputs(512, 16, 2, device, seed=84)
+    a600, q600, r600 = _make_inputs(600, 16, 2, device, seed=85)
+    prefill_cnt = CompileCounterWithBackend("inductor")
+    prefill_compiled = torch.compile(_fn, backend=prefill_cnt, fullgraph=True, dynamic=False)
+    out_512, prefill_codes = run_and_get_code(prefill_compiled, a512, q512, r512)
+    torch.cuda.synchronize(device)
+    assert prefill_cnt.frame_count == 1
+    assert any("_qsa_gate_mask_bf16_kernel" in code for code in prefill_codes)
+    assert any("num_warps=2" in code or "'num_warps': 2" in code for code in prefill_codes)
+    assert torch.equal(out_512, qsa_gate_mask_reference(a512, q512, r512, q_heads=16))
+
+    # Dynamo graph capture confirms static tokens >= 512 uses num_warps == 2 while
+    # a single dynamic=True callable handles tokens below and above 512 with num_warps == 4.
+    static_warps: list[int] = []
+    dyn_warps: list[int] = []
+
+    def _capture_static(gm, example_inputs):
+        static_warps.extend(_extract_triton_num_warps(gm))
+        return gm
+
+    def _capture_dyn(gm, example_inputs):
+        dyn_warps.extend(_extract_triton_num_warps(gm))
+        return gm
+
+    torch.compile(_fn, backend=_capture_static, fullgraph=True, dynamic=False)(a512, q512, r512)
+    dyn_capture = torch.compile(_fn, backend=_capture_dyn, fullgraph=True, dynamic=True)
+    dyn_capture(a8, q8, r8)
+    dyn_capture(a512, q512, r512)
+    dyn_capture(a600, q600, r600)
+    torch.cuda.synchronize(device)
+    assert static_warps == [2]
+    assert dyn_warps == [4]
+
     dyn_cnt = CompileCounterWithBackend("inductor")
     dyn_compiled = torch.compile(_fn, backend=dyn_cnt, fullgraph=True, dynamic=True)
     out_dyn_8, dyn_codes = run_and_get_code(dyn_compiled, a8, q8, r8)
     out_dyn_12 = dyn_compiled(a12, q12, r12)
+    out_dyn_512 = dyn_compiled(a512, q512, r512)
+    out_dyn_600 = dyn_compiled(a600, q600, r600)
     assert dyn_cnt.frame_count == 1
     assert any("_qsa_gate_mask_bf16_kernel" in code for code in dyn_codes)
+    assert any("num_warps=4" in code or "'num_warps': 4" in code for code in dyn_codes)
     out_dyn_0 = dyn_compiled(
         torch.empty((0, 16, 256), dtype=torch.bfloat16, device=device),
         torch.empty((0, 16 * 512), dtype=torch.bfloat16, device=device),
@@ -871,6 +1034,8 @@ def test_qsa_gate_mask_cuda_torch_compile_inductor_static_and_dynamic():
     torch.cuda.synchronize(device)
     assert torch.equal(out_dyn_8, qsa_gate_mask_reference(a8, q8, r8, q_heads=16))
     assert torch.equal(out_dyn_12, qsa_gate_mask_reference(a12, q12, r12, q_heads=16))
+    assert torch.equal(out_dyn_512, qsa_gate_mask_reference(a512, q512, r512, q_heads=16))
+    assert torch.equal(out_dyn_600, qsa_gate_mask_reference(a600, q600, r600, q_heads=16))
     assert out_dyn_0.shape == (0, 4096) and out_dyn_0.dtype == torch.bfloat16
 
     # Data-dependent unbacked token count (including runtime 0) must compile and execute cleanly.

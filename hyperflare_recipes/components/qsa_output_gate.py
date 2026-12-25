@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from torch.fx.experimental.symbolic_shapes import statically_known_true
@@ -110,8 +110,13 @@ def _check_operand_types(operands: tuple[torch.Tensor, ...]) -> None:
             inner, wrapped = _unwrap_tensor(value)
             if inner.is_neg() or inner.is_conj():
                 raise ValueError("qsa_gate_mask operands must not be lazy negated or conjugated views")
-            modes.add(inner.fake_mode if isinstance(inner, FakeTensor) else None)
-            if not wrapped and not inner.is_meta and not is_fake(inner):
+            try:
+                fake = is_fake(inner)
+                fake_mode = maybe_get_fake_mode(inner)
+            except AssertionError as exc:
+                raise ValueError("qsa_gate_mask operands must share one real or FakeTensorMode") from exc
+            modes.add(fake_mode)
+            if not wrapped and not inner.is_meta and not fake:
                 if inner.numel() > 0 and inner.data_ptr() % inner.element_size():
                     raise ValueError("qsa_gate_mask operands require naturally aligned data pointers")
         if len(modes) != 1:
@@ -175,16 +180,16 @@ def _validate_inputs(
     return tokens, q_heads * head_dim
 
 
-def qsa_gate_mask_reference(
+def _qsa_gate_mask_reference_impl(
     attended: torch.Tensor,
     projected_qkv: torch.Tensor,
     request_ids: torch.Tensor,
     *,
     q_heads: int,
-    head_dim: int = _HEAD_DIM_SUPPORTED,
+    head_dim: int,
+    tokens: int | torch.SymInt,
+    k: int,
 ) -> torch.Tensor:
-    """Reference PyTorch implementation of strided QSA gate + inactive-row masking."""
-    tokens, k = _validate_inputs(attended, projected_qkv, request_ids, q_heads, head_dim)
     q_width = q_heads * 2 * head_dim
     gate = projected_qkv[:, :q_width].unflatten(-1, (q_heads, 2 * head_dim))[..., head_dim:]
     autocast_ctx = (
@@ -199,6 +204,21 @@ def qsa_gate_mask_reference(
             sig = torch.sigmoid(gate.float()).to(attended.dtype)
             gated = (attended.float() * sig.float()).to(attended.dtype).reshape(tokens, k)
         return torch.where((request_ids < 0)[:, None], torch.zeros_like(gated), gated)
+
+
+def qsa_gate_mask_reference(
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    request_ids: torch.Tensor,
+    *,
+    q_heads: int,
+    head_dim: int = _HEAD_DIM_SUPPORTED,
+) -> torch.Tensor:
+    """Reference PyTorch implementation of strided QSA gate + inactive-row masking."""
+    tokens, k = _validate_inputs(attended, projected_qkv, request_ids, q_heads, head_dim)
+    return _qsa_gate_mask_reference_impl(
+        attended, projected_qkv, request_ids, q_heads=q_heads, head_dim=head_dim, tokens=tokens, k=k
+    )
 
 
 def _can_use_triton(attended: torch.Tensor, head_dim: int) -> bool:
@@ -229,17 +249,15 @@ def qsa_gate_mask(
     """Compute ``attended * sigmoid(gate)`` with inactive rows zeroed in one kernel."""
     tokens, k = _validate_inputs(attended, projected_qkv, request_ids, q_heads, head_dim)
     if not _can_use_triton(attended, head_dim):
-        return qsa_gate_mask_reference(
-            attended, projected_qkv, request_ids, q_heads=q_heads, head_dim=head_dim
+        return _qsa_gate_mask_reference_impl(
+            attended, projected_qkv, request_ids, q_heads=q_heads, head_dim=head_dim, tokens=tokens, k=k
         )
+    if statically_known_true(tokens * q_heads > _MAX_GRID_X):
+        raise ValueError("qsa_gate_mask grid size tokens * q_heads must fit int32")
     if torch.compiler.is_compiling() or isinstance(tokens, torch.SymInt):
         torch._check(tokens >= 0)
         torch._check(tokens * q_heads <= _MAX_GRID_X)
-        num_warps = 4
-    else:
-        if tokens * q_heads > _MAX_GRID_X:
-            raise ValueError("qsa_gate_mask grid size tokens * q_heads must fit int32")
-        num_warps = 2 if tokens >= 512 else 4
+    num_warps = 2 if statically_known_true(tokens >= 512) else 4
     out = attended.new_empty((tokens, k))
     if statically_known_true(tokens == 0):
         return out
