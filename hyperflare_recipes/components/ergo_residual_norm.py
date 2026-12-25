@@ -3,9 +3,32 @@
 
 """Fused FP32 sandwich RMSNorm and gated residual boundary for Ergo."""
 
+import contextlib
+import math
+
 import torch
 import triton
 import triton.language as tl
+from torch._guards import detect_fake_mode
+
+
+_F32_INFO = torch.finfo(torch.float32)
+
+
+def _launch_device_context(tensor: torch.Tensor):
+    device = tensor.device
+    if device.type != "cuda":
+        return contextlib.nullcontext()
+    if torch.compiler.is_dynamo_compiling():
+        return torch.cuda.device(device)
+    if detect_fake_mode(tensor) is not None:
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
+
+
+def _validate_eps(eps: float) -> None:
+    if not (isinstance(eps, (int, float)) and not isinstance(eps, bool) and _F32_INFO.tiny <= eps <= _F32_INFO.max):
+        raise ValueError("Ergo residual norm eps must be a positive normal FP32 value")
 
 
 def precompute_residual_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -47,7 +70,7 @@ def _ergo_residual_norm_kernel(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
+    cols = tl.arange(0, BLOCK).to(tl.int64)
     mask = cols < hidden_size
 
     branch = tl.load(branch_ptr + row * branch_stride + cols, mask=mask, other=0.0).to(tl.float32)
@@ -110,7 +133,7 @@ def _ergo_residual_norm_mxfp8_kernel(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
+    cols = tl.arange(0, BLOCK).to(tl.int64)
     mask = cols < hidden_size
 
     branch = tl.load(branch_ptr + row * branch_stride + cols, mask=mask, other=0.0).to(tl.float32)
@@ -149,7 +172,7 @@ def _ergo_residual_norm_mxfp8_kernel(
     fp8 = tl.reshape(grouped * (1.0 / quant_scale)[:, :, None], [BLOCK]).to(tl.float8e4nv)
     tl.store(x_fp8_ptr + row * x_fp8_stride_m + cols, fp8, mask=mask)
 
-    k_blocks = tl.arange(0, num_k_blocks)
+    k_blocks = tl.arange(0, num_k_blocks).to(tl.int64)
     packed_sf = tl.sum(scale_exp << (tl.arange(0, 4)[None, :] * 8), axis=1).to(tl.int32)
     tl.store(x_sf_ptr + row * x_sf_stride_m + k_blocks * x_sf_stride_k, packed_sf)
 
@@ -160,6 +183,90 @@ def _ergo_residual_norm_mxfp8_kernel(
         transposed_m = (m_in_block // 128) * 128 + (m_in_block % 32) * 4 + (m_in_block % 128) // 32
         shared_row = m_block_id * aligned_block_m + transposed_m
         tl.store(shared_sf_ptr + shared_row * shared_sf_stride_m + k_blocks * shared_sf_stride_k, packed_sf)
+
+
+def _validate_vectors(hidden, device, post_weight, branch_coef, residual_coef, next_weight, shared_scale):
+    vectors = (("post_weight", post_weight), ("branch_coef", branch_coef),
+               ("residual_coef", residual_coef), ("next_weight", next_weight))
+    if shared_scale is not None:
+        vectors += (("shared_scale", shared_scale),)
+    for name, vector in vectors:
+        if (not isinstance(vector, torch.Tensor) or vector.shape != (hidden,) or vector.dtype != torch.float32
+                or vector.device != device or not vector.is_contiguous()):
+            raise ValueError(f"Ergo residual norm {name} must be a contiguous FP32 vector of length {hidden} on {device}")
+    return vectors
+
+
+def _validate_scale_strides(name: str, scales: torch.Tensor, rows: int) -> None:
+    cols = scales.shape[1]
+    row_stride, col_stride = scales.stride()
+    if row_stride < 0 or col_stride < 0:
+        raise ValueError(f"Ergo residual norm {name} requires non-negative strides")
+    if (rows > 1 and row_stride == 0) or (cols > 1 and col_stride == 0):
+        raise ValueError(f"Ergo residual norm {name} has overlapping strides")
+    if rows > 1 and cols > 1:
+        # The smallest address collision steps by col_stride/g rows and row_stride/g columns.
+        g = math.gcd(row_stride, col_stride)
+        if col_stride // g < rows and row_stride // g < cols:
+            raise ValueError(f"Ergo residual norm {name} has overlapping strides")
+
+
+def _max_shared_sf_row(rows: int, shared_block_m: int) -> int:
+    """Return the highest scale row written by a nonempty batch after the 32-by-4 transpose."""
+    aligned_block_m = triton.cdiv(shared_block_m, 128) * 128
+    block_id, in_block = divmod(rows - 1, shared_block_m)
+    group, rem = divmod(in_block, 128)
+    max_transposed = group * 128 + (rem * 4 if rem < 32 else 124 + (rem - 31) // 32)
+    return block_id * aligned_block_m + max_transposed
+
+
+def _validate_shared_sf(shared_sf, rows, sf_cols, shared_block_m, device):
+    if type(shared_block_m) is not int or not 0 < shared_block_m < 2**31:
+        raise ValueError("Ergo residual norm shared_block_m must be a positive int32")
+    if (shared_sf.ndim != 2 or shared_sf.shape[1] != sf_cols or shared_sf.dtype != torch.int32
+            or shared_sf.device != device or (rows > 0 and shared_sf.shape[0] == 0)):
+        raise ValueError(f"Ergo residual norm shared_sf must be a writable int32 matrix with {sf_cols} columns on {device}")
+
+    # MegaMoE exposes only the logical rows of a padded scale allocation.
+    max_row = _max_shared_sf_row(rows, shared_block_m) if rows else -1
+    _validate_scale_strides("shared_sf", shared_sf, max_row + 1)
+    if (rows and not torch.compiler.is_dynamo_compiling() and detect_fake_mode(shared_sf) is None
+            and shared_sf.device.type != "meta"):
+        last = shared_sf.storage_offset() + max_row * shared_sf.stride(0) + (sf_cols - 1) * shared_sf.stride(1)
+        if last >= shared_sf.untyped_storage().nbytes() // shared_sf.element_size():
+            raise ValueError("Ergo residual norm shared_sf storage does not cover the swizzled rows")
+    return max_row
+
+
+def _byte_span(tensor: torch.Tensor, max_row: int | None = None):
+    itemsize = tensor.element_size()
+    if detect_fake_mode(tensor) is not None:
+        storage = tensor.untyped_storage()._cdata
+        start = tensor.storage_offset() * itemsize
+    else:
+        storage = None
+        start = tensor.data_ptr()
+    last = (tensor.shape[0] - 1 if max_row is None else max_row) * tensor.stride(0)
+    if tensor.ndim == 2:
+        last += (tensor.shape[1] - 1) * tensor.stride(1)
+    return storage, start, start + (last + 1) * itemsize
+
+
+def _validate_aliases(inputs, outputs, max_shared_row):
+    spans = [(name, tensor, *_byte_span(tensor)) for name, tensor in inputs if tensor is not None]
+    for name, tensor in outputs:
+        if tensor is None:
+            continue
+        storage, start, end = _byte_span(tensor, max_shared_row if name == "shared_sf" else None)
+        for other_name, other, other_storage, lo, hi in spans:
+            if storage != other_storage or start >= hi or lo >= end:
+                continue
+            if (name == "residual_out" and other_name == "residual" and start == lo
+                    and tensor.shape == other.shape
+                    and (tensor.shape[0] <= 1 or tensor.stride() == other.stride())):
+                continue
+            raise ValueError(f"Ergo residual norm {name} overlaps {other_name}")
+        spans.append((name, tensor, storage, start, end))
 
 
 def ergo_residual_norm(
@@ -184,101 +291,90 @@ def ergo_residual_norm(
 
     Supports in-place ``residual_out is residual`` because each CTA processes one full row.
     """
+    device = branch.device
+    if device.type != "cuda":
+        raise ValueError("Ergo residual norm requires a CUDA branch")
     if branch.ndim != 2 or residual.shape != branch.shape:
         raise ValueError("Ergo residual norm requires equal-shaped 2D branch and residual tensors")
-    if branch.dtype != torch.bfloat16 or residual.dtype != torch.float32:
-        raise ValueError("Ergo residual norm requires BF16 branch and FP32 residual")
+    if branch.dtype != torch.bfloat16 or residual.dtype != torch.float32 or residual.device != device:
+        raise ValueError("Ergo residual norm requires BF16 branch and FP32 residual on the same device")
     rows, hidden = branch.shape
-    if branch.stride(1) != 1 or residual.stride(1) != 1:
-        raise ValueError("Ergo residual norm requires unit inner stride")
+    if hidden <= 0 or rows >= 2**31:
+        raise ValueError("Ergo residual norm requires positive hidden size and fewer than 2**31 rows")
+    if branch.stride(1) != 1 or residual.stride(1) != 1 or branch.stride(0) < 0 or residual.stride(0) < 0:
+        raise ValueError("Ergo residual norm requires unit inner stride and non-negative row strides")
+    _validate_eps(eps)
+    block = triton.next_power_of_2(hidden)
+    if block > tl.core.TRITON_MAX_TENSOR_NUMEL:
+        raise ValueError("Ergo residual norm hidden size exceeds the Triton block limit")
+
     has_shared = shared is not None
     if has_shared != (shared_scale is not None):
         raise ValueError("Ergo residual norm requires shared output and shared_scale together")
-    if has_shared and (shared.shape != branch.shape or shared.dtype != torch.bfloat16 or shared.stride(1) != 1):
-        raise ValueError("Ergo residual norm shared output must match BF16 branch shape with unit inner stride")
-
-    fp32_vectors = (post_weight, branch_coef, residual_coef, next_weight) + ((shared_scale,) if has_shared else ())
-    if any(t.shape != (hidden,) or t.dtype != torch.float32 or not t.is_contiguous() for t in fp32_vectors):
-        raise ValueError("Ergo residual norm weights and coefficients must be contiguous 1D FP32 vectors")
+    if has_shared and (shared.shape != branch.shape or shared.dtype != torch.bfloat16 or shared.device != device
+                       or shared.stride(1) != 1 or shared.stride(0) < 0):
+        raise ValueError("Ergo residual norm shared must match the BF16 branch shape, device and stride requirements")
+    vectors = _validate_vectors(hidden, device, post_weight, branch_coef, residual_coef, next_weight, shared_scale)
 
     if (x_fp8 is None) != (x_sf is None):
         raise ValueError("Ergo residual norm fused MXFP8 quantization requires both x_fp8 and x_sf")
+    if shared_sf is not None and x_fp8 is None:
+        raise ValueError("Ergo residual norm shared_sf requires x_fp8 and x_sf")
+    min_row_stride = hidden if rows > 1 else 0
+    for name, output, dtype in (("residual_out", residual_out, torch.float32), ("next_input", next_input, torch.bfloat16),
+                                ("x_fp8", x_fp8, torch.float8_e4m3fn)):
+        if output is not None and (output.shape != branch.shape or output.dtype != dtype or output.device != device
+                                   or output.stride(1) != 1 or output.stride(0) < min_row_stride):
+            raise ValueError(f"Ergo residual norm {name} requires disjoint {dtype} rows matching branch on {device} "
+                             "with unit inner stride")
 
-    if residual_out is None:
-        residual_out = torch.empty_like(residual)
-    if next_input is None:
-        next_input = torch.empty_like(branch)
-    if rows == 0:
-        return residual_out, next_input
-
-    block = triton.next_power_of_2(hidden)
-    num_warps = max(min(triton.next_power_of_2(triton.cdiv(hidden, 256)), 16), 4)
+    max_shared_row = None
     if x_fp8 is not None:
         if hidden != block or hidden % 128 != 0:
             raise ValueError("Ergo residual norm fused MXFP8 quantization requires 128-aligned power-of-two hidden_size")
-        if x_fp8.shape != (rows, hidden) or x_fp8.dtype != torch.float8_e4m3fn or x_fp8.stride(1) != 1:
-            raise ValueError("Ergo residual norm x_fp8 must be [rows, hidden] float8_e4m3fn with unit inner stride")
-        if x_sf.shape != (rows, hidden // 128) or x_sf.dtype != torch.int32:
-            raise ValueError("Ergo residual norm x_sf must be [rows, hidden // 128] int32")
-        write_shared_sf = shared_sf is not None
-        torch.library.wrap_triton(_ergo_residual_norm_mxfp8_kernel)[(rows,)](
-            branch,
-            shared if has_shared else branch,
-            shared_scale if has_shared else post_weight,
-            post_weight,
-            branch_coef,
-            residual_coef,
-            residual,
-            next_weight,
-            residual_out,
-            next_input,
-            x_fp8,
-            x_sf,
-            shared_sf if write_shared_sf else x_sf,
-            branch.stride(0),
-            shared.stride(0) if has_shared else branch.stride(0),
-            residual.stride(0),
-            residual_out.stride(0),
-            next_input.stride(0),
-            x_fp8.stride(0),
-            x_sf.stride(0),
-            x_sf.stride(1),
-            shared_sf.stride(0) if write_shared_sf else x_sf.stride(0),
-            shared_sf.stride(1) if write_shared_sf else x_sf.stride(1),
-            hidden_size=hidden,
-            eps=float(eps),
-            HAS_SHARED=has_shared,
-            WRITE_SHARED_SF=write_shared_sf,
-            SHARED_BLOCK_M=int(shared_block_m),
-            BLOCK=block,
-            num_warps=num_warps,
-            enable_fp_fusion=False,
+        sf_cols = hidden // 128
+        if x_sf.shape != (rows, sf_cols) or x_sf.dtype != torch.int32 or x_sf.device != device:
+            raise ValueError(f"Ergo residual norm x_sf must be [{rows}, {sf_cols}] int32 on {device}")
+        _validate_scale_strides("x_sf", x_sf, rows)
+        if shared_sf is not None:
+            max_shared_row = _validate_shared_sf(shared_sf, rows, sf_cols, shared_block_m, device)
+
+    if rows and not torch.compiler.is_dynamo_compiling() and (
+        residual_out is not None or next_input is not None or x_fp8 is not None
+    ):
+        _validate_aliases(
+            (("branch", branch), ("residual", residual), ("shared", shared), *vectors),
+            (("residual_out", residual_out), ("next_input", next_input), ("x_fp8", x_fp8),
+             ("x_sf", x_sf), ("shared_sf", shared_sf)),
+            max_shared_row,
         )
+    if residual_out is None:
+        residual_out = torch.empty((rows, hidden), dtype=residual.dtype, device=device)
+    if next_input is None:
+        next_input = torch.empty((rows, hidden), dtype=branch.dtype, device=device)
+    if rows == 0:
         return residual_out, next_input
 
-    torch.library.wrap_triton(_ergo_residual_norm_kernel)[(rows,)](
-        branch,
-        shared if has_shared else branch,
-        shared_scale if has_shared else post_weight,
-        post_weight,
-        branch_coef,
-        residual_coef,
-        residual,
-        next_weight,
-        residual_out,
-        next_input,
-        branch.stride(0),
-        shared.stride(0) if has_shared else branch.stride(0),
-        residual.stride(0),
-        residual_out.stride(0),
-        next_input.stride(0),
-        hidden_size=hidden,
-        eps=float(eps),
-        HAS_SHARED=has_shared,
-        BLOCK=block,
-        num_warps=num_warps,
-        enable_fp_fusion=False,
-    )
+    num_warps = max(min(triton.next_power_of_2(triton.cdiv(hidden, 256)), 16), 4)
+    operands = (branch, shared if has_shared else branch, shared_scale if has_shared else post_weight,
+                post_weight, branch_coef, residual_coef, residual, next_weight, residual_out, next_input)
+    strides = (branch.stride(0), shared.stride(0) if has_shared else branch.stride(0),
+               residual.stride(0), residual_out.stride(0), next_input.stride(0))
+    with _launch_device_context(branch):
+        if x_fp8 is not None:
+            scales = shared_sf if shared_sf is not None else x_sf
+            torch.library.wrap_triton(_ergo_residual_norm_mxfp8_kernel)[(rows,)](
+                *operands, x_fp8, x_sf, scales, *strides,
+                x_fp8.stride(0), x_sf.stride(0), x_sf.stride(1), scales.stride(0), scales.stride(1),
+                hidden_size=hidden, eps=float(eps), HAS_SHARED=has_shared,
+                WRITE_SHARED_SF=shared_sf is not None, SHARED_BLOCK_M=shared_block_m if shared_sf is not None else 1,
+                BLOCK=block, num_warps=num_warps, enable_fp_fusion=False,
+            )
+        else:
+            torch.library.wrap_triton(_ergo_residual_norm_kernel)[(rows,)](
+                *operands, *strides, hidden_size=hidden, eps=float(eps), HAS_SHARED=has_shared,
+                BLOCK=block, num_warps=num_warps, enable_fp_fusion=False,
+            )
     return residual_out, next_input
 
 
@@ -295,6 +391,11 @@ class PreparedErgoResidualNorm:
         eps: float = 1e-12,
         shared_scale: torch.Tensor | None = None,
     ):
+        if not isinstance(post_weight, torch.Tensor) or post_weight.ndim != 1 or post_weight.numel() == 0:
+            raise ValueError("Ergo residual norm post_weight must be a nonempty vector")
+        _validate_vectors(post_weight.numel(), post_weight.device, post_weight, branch_coef, residual_coef,
+                          next_weight, shared_scale)
+        _validate_eps(eps)
         self.post_weight = post_weight
         self.branch_coef = branch_coef
         self.residual_coef = residual_coef

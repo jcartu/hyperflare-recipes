@@ -197,6 +197,7 @@ jobs:
             tests/components/test_w4a8_canonical_presplit_fleet.py \
             tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
+            tests/components/test_ergo_residual_norm.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
