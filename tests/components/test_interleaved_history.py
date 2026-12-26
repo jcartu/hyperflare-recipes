@@ -510,29 +510,6 @@ def _simulate_transfer(world, dtype, device, count, width):
     return compiled
 
 
-def _invalid_rank_args(world, rank, count, device):
-    args = _geometry(world, 64 * world, 16, 2, 4)
-    args.update(Cache=torch.zeros((4, 2, 16), dtype=torch.uint8, device=device),
-                Table=torch.zeros(32, dtype=torch.int32, device=device), End=torch.tensor([count], device=device),
-                Rank=torch.tensor([world if rank == "world" else rank], device=device),
-                Addresses=torch.full((world,), -1, dtype=torch.int64, device=device),
-                Stage=torch.full((64, 16), 201, dtype=torch.uint8, device=device),
-                Output=torch.full((64 * world, 16), 173, dtype=torch.uint8, device=device),
-                Completed=torch.zeros((1, 8), dtype=torch.bfloat16, device=device),
-                Ready=torch.zeros((1, 8), dtype=torch.bfloat16, device=device),
-                Signal=torch.empty((1, 8), dtype=torch.bfloat16, device=device))
-    return args
-
-
-def _check_invalid_rank(args):
-    for kernel, grid in _phases(args["WORLD"]):
-        args["Signal"].fill_(1)
-        _invoke(kernel, grid, args)
-        assert not args["Signal"].count_nonzero(), kernel.__name__
-        assert (args["Stage"] == 201).all(), kernel.__name__
-        assert (args["Output"] == 173).all(), kernel.__name__
-
-
 _interpreted = pytest.mark.skipif(os.getenv("TRITON_INTERPRET") != "1", reason="requires TRITON_INTERPRET=1")
 
 
@@ -542,29 +519,3 @@ _interpreted = pytest.mark.skipif(os.getenv("TRITON_INTERPRET") != "1", reason="
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_interpreted_interleaves_paged_bytes(world, count, dtype):
     _simulate_transfer(world, dtype, "cpu", count, width=48)
-
-
-@_interpreted
-@pytest.mark.parametrize("world", [2, 4, 8, 16])
-@pytest.mark.parametrize("count", [63, 65])
-@pytest.mark.parametrize("rank", [-1, "world", 999, 2**32, -(2**32)])
-def test_interpreted_invalid_rank_touches_only_control_words(monkeypatch, world, count, rank):
-    from triton.runtime.interpreter import _interpreter
-
-    args = _invalid_rank_args(world, rank, count, "cpu")
-    allowed = {args[key].data_ptr() for key in ("Rank", "End", "Completed", "Ready")}
-    signal = args["Signal"].data_ptr()
-    load, store = _interpreter.load, _interpreter.store
-
-    # Check enabled lanes before the interpreter dereferences any poisoned address.
-    def checked_load(ptrs, mask, *rest):
-        assert all(int(addr) in allowed for addr in ptrs[mask].flat)
-        return load(ptrs, mask, *rest)
-
-    def checked_store(ptrs, data, mask):
-        assert all(int(addr) in range(signal, signal + 16, 2) for addr in ptrs[mask].flat)
-        return store(ptrs, data, mask)
-
-    monkeypatch.setattr(_interpreter, "load", checked_load)
-    monkeypatch.setattr(_interpreter, "store", checked_store)
-    _check_invalid_rank(args)

@@ -21,66 +21,58 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 def _pack_rows(cache_ptr, Table, dst, output_ptr, end, rank, target_idx,
                COLUMNS: tl.constexpr, CACHE_PAGES: tl.constexpr, PAGE: tl.constexpr,
                WORLD: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
-    world = tl.cast(WORLD, tl.int64)
-    page_rows = tl.cast(PAGE, tl.int64)
-    width = tl.cast(WORDS, tl.int64)
-    words = tl.arange(0, BLOCK).to(tl.int64)
-    local_end = tl.maximum(end - rank + world - 1, 0) // world
+    words = tl.arange(0, BLOCK)
+    local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
     first = tl.program_id(0).to(tl.int64) * 4
     while first < local_end:
-        row = first + tl.arange(0, 4).to(tl.int64)
+        row = (first + tl.arange(0, 4)).to(tl.int64)
         live = row < local_end
-        column = row // page_rows
+        column = row // PAGE
         page = tl.load(Table + column, mask=live & (column < COLUMNS), other=-1).to(tl.int64)
         valid = live & (page >= 0) & (page < CACHE_PAGES)
-        source = tl.where(valid, page, 0) * page_rows + row % page_rows
-        data = tl.load(cache_ptr + source[:, None] * width + words[None, :],
-                       mask=valid[:, None] & (words[None, :] < width), other=0)
-        mask = live[:, None] & (words[None, :] < width)
-        tl.store(dst + row[:, None] * width + words[None, :], data, mask=mask)
+        source = tl.where(valid, page, 0) * PAGE + row % PAGE
+        data = tl.load(cache_ptr + source[:, None] * WORDS + words[None, :],
+                       mask=valid[:, None] & (words[None, :] < WORDS), other=0)
+        mask = live[:, None] & (words[None, :] < WORDS)
+        tl.store(dst + row[:, None] * WORDS + words[None, :], data, mask=mask)
         if output_ptr is not None:
             if target_idx == 0:
-                grow = row * world + rank
-                tl.store(output_ptr + grow[:, None] * width + words[None, :], data, mask=mask)
-        first += tl.num_programs(0).to(tl.int64) * 4
+                grow = row * WORLD + rank
+                tl.store(output_ptr + grow[:, None] * WORDS + words[None, :], data, mask=mask)
+        first += tl.num_programs(0) * 4
 
 
 @triton.jit
 def _read_peers(Addresses, output_ptr, end, gid, stride,
                 WORLD: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
-    world = tl.cast(WORLD, tl.int64)
-    width = tl.cast(WORDS, tl.int64)
-    words = tl.arange(0, BLOCK).to(tl.int64)
+    words = tl.arange(0, BLOCK)
     first = gid * 8
     while first < end:
-        row = first + tl.arange(0, 8).to(tl.int64)
+        row = (first + tl.arange(0, 8)).to(tl.int64)
         live = row < end
-        source = tl.load(Addresses + row % world, mask=live, other=0).to(tl.pointer_type(tl.int32))
-        mask = live[:, None] & (words[None, :] < width)
-        data = tl.load(source[:, None] + (row[:, None] // world) * width + words[None, :],
+        source = tl.load(Addresses + row % WORLD, mask=live, other=0).to(tl.pointer_type(tl.int32))
+        mask = live[:, None] & (words[None, :] < WORDS)
+        data = tl.load(source[:, None] + (row[:, None] // WORLD) * WORDS + words[None, :],
                        mask=mask, other=0, eviction_policy="evict_first")
-        tl.store(output_ptr + row[:, None] * width + words[None, :], data, mask=mask)
+        tl.store(output_ptr + row[:, None] * WORDS + words[None, :], data, mask=mask)
         first += stride * 8
 
 
 @triton.jit
 def _unpack_slot(stage_ptr, output_ptr, end, owner, WORLD: tl.constexpr,
                  SLOT_ROWS: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
-    if (owner >= 0) & (owner < WORLD):
-        world = tl.cast(WORLD, tl.int64)
-        width = tl.cast(WORDS, tl.int64)
-        words = tl.arange(0, BLOCK).to(tl.int64)
-        owner_end = tl.maximum(end - owner + world - 1, 0) // world
-        slot_off = owner * tl.cast(SLOT_ROWS, tl.int64) * width
-        first = tl.program_id(0).to(tl.int64) * 4
-        while first < owner_end:
-            row = first + tl.arange(0, 4).to(tl.int64)
-            mask = (row[:, None] < owner_end) & (words[None, :] < width)
-            data = tl.load(stage_ptr + slot_off + row[:, None] * width + words[None, :],
-                           mask=mask, other=0, eviction_policy="evict_first")
-            grow = row * world + owner
-            tl.store(output_ptr + grow[:, None] * width + words[None, :], data, mask=mask)
-            first += tl.num_programs(0).to(tl.int64) * 4
+    words = tl.arange(0, BLOCK)
+    owner_end = tl.maximum(end - owner + WORLD - 1, 0) // WORLD
+    slot_off = owner * SLOT_ROWS * WORDS
+    first = tl.program_id(0).to(tl.int64) * 4
+    while first < owner_end:
+        row = (first + tl.arange(0, 4)).to(tl.int64)
+        mask = (row[:, None] < owner_end) & (words[None, :] < WORDS)
+        data = tl.load(stage_ptr + slot_off + row[:, None] * WORDS + words[None, :],
+                       mask=mask, other=0, eviction_policy="evict_first")
+        grow = row * WORLD + owner
+        tl.store(output_ptr + grow[:, None] * WORDS + words[None, :], data, mask=mask)
+        first += tl.num_programs(0) * 4
 
 
 @triton.jit
@@ -89,31 +81,25 @@ def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
           WORLD: tl.constexpr, MAXIMUM: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
     cache_ptr = Cache.to(tl.pointer_type(tl.int32))
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    if tl.load(Completed) == 0 and valid_rank:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    if tl.load(Completed) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
+        rank = tl.load(Rank).to(tl.int64)
         _pack_rows(cache_ptr, Table, stage_ptr, None, end, rank, 0,
                    COLUMNS, CACHE_PAGES, PAGE, WORLD, WORDS, BLOCK)
     if tl.program_id(0) == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
 def _unpack(Addresses, End, Ready, Output, Signal,
-            WORLD: tl.constexpr, MAXIMUM: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, Rank=None):
+            WORLD: tl.constexpr, MAXIMUM: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    # Standalone gathers have no local owner. Prepared transfers guard both halves.
-    valid_rank = True
-    if Rank is not None:
-        rank = tl.load(Rank).to(tl.int64)
-        valid_rank = (rank >= 0) & (rank < WORLD)
-    if tl.load(Ready) == 0 and valid_rank:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    if tl.load(Ready) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
         _read_peers(Addresses, output_ptr, end, tl.program_id(0).to(tl.int64),
                     tl.num_programs(0).to(tl.int64), WORLD, WORDS, BLOCK)
     if tl.program_id(0) == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
@@ -122,11 +108,10 @@ def _push_or_pack(cache_ptr, Table, stage_ptr, Addresses, output_ptr, end, rank,
                   WORLD: tl.constexpr, FAST_LIMIT: tl.constexpr, SLOT_ROWS: tl.constexpr,
                   WORDS: tl.constexpr, BLOCK: tl.constexpr):
     if end <= FAST_LIMIT:
-        if (peer >= 0) & (peer < WORLD):
-            dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32))
-            slot_off = rank * tl.cast(SLOT_ROWS, tl.int64) * tl.cast(WORDS, tl.int64)
-            _pack_rows(cache_ptr, Table, dst_base + slot_off, output_ptr, end, rank, target_idx,
-                       COLUMNS, CACHE_PAGES, PAGE, WORLD, WORDS, BLOCK)
+        dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32))
+        slot_off = rank * SLOT_ROWS * WORDS
+        _pack_rows(cache_ptr, Table, dst_base + slot_off, output_ptr, end, rank, target_idx,
+                   COLUMNS, CACHE_PAGES, PAGE, WORLD, WORDS, BLOCK)
     elif target_idx == 0:
         _pack_rows(cache_ptr, Table, stage_ptr, None, end, rank, 0,
                    COLUMNS, CACHE_PAGES, PAGE, WORLD, WORDS, BLOCK)
@@ -141,16 +126,15 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
     cache_ptr = Cache.to(tl.pointer_type(tl.int32))
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Completed) == 0 and valid_rank:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    target_idx = tl.program_id(1)
+    if tl.load(Completed) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
+        rank = tl.load(Rank).to(tl.int64)
         peer = rank ^ (target_idx + 1)
         _push_or_pack(cache_ptr, Table, stage_ptr, Addresses, output_ptr, end, rank, target_idx, peer,
                       COLUMNS, CACHE_PAGES, PAGE, WORLD, FAST_LIMIT, SLOT_ROWS, WORDS, BLOCK)
     if tl.program_id(0) == 0 and target_idx == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
@@ -159,21 +143,20 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                           SLOT_ROWS: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and valid_rank:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
+        rank = tl.load(Rank).to(tl.int64)
         if end <= FAST_LIMIT:
             owner = rank ^ (target_idx + 1)
             _unpack_slot(stage_ptr, output_ptr, end, owner, WORLD, SLOT_ROWS, WORDS, BLOCK)
         else:
             blocks = tl.num_programs(0).to(tl.int64)
-            gid = tl.program_id(0).to(tl.int64) + target_idx * blocks
-            stride = blocks * (tl.cast(WORLD, tl.int64) - 1)
+            gid = tl.program_id(0).to(tl.int64) + target_idx.to(tl.int64) * blocks
+            stride = blocks * (WORLD - 1)
             _read_peers(Addresses, output_ptr, end, gid, stride, WORLD, WORDS, BLOCK)
     if tl.program_id(0) == 0 and target_idx == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
@@ -188,18 +171,17 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
     cache_ptr = Cache.to(tl.pointer_type(tl.int32))
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
+    target_idx = tl.program_id(1)
     cross_targets: tl.constexpr = ISLANDS - 1
-    if tl.load(Completed) == 0 and valid_rank:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    if tl.load(Completed) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
+        rank = tl.load(Rank).to(tl.int64)
         d = tl.where(target_idx < cross_targets, (target_idx + 1) * 4, target_idx - cross_targets + 1)
         peer = rank ^ d
         _push_or_pack(cache_ptr, Table, stage_ptr, Addresses, output_ptr, end, rank, target_idx, peer,
                       COLUMNS, CACHE_PAGES, PAGE, WORLD, FAST_LIMIT, SLOT_ROWS, WORDS, BLOCK)
     if tl.program_id(0) == 0 and target_idx == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
@@ -212,43 +194,38 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
     tl.static_assert(ISLANDS == WORLD // 4)
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and valid_rank and target_idx < 3:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
-        blocks = tl.num_programs(0).to(tl.int64)
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
+        rank = tl.load(Rank).to(tl.int64)
         if end <= FAST_LIMIT:
-            world = tl.cast(WORLD, tl.int64)
-            width = tl.cast(WORDS, tl.int64)
-            words = tl.arange(0, BLOCK).to(tl.int64)
+            words = tl.arange(0, BLOCK)
             local_peer = rank ^ (target_idx + 1)
-            if (local_peer >= 0) & (local_peer < world):
-                dst_base = tl.load(Addresses + local_peer).to(tl.pointer_type(tl.int32))
-                # XOR changes only the island bits and visits every other island once.
-                for c in tl.static_range(1, ISLANDS):
-                    twin = rank ^ (c * 4)
-                    if (twin >= 0) & (twin < world):
-                        twin_end = tl.maximum(end - twin + world - 1, 0) // world
-                        twin_off = twin * tl.cast(SLOT_ROWS, tl.int64) * width
-                        first = tl.program_id(0).to(tl.int64) * 4
-                        while first < twin_end:
-                            row = first + tl.arange(0, 4).to(tl.int64)
-                            mask = (row[:, None] < twin_end) & (words[None, :] < width)
-                            offsets = twin_off + row[:, None] * width + words[None, :]
-                            # Keep each twin slot cached for reuse by the three intra-switch programs.
-                            data = tl.load(stage_ptr + offsets, mask=mask, other=0)
-                            tl.store(dst_base + offsets, data, mask=mask)
-                            if target_idx == 0:
-                                grow = row * world + twin
-                                tl.store(output_ptr + grow[:, None] * width + words[None, :], data, mask=mask)
-                            first += blocks * 4
-                _unpack_slot(stage_ptr, output_ptr, end, local_peer, WORLD, SLOT_ROWS, WORDS, BLOCK)
+            dst_base = tl.load(Addresses + local_peer).to(tl.pointer_type(tl.int32))
+            # XOR changes only the island bits and visits every other island once.
+            for c in tl.static_range(1, ISLANDS):
+                twin = rank ^ (c * 4)
+                twin_end = tl.maximum(end - twin + WORLD - 1, 0) // WORLD
+                twin_off = twin * SLOT_ROWS * WORDS
+                first = tl.program_id(0).to(tl.int64) * 4
+                while first < twin_end:
+                    row = (first + tl.arange(0, 4)).to(tl.int64)
+                    mask = (row[:, None] < twin_end) & (words[None, :] < WORDS)
+                    offsets = twin_off + row[:, None] * WORDS + words[None, :]
+                    # Keep each twin slot cached for reuse by the three intra-switch programs.
+                    data = tl.load(stage_ptr + offsets, mask=mask, other=0)
+                    tl.store(dst_base + offsets, data, mask=mask)
+                    if target_idx == 0:
+                        grow = row * WORLD + twin
+                        tl.store(output_ptr + grow[:, None] * WORDS + words[None, :], data, mask=mask)
+                    first += tl.num_programs(0) * 4
+            _unpack_slot(stage_ptr, output_ptr, end, local_peer, WORLD, SLOT_ROWS, WORDS, BLOCK)
         else:
-            gid = tl.program_id(0).to(tl.int64) + target_idx * blocks
+            blocks = tl.num_programs(0).to(tl.int64)
+            gid = tl.program_id(0).to(tl.int64) + target_idx.to(tl.int64) * blocks
             _read_peers(Addresses, output_ptr, end, gid, blocks * 3, WORLD, WORDS, BLOCK)
     if tl.program_id(0) == 0 and target_idx == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
@@ -261,17 +238,16 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
     tl.static_assert(ISLANDS == WORLD // 4)
     stage_ptr = Stage.to(tl.pointer_type(tl.int32))
     output_ptr = Output.to(tl.pointer_type(tl.int32))
-    rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and valid_rank and target_idx < 3:
-        end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), MAXIMUM)
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0:
+        end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
         if end <= FAST_LIMIT:
+            rank = tl.load(Rank).to(tl.int64)
             for c in tl.static_range(1, ISLANDS):
                 owner = rank ^ (c * 4) ^ (target_idx + 1)
                 _unpack_slot(stage_ptr, output_ptr, end, owner, WORLD, SLOT_ROWS, WORDS, BLOCK)
     if tl.program_id(0) == 0 and target_idx == 0:
-        tl.store(Signal + tl.arange(0, 8).to(tl.int64), 0)
+        tl.store(Signal + tl.arange(0, 8), 0)
 
 
 def _unwrap_tensor(value):
@@ -480,7 +456,7 @@ class PreparedInterleavedHistory:
         self.publish(self.packed)
         torch.library.wrap_triton(_unpack)[(min(1024, triton.cdiv(self.maximum, 8)),)](
             self.addresses, end, self.ready, output, self.copied,
-            Rank=self.rank, WORLD=self.world, MAXIMUM=self.maximum, WORDS=words,
+            WORLD=self.world, MAXIMUM=self.maximum, WORDS=words,
             BLOCK=block, num_warps=4)
         self.consume(self.copied)
         return output

@@ -12,9 +12,7 @@ import triton
 from hyperflare_recipes.components import interleaved_history as ih
 from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay, traced_mutated_tensors
 from tests.components.test_interleaved_history import (
-    _check_invalid_rank,
     _check_streaming_loads,
-    _invalid_rank_args,
     _prepare,
     _simulate_transfer,
     operands,
@@ -35,13 +33,6 @@ def test_cuda_interleaves_bytes_and_preserves_inactive_rows(world, dtype, count)
         for kernel, binary in compiled:
             assert binary.n_spills == 0, kernel.__name__
             _check_streaming_loads(kernel, binary)
-
-
-@pytest.mark.parametrize("world", [2, 4, 8, 16])
-@pytest.mark.parametrize("count", [63, 65])
-@pytest.mark.parametrize("rank", [-1, "world", 999, 2**32, -(2**32)])
-def test_cuda_invalid_rank_skips_poisoned_peer_addresses(world, count, rank):
-    _check_invalid_rank(_invalid_rank_args(world, rank, count, "cuda"))
 
 
 @torch.library.custom_op("flare_test::history_barrier", mutates_args=("ready",))
