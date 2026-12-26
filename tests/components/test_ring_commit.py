@@ -128,53 +128,50 @@ def test_sm120_evicts_staged_loads_and_backing_stores_first(record, block, use_u
         pytest.skip("PTX compilation requires the Triton JIT")
     signature = dict(Staged="*u8", Backing="*u8", Offsets="*i64", Rows="*i64", Starts="*i64", Lengths="*i32")
     constants = dict(ROW_STRIDE=256 * record, STAGED_STRIDE=136 * record, REGION_STRIDE=4 * 136 * record,
-                     ROWS_STRIDE=2, STARTS_STRIDE=3, LENGTHS_STRIDE=2, MAX_ROWS=7, TOKEN_CAPACITY=8, WINDOW=128,
+                     ROWS_STRIDE=2, STARTS_STRIDE=3, LENGTHS_STRIDE=2, WINDOW=128,
                      RECORD=record, BLOCK=block, USE_U64=use_u64)
     compiled = triton.compile(ASTSource(fn=ring_commit._commit, signature=signature, constexprs=constants),
                               target=GPUTarget("cuda", 120, 32), options={"num_warps": 4})
     instructions = compiled.asm["ptx"].splitlines()
+    expected_width = ".b64" if use_u64 else ".b8"
     for opcode in ("ld.global", "st.global"):
-        for width in ((".b64", ".b8") if use_u64 else (".b8",)):
-            assert any(opcode in line and width in line and "evict_first" in line for line in instructions), (opcode, width)
+        assert any(opcode in line and expected_width in line and "evict_first" in line for line in instructions), (
+            opcode, expected_width)
+        if use_u64:
+            assert not any(opcode in line and ".b8" in line for line in instructions), opcode
 
 
 @pytest.mark.parametrize("record,staging_origin,backing_origin,copy_bytes", [
-    pytest.param(24, 8, 8, 8, id="aligned"),
-    pytest.param(24, 1, 8, 1, id="unaligned-staging"),
-    pytest.param(24, 8, 1, 1, id="unaligned-backing"),
+    pytest.param(24, 8, 8, 8, id="aligned-u64"),
+    pytest.param(24, 1, 8, 1, id="host-unaligned-staging"),
+    pytest.param(24, 8, 1, 1, id="host-unaligned-backing"),
     pytest.param(13, 8, 8, 1, id="odd-record"),
 ])
 @pytest.mark.parametrize("requests,count_dtype", [
-    pytest.param([(2, 2, 2), (1, 2**32 + 1, 5), (3, 4, 0)], torch.int32, id="wrap-and-retain-suffix"),
-    pytest.param([(5, 0, 1), (10, 1, 2), (0, 2, 3), (-1, 0, 4)], torch.int64, id="invalid-rows"),
-    pytest.param([(1, -1, 1), (2, -4, 3)], torch.int32, id="negative-starts"),
-    pytest.param([(1, 0, -1), (2, 1, -(2**63))], torch.int64, id="negative-counts"),
-    pytest.param([(1, 1, 105), (2, 2**63 - 1, 3), (3, 0, 2**32 + 1), (4, 2, 2**63 - 1)],
-                 torch.int64, id="clamp-and-int64"),
+    pytest.param([(2, 2, 2), (1, 2**32 + 1, 5), (3, 4, 0), (0, 2, 3)], torch.int32, id="wrap-and-retain-suffix"),
+    pytest.param([(4, 0, 5), (1, 7, 1), (0, 0, 4), (2, 11, 3)], torch.int64, id="int64-counts"),
 ])
 def test_interpreted_request_major_commit_matches_sequential_writes(
         monkeypatch, record, staging_origin, backing_origin, copy_bytes, requests, count_dtype):
     window, capacity, max_rows = 3, 5, 5
     batch = len(requests)
     offsets = (7 * record, 2 * record)
-    # Surround the logical rows and request slices with addressable sentinels.
-    storage = torch.full((max_rows + 7, 12 * record + 16), 0xA5, dtype=torch.uint8)
+    storage = torch.full((max_rows + 2, 12 * record + 16), 0xA5, dtype=torch.uint8)
     backing = storage[1:1 + max_rows, backing_origin:backing_origin + 12 * record]
     width = (window + capacity) * record
-    workspace = torch.full((batch + 1, len(offsets), width + 104 * record), 0xCC, dtype=torch.uint8)
+    workspace = torch.full((batch + 1, len(offsets), width + 16), 0xCC, dtype=torch.uint8)
     staging = workspace[:batch, :, staging_origin:staging_origin + width].transpose(0, 1)
     staging.copy_(torch.arange(staging.numel()).remainder(251).byte().view_as(staging))
     expected = storage.clone()
     for request, (row, start, count) in enumerate(requests):
-        if not 0 < row < max_rows or start < 0:
+        if row <= 0:
             continue
         for region, offset in enumerate(offsets):
-            for token in range(min(count, capacity)):
+            for token in range(max(0, count - window), count):
                 src = (window + token) * record
                 dst = backing_origin + offset + (start + token) % window * record
                 expected[row + 1, dst:dst + record] = staging[region, request, src:src + record]
 
-    # CPU word accesses can succeed even when a CUDA word access would be misaligned.
     store = interpreter_builder.create_masked_store
 
     def check_store(ptrs, value, *args):
@@ -185,6 +182,7 @@ def test_interpreted_request_major_commit_matches_sequential_writes(
         operation = _prepare(record=record, offsets=offsets, shape=backing.shape, strides=backing.stride(),
                              batch=batch).functional()
     operation.backing, operation.offsets = backing, torch.tensor(offsets)
+    assert operation._use_u64(staging) is (copy_bytes == 8)
     monkeypatch.setattr(ring_commit, "_commit", InterpretedFunction(ring_commit._commit.fn))
     monkeypatch.setattr(interpreter_builder, "create_masked_store", check_store)
     rows, starts, counts = torch.tensor(requests, dtype=torch.int64).unbind(1)

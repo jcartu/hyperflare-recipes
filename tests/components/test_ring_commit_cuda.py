@@ -184,29 +184,27 @@ def test_b12x_cache_writers_feed_batched_commits_before_staging_reuse():
 
 
 @pytest.mark.parametrize("record,first_offset,staging_origin,padding", [
-    pytest.param(528, 256, 8, 0, id="aligned"),
+    pytest.param(528, 256, 8, 0, id="aligned-u64"),
     pytest.param(524, 256, 8, 0, id="byte-record"),
-    pytest.param(528, 260, 8, 0, id="byte-offset"),
-    pytest.param(528, 256, 1, 0, id="byte-staging-origin"),
-    pytest.param(528, 256, 8, 1, id="byte-staging-stride"),
+    pytest.param(528, 260, 8, 0, id="host-byte-offset"),
+    pytest.param(528, 256, 1, 0, id="host-byte-staging-origin"),
+    pytest.param(528, 256, 8, 1, id="host-byte-staging-stride"),
 ])
 @torch.no_grad()
-def test_compiled_ring_bounds_and_sliced_staging_replay(record, first_offset, staging_origin, padding):
+def test_compiled_ring_sliced_staging_replay(record, first_offset, staging_origin, padding):
     device = torch.device("cuda:0")
     window, capacity, max_rows = 3, 5, 5
     offsets = (first_offset, first_offset + 2048)
-    requests = [(0, 1, 1), (-1, 0, 1), (max_rows, 1, 2), (max_rows + 5, 0, 1),
-                (1, -1, 1), (2, 0, -1), (3, 2, capacity + 100), (4, 2**63 - 1, 2)]
+    requests = [(0, 1, 3), (1, 4, 0), (2, 2, 2), (3, 1, capacity), (4, 2**32 + 1, 4)]
     batch = len(requests)
     metadata = torch.zeros((batch, 3), dtype=torch.int64, device=device)
     rows, starts, counts = metadata.unbind(1)
-    # Guard rows make invalid destinations observable without faulting the CUDA context.
-    storage = torch.full((max_rows + 7, 4096), 0xA5, dtype=torch.uint8, device=device)
+    storage = torch.full((max_rows + 2, 4096), 0xA5, dtype=torch.uint8, device=device)
     backing = storage[1:1 + max_rows, 8:-5]
     operation = PreparedRingCommit(backing, offsets, rows, starts, token_capacity=capacity,
                                    window_tokens=window, record_bytes=record).functional()
     width = operation.staging_shape[2]
-    workspace = torch.full((len(offsets), batch + 1, width + 100 * record + 16 + padding),
+    workspace = torch.full((len(offsets), batch + 1, width + 16 + padding),
                            0xCC, dtype=torch.uint8, device=device)
     staging = workspace[:, :batch, staging_origin:staging_origin + width]
     source = torch.arange(staging.numel()).remainder(251).byte().view(len(offsets), batch, window + capacity, record)
@@ -227,10 +225,10 @@ def test_compiled_ring_bounds_and_sliced_staging_replay(record, first_offset, st
             staging.copy_(source.flatten(2))
             expected = torch.full(storage.shape, 0xA5, dtype=torch.uint8)
             for request, (row, start, count) in enumerate(batch_requests):
-                if not 0 < row < max_rows or start < 0:
+                if row <= 0:
                     continue
                 for region, offset in enumerate(offsets):
-                    for token in range(max(0, min(count, capacity) - window), min(count, capacity)):
+                    for token in range(max(0, count - window), count):
                         dst = 8 + offset + (start + token) % window * record
                         expected[row + 1, dst:dst + record] = source[region, request, window + token]
             torch.cuda.synchronize()

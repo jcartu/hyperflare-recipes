@@ -13,6 +13,8 @@ import triton.language as tl
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+_MAX_TRITON_BLOCK = 1_048_576
+
 
 def _launch_device_context(tensor: torch.Tensor):
     device = tensor.device
@@ -25,42 +27,40 @@ def _launch_device_context(tensor: torch.Tensor):
     return torch.cuda.device(device)
 
 
+def _is_8byte_aligned_base(tensor: torch.Tensor) -> bool:
+    if torch.compiler.is_dynamo_compiling():
+        return True
+    if tensor.storage_offset() % 8 != 0:
+        return False
+    if detect_fake_mode(tensor) is None:
+        return tensor.data_ptr() % 8 == 0
+    return True
+
+
 @triton.jit
 def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.constexpr,
             STAGED_STRIDE: tl.constexpr, REGION_STRIDE: tl.constexpr,
             ROWS_STRIDE: tl.constexpr, STARTS_STRIDE: tl.constexpr, LENGTHS_STRIDE: tl.constexpr,
-            MAX_ROWS: tl.constexpr, TOKEN_CAPACITY: tl.constexpr, WINDOW: tl.constexpr,
-            RECORD: tl.constexpr, BLOCK: tl.constexpr, USE_U64: tl.constexpr):
+            WINDOW: tl.constexpr, RECORD: tl.constexpr, BLOCK: tl.constexpr, USE_U64: tl.constexpr):
     item = tl.program_id(0).to(tl.int64)
     request = tl.program_id(1).to(tl.int64)
     region = tl.program_id(2).to(tl.int64)
     length = tl.load(Lengths + request * LENGTHS_STRIDE).to(tl.int64)
     start = tl.load(Starts + request * STARTS_STRIDE).to(tl.int64)
     row = tl.load(Rows + request * ROWS_STRIDE).to(tl.int64)
-    clamped_length = tl.minimum(tl.maximum(length, 0), TOKEN_CAPACITY)
-    token = tl.maximum(0, clamped_length - WINDOW) + item
-    live_row = (token < clamped_length) & (row > 0) & (row < MAX_ROWS) & (start >= 0)
-    if not live_row:
+    token = tl.maximum(0, length - WINDOW) + item
+    if not ((token < length) & (row > 0)):
         return
 
     offset = tl.load(Offsets + region).to(tl.int64)
-    # Reduce before adding the token so even the largest int64 start wraps safely.
-    slot = (start % WINDOW + token) % WINDOW
+    slot = (start + token) % WINDOW
     source = Staged + (region * REGION_STRIDE + request * STAGED_STRIDE + (WINDOW + token) * RECORD)
     destination = Backing + (row * ROW_STRIDE + offset + slot * RECORD)
     lane = tl.arange(0, BLOCK)
     if USE_U64:
-        aligned = ((source.to(tl.uint64) | destination.to(tl.uint64)) & 7) == 0
-        if aligned:
-            mask = lane < (RECORD // 8)
-            value = tl.load(source.to(tl.pointer_type(tl.int64)) + lane, mask, other=0, eviction_policy="evict_first")
-            tl.store(destination.to(tl.pointer_type(tl.int64)) + lane, value, mask, eviction_policy="evict_first")
-        else:
-            for chunk in range((RECORD + BLOCK - 1) // BLOCK):
-                byte_lane = chunk * BLOCK + lane
-                mask = byte_lane < RECORD
-                value = tl.load(source + byte_lane, mask, other=0, eviction_policy="evict_first")
-                tl.store(destination + byte_lane, value, mask, eviction_policy="evict_first")
+        mask = lane < (RECORD // 8)
+        value = tl.load(source.to(tl.pointer_type(tl.int64)) + lane, mask, other=0, eviction_policy="evict_first")
+        tl.store(destination.to(tl.pointer_type(tl.int64)) + lane, value, mask, eviction_policy="evict_first")
     else:
         mask = lane < RECORD
         value = tl.load(source + lane, mask, other=0, eviction_policy="evict_first")
@@ -70,11 +70,12 @@ def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.cons
 class PreparedRingCommit:
     """Commit per-region staging produced inside a speculative forward.
 
-    Admission assigns distinct live rows with 0 < row < backing.shape[0].
-    Row zero, out-of-range rows and negative start positions leave state
-    untouched. Each accepted prefix is bounded by token_capacity, and only
-    its last window_tokens records reach the ring. The kernel receives the
-    complete uint8 backing tensor directly so compiled forwards mutate it
+    Admission validates distinct positive destination rows in
+    ``1 <= row < backing.shape[0]``, non-negative start positions, and accepted
+    counts in ``0 <= count <= token_capacity``. Row zero and unaccepted ring
+    records are preserved; when an accepted prefix exceeds ``window_tokens``,
+    only its last ``window_tokens`` records are written. The kernel receives the
+    complete ``uint8`` backing tensor directly so compiled forwards mutate it
     in place.
     """
 
@@ -93,13 +94,19 @@ class PreparedRingCommit:
                                for offset in offsets)
                 or any(first + size > second for first, second in zip(sorted(offsets), sorted(offsets)[1:]))):
             raise ValueError("ring regions must be distinct non-overlapping fields within each backing row")
-        use_u64 = record_bytes % 8 == 0
-        lanes = record_bytes // 8 if use_u64 else record_bytes
-        block = max(16, triton.next_power_of_2(lanes))
+        offsets_u64_aligned = record_bytes % 8 == 0 and all(offset % 8 == 0 for offset in offsets)
+        u64_block = max(16, triton.next_power_of_2(record_bytes // 8)) if record_bytes % 8 == 0 else None
+        byte_block = max(16, triton.next_power_of_2(record_bytes))
+        backing_u64_aligned = (
+            offsets_u64_aligned
+            and _is_8byte_aligned_base(backing)
+            and backing.stride(0) % 8 == 0
+        )
         grid = (min(token_capacity, window_tokens), rows.numel(), len(offsets))
         if grid[1] > 65535 or grid[2] > 65535 or grid[0] * grid[1] * grid[2] >= 2**31:
             raise ValueError("ring commit exceeds Triton launch grid limits")
-        if block > 1_048_576:
+        initial_block = u64_block if backing_u64_aligned else byte_block
+        if initial_block > _MAX_TRITON_BLOCK:
             raise ValueError("ring commit record exceeds Triton block size limit")
         self.backing, self.rows, self.starts = backing, rows, starts
         self.offsets = persistent_copy(torch.tensor(offsets, dtype=torch.int64, device=backing.device))
@@ -113,13 +120,25 @@ class PreparedRingCommit:
         self.staging.zero_()
         self.token_capacity = token_capacity
         self.window_tokens, self.record_bytes = window_tokens, record_bytes
-        self._use_u64 = use_u64
-        self._block = block
+        self._backing_u64_aligned = backing_u64_aligned
+        self._u64_block = u64_block
+        self._byte_block = byte_block
         self.grid = grid
 
     def functional(self):
         self.staging = self.rows = self.starts = None
         return self
+
+    def _use_u64(self, staging: torch.Tensor) -> bool:
+        backing = self.backing
+        return (
+            self._backing_u64_aligned
+            and _is_8byte_aligned_base(backing)
+            and backing.stride(0) % 8 == 0
+            and _is_8byte_aligned_base(staging)
+            and (self.staging_shape[0] <= 1 or staging.stride(0) % 8 == 0)
+            and (self.staging_shape[1] <= 1 or staging.stride(1) % 8 == 0)
+        )
 
     def __call__(self, counts, *, staging, rows, starts):
         backing = self.backing
@@ -132,11 +151,14 @@ class PreparedRingCommit:
         if (staging.shape != self.staging_shape or staging.dtype != torch.uint8 or staging.device != backing.device
                 or staging.stride(2) != 1 or staging.stride(1) < 0 or staging.stride(0) < 0):
             raise ValueError("ring commit staging requires contiguous record bytes of the prepared shape on the backing device")
+        use_u64 = self._use_u64(staging)
+        block = self._u64_block if use_u64 else self._byte_block
+        if block > _MAX_TRITON_BLOCK:
+            raise ValueError("ring commit record exceeds Triton block size limit")
 
         with _launch_device_context(self.backing):
             torch.library.wrap_triton(_commit)[self.grid](
                 staging, self.backing, self.offsets, rows, starts, counts,
                 self.backing.stride(0), staging.stride(1), staging.stride(0),
                 rows.stride(0), starts.stride(0), counts.stride(0),
-                self.backing.shape[0], self.token_capacity, self.window_tokens, self.record_bytes,
-                self._block, self._use_u64, num_warps=4)
+                self.window_tokens, self.record_bytes, block, use_u64, num_warps=4)
