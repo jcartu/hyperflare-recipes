@@ -71,39 +71,34 @@ def _loop_gate_beta_kernel(
 ):
     """Fuse weightless RMSNorm, scalar gate projection, and sigmoid into one pass per token."""
     row = tl.program_id(0).to(tl.int64)
-    stride_in64 = stride_in_row.to(tl.int64)
-    stride_out64 = stride_out_row.to(tl.int64)
-    hidden64 = hidden_size.to(tl.int64)
-    block_d64 = tl.full((), BLOCK_D, tl.int64)
-    num_tiles = ((hidden64 + block_d64 - 1) // block_d64).to(tl.int32)
-    row_off = row * stride_in64
-    cols64 = tl.arange(0, BLOCK_D).to(tl.int64)
+    row_base = cycle_input_ptr + row * stride_in_row
+    cols = tl.arange(0, BLOCK_D)
 
     acc_sq = tl.zeros((BLOCK_D,), dtype=tl.float32)
     acc_xw = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    for tile_idx in tl.range(0, num_tiles):
-        offs64 = tile_idx.to(tl.int64) * block_d64 + cols64
-        mask = offs64 < hidden64
+    for d in range(0, hidden_size, BLOCK_D):
+        offs = d + cols
+        mask = offs < hidden_size
         x = tl.load(
-            cycle_input_ptr + (row_off + offs64),
+            row_base + offs,
             mask=mask,
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        w = tl.load(weight_ptr + offs64, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         acc_sq += x * x
         acc_xw += x * w
 
     sum_sq = tl.sum(acc_sq, axis=0)
     sum_xw = tl.sum(acc_xw, axis=0)
-    rstd = tl.rsqrt(sum_sq / hidden64.to(tl.float32) + eps)
+    rstd = tl.rsqrt(sum_sq / hidden_size + eps)
     dot = sum_xw * rstd
     # Guard NaN dot products from poisoned inactive rows so beta stays finite.
     safe_dot = tl.where(dot == dot, dot, 0.0)
     bias = tl.load(bias_ptr).to(tl.float32)
     beta = tl.sigmoid(safe_dot + bias)
     tl.store(
-        out_beta_ptr + (row * stride_out64),
+        out_beta_ptr + row * stride_out_row,
         beta.to(out_beta_ptr.dtype.element_ty),
     )
 
@@ -133,44 +128,28 @@ def _loop_damp_residual_kernel(
     """Blend cycle_input + beta * (cycle_output - cycle_input) in FP32 and store BF16."""
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)
-    block_d64 = tl.full((), BLOCK_D, tl.int64)
-    hidden64 = hidden_size.to(tl.int64)
-    cols64 = tile * block_d64 + tl.arange(0, BLOCK_D).to(tl.int64)
-    mask = cols64 < hidden64
-
-    in_off = row * stride_in_row.to(tl.int64) + cols64
-    out_in_off = row * stride_out_in_row.to(tl.int64) + cols64
-    dst_off = row * stride_dst_row.to(tl.int64) + cols64
+    cols = tile * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = cols < hidden_size
 
     x_in = tl.load(
-        cycle_input_ptr + in_off,
+        cycle_input_ptr + row * stride_in_row + cols,
         mask=mask,
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
     x_out = tl.load(
-        cycle_output_ptr + out_in_off,
+        cycle_output_ptr + row * stride_out_in_row + cols,
         mask=mask,
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
-    beta = tl.load(beta_ptr + (row * stride_beta_row.to(tl.int64))).to(tl.float32)
+    beta = tl.load(beta_ptr + row * stride_beta_row).to(tl.float32)
 
-    diff = x_out - x_in
-    blended = x_in + beta * diff
-    # Fall back to a convex combination if opposite-sign finite BF16 inputs overflow x_out - x_in in FP32.
-    finite_inputs = (
-        (x_in == x_in)
-        & (x_out == x_out)
-        & (tl.abs(x_in) < float("inf"))
-        & (tl.abs(x_out) < float("inf"))
-    )
-    diff_overflow = finite_inputs & (tl.abs(diff) == float("inf"))
-    blended = tl.where(diff_overflow, (1.0 - beta) * x_in + beta * x_out, blended)
+    blended = x_in + beta * (x_out - x_in)
     # Endpoints avoid 0 * inf or inf - inf NaNs when beta is exactly 0 or 1.
     blended = tl.where(beta == 0.0, x_in, tl.where(beta == 1.0, x_out, blended))
     tl.store(
-        out_ptr + dst_off,
+        out_ptr + row * stride_dst_row + cols,
         blended.to(tl.bfloat16),
         mask=mask,
     )

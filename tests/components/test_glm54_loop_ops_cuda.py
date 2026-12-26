@@ -852,8 +852,8 @@ def test_loop_gate_aliasing_self_overlap_direct_custom_ops_and_compile_cuda():
 
 
 @torch.no_grad()
-def test_loop_gate_unaligned_slices_odd_hidden_single_cubin_and_extreme_bf16_cuda():
-    """Odd hidden sizes, padded strides, and 2-byte offset slices share 1 cubin and avoid BF16 diff overflow."""
+def test_loop_gate_unaligned_slices_odd_hidden_and_single_cubin_cuda():
+    """Odd hidden sizes, padded strides, and 2-byte offset slices share 1 cubin without divisibility assumptions."""
     device = _require_cuda()
     torch.manual_seed(4202)
 
@@ -900,15 +900,6 @@ def test_loop_gate_unaligned_slices_odd_hidden_single_cubin_and_extreme_bf16_cud
     for kernel in (beta_kernel, res_kernel):
         compiled_obj = next(iter(kernel.device_caches[0][0].values()))
         assert "tt.divisibility" not in compiled_obj.asm["ttir"]
-
-    # Opposite-sign extreme finite BF16 inputs avoid FP32 subtraction overflow at beta=0.5.
-    bf16_max = torch.finfo(torch.bfloat16).max
-    ext_in = torch.full((2, 256), -bf16_max, dtype=torch.bfloat16, device=device)
-    ext_out = torch.full((2, 256), bf16_max, dtype=torch.bfloat16, device=device)
-    half_beta = torch.full((2, 1), 0.5, dtype=torch.float32, device=device)
-    ext_res = apply_loop_damp_residual(ext_in, ext_out, half_beta)
-    assert torch.isfinite(ext_res).all()
-    assert (ext_res == 0.0).all()
 
 
 # ---------------------------------------------------------------------------

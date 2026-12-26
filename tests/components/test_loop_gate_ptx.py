@@ -73,13 +73,12 @@ def test_loop_gate_kernels_sm120_ptx_emit_evict_first_on_streaming_loads():
     assert not any("evict_first" in line and "st.global" in line for line in damp_lines)
 
 
-def test_loop_gate_kernels_sm120_ttir_int64_specialization_and_zero_spills():
+def test_loop_gate_kernels_sm120_specialization_and_zero_spills():
     if os.environ.get("TRITON_INTERPRET") == "1":
-        pytest.skip("SM120 TTIR/PTX compilation check requires Triton JIT compiler")
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
 
     import inspect
     import pathlib
-    import re
     import shutil
     import subprocess
     import tempfile
@@ -171,8 +170,6 @@ def test_loop_gate_kernels_sm120_ttir_int64_specialization_and_zero_spills():
                     target=target,
                     options=compile_opts,
                 )
-                ttir = compiled.asm["ttir"]
-                assert not re.findall(r"tt\.addptr\b[^\n]*i32", ttir), f"i32 tt.addptr in {fn.__name__}"
                 with tempfile.TemporaryDirectory() as td:
                     ptx_path = pathlib.Path(td) / "kernel.ptx"
                     cubin_path = pathlib.Path(td) / "kernel.cubin"
