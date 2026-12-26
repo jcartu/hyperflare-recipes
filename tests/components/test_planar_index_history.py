@@ -254,6 +254,8 @@ def test_planar_history_rejects_short_or_strided_explicit_table():
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_escaped_fake_history_retains_device_and_mode_without_cuda_launch(device):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("FakeTensor wrap_triton execution requires Triton JIT mode")
     with FakeTensorMode() as mode, torch.device(device):
         values = operands()
     initialized = torch.cuda.is_initialized()
@@ -269,6 +271,8 @@ def test_escaped_fake_history_retains_device_and_mode_without_cuda_launch(device
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
 def test_traced_planar_history_passes_original_byte_buffers_to_triton(world):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("FakeTensor wrap_triton tracing requires Triton JIT mode")
     values = operands(world, world)
     graph = make_fx(lambda *args: _prepare(args)(), tracing_mode="fake")(*values).graph
     inputs = list(graph.find_nodes(op="placeholder"))
@@ -295,7 +299,7 @@ def _history_steps(values):
     pack = (cache, table, end, rank, ready, stage)
     if world == 2:
         yield pih._pack, (1,), (*pack, signal), {**common, **pages}
-        yield pih._unpack, (1,), (addresses, end, ready, output, signal), {**common, "Rank": rank}
+        yield pih._unpack, (1,), (addresses, end, ready, output, signal), common
         return
     common.update(FAST_LIMIT=stage.shape[0] * 64, SLOT_PAGES=stage.shape[0] // world)
     push = (*pack, addresses, output, signal)
@@ -308,51 +312,6 @@ def _history_steps(values):
         yield pih._twohop_hop1_or_pack, (1, world // 4 + 2), push, {**common, **pages}
         yield pih._twohop_hop2_or_unpack, (1, 3), unpack, common
         yield pih._twohop_unpack_tail, (1, 3), (stage, end, rank, ready, output, signal), common
-
-
-@contextlib.contextmanager
-def _only_control_accesses(end, rank, ready, signal):
-    """Check active interpreter addresses before forwarding to native memory operations."""
-    from triton.runtime.interpreter import interpreter_builder as builder
-
-    load, store = builder.create_masked_load, builder.create_masked_store
-    readable = {t.data_ptr() for t in (end, rank, ready)}
-    writable = set(range(signal.data_ptr(), signal.data_ptr() + signal.nbytes, signal.element_size()))
-
-    def checked_load(ptrs, mask, *args):
-        assert set(ptrs.data[mask.data].tolist()) <= readable
-        return load(ptrs, mask, *args)
-
-    def checked_store(ptrs, value, mask, *args):
-        assert set(ptrs.data[mask.data].tolist()) <= writable
-        return store(ptrs, value, mask, *args)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(builder, "create_masked_load", checked_load)
-        patch.setattr(builder, "create_masked_store", checked_store)
-        yield
-
-
-def check_invalid_ranks(world, device):
-    with torch.device(device):
-        values = operands(world, world)
-    cache, _, end, rank, stage, addresses, output, signals = values
-    ready, signal = signals[:2]
-    cache.fill_(42)
-    stage.fill_(201)
-    output.fill_(173)
-    addresses.fill_(-1)
-    guard = _only_control_accesses(end, rank, ready, signal) if device == "cpu" else contextlib.nullcontext()
-    with guard:
-        for invalid in (-1, world, 2**32):
-            rank.fill_(invalid)
-            for count in (world * 64, world * 64 + 1):
-                end.fill_(count)
-                for kernel, grid, args, options in _history_steps(values):
-                    signal.fill_(1)
-                    kernel[grid](*args, **options)
-                    assert (signal == 0).all(), (kernel.__name__, invalid, count)
-                    assert (stage == 201).all() and (output == 173).all(), (kernel.__name__, invalid, count)
 
 
 def _check_peer_bytes(world, count):
@@ -414,7 +373,7 @@ def _check_prepared_copies():
     assert torch.equal(output, cache[2:4])
 
 
-def test_interpreted_planar_history_rank_guards_and_peer_bytes():
+def test_interpreted_planar_history_peer_bytes():
     subprocess.run(
         [sys.executable, "-W", "error::RuntimeWarning", __file__], check=True, timeout=120,
         env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1",
@@ -439,13 +398,7 @@ def test_planar_unpack_kernels_sm120_ptx_emit_evict_first(pointer):
             values = operands(world, 1024 // world)
         for kernel, _, args, options in _history_steps(values):
             signature = {name: types[arg.dtype] for name, arg in zip(kernel.arg_names, args)}
-            constants = {}
-            for name in kernel.arg_names[len(args):]:
-                val = options[name]
-                if isinstance(val, torch.Tensor):
-                    signature[name] = types[val.dtype]
-                else:
-                    constants[name] = val
+            constants = {name: options[name] for name in kernel.arg_names[len(args):]}
             compiled = triton_compile(
                 ASTSource(fn=kernel, signature=signature, constexprs=constants),
                 target=target, options={"num_warps": 4},
@@ -778,7 +731,6 @@ def test_compiled_and_real_traced_overlap_rejection_preserves_disjoint_shared_ba
 if __name__ == "__main__":
     _check_prepared_copies()
     for world in (2, 4, 8, 16):
-        check_invalid_ranks(world, "cpu")
         _check_peer_bytes(world, 255 if world == 2 else 65)
     for world in (4, 8):
         _check_peer_bytes(world, world * 64 + 1)

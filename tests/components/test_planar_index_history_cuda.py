@@ -11,7 +11,6 @@ import torch
 from hyperflare_recipes.components import planar_index_history as pih
 from .test_planar_index_history import (
     _history_steps,
-    check_invalid_ranks,
     operands,
 )
 
@@ -19,11 +18,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an explicitly assigned CUDA device",
 )
-
-
-@pytest.mark.parametrize("world", [2, 4, 8, 16])
-def test_invalid_rank_skips_poisoned_peers_and_releases_signals(world):
-    check_invalid_ranks(world, "cuda")
 
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16])

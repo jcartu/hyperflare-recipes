@@ -29,14 +29,10 @@ def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
     cache_i32 = tl.cast(Cache, tl.pointer_type(tl.int32))
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
-    rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    if tl.load(Completed) == 0 and rank_valid:
-        local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
-        first = pid * 4
+    local_end = tl.maximum(end - tl.load(Rank) + WORLD - 1, 0) // WORLD
+    first = tl.program_id(0).to(tl.int64) * 4
+    if tl.load(Completed) == 0:
         while first < local_end:
             row = first + tl.arange(0, 4).to(tl.int64)
             live = row < local_end
@@ -50,24 +46,18 @@ def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
             tl.store(stage_i32 + destination[:, None] + (row % 64)[:, None] * 32 + word[None, :],
                      keys, live[:, None])
             tl.store(stage_i32 + destination + 2048 + row % 64, scales, live)
-            first += num_progs * 4
-    if pid == 0:
+            first += tl.num_programs(0) * 4
+    if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
 @triton.jit
-def _unpack(Addresses, End, Ready, Output, Signal, WORLD: tl.constexpr, MAXIMUM: tl.constexpr, Rank=None):
+def _unpack(Addresses, End, Ready, Output, Signal, WORLD: tl.constexpr, MAXIMUM: tl.constexpr):
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
-    first = pid * 8
-    ready = tl.load(Ready) == 0
-    if Rank is not None:
-        rank = tl.load(Rank).to(tl.int64)
-        ready = ready & (rank >= 0) & (rank < WORLD)
-    if ready:
+    first = tl.program_id(0).to(tl.int64) * 8
+    if tl.load(Ready) == 0:
         while first < end:
             token = first + tl.arange(0, 8).to(tl.int64)
             live = token < end
@@ -81,8 +71,8 @@ def _unpack(Addresses, End, Ready, Output, Signal, WORLD: tl.constexpr, MAXIMUM:
             tl.store(output_i32 + destination[:, None] + (token % 64)[:, None] * 32 + word[None, :],
                      keys, live[:, None])
             tl.store(output_i32 + destination + 2048 + token % 64, scales, live)
-            first += num_progs * 8
-    if pid == 0:
+            first += tl.num_programs(0) * 8
+    if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -94,18 +84,15 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Completed) == 0 and rank_valid:
-        local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
+    local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
+    target_idx = tl.program_id(1)
+    if tl.load(Completed) == 0:
         if end <= FAST_LIMIT:
             peer = rank ^ (target_idx + 1)
-            dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32)) + rank * (SLOT_PAGES * 2112)
-            first = pid * 8
+            dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32)) + rank * SLOT_PAGES * 2112
+            first = tl.program_id(0).to(tl.int64) * 8
             while first < local_end:
                 row = first + tl.arange(0, 8).to(tl.int64)
                 live = row < local_end
@@ -125,9 +112,9 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                     tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                              keys, live[:, None])
                     tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                first += num_progs * 8
+                first += tl.num_programs(0) * 8
         elif target_idx == 0:
-            first = pid * 4
+            first = tl.program_id(0).to(tl.int64) * 4
             while first < local_end:
                 row = first + tl.arange(0, 4).to(tl.int64)
                 live = row < local_end
@@ -141,8 +128,8 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                 tl.store(stage_i32 + destination[:, None] + (row % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(stage_i32 + destination + 2048 + row % 64, scales, live)
-                first += num_progs * 4
-    if pid == 0 and target_idx == 0:
+                first += tl.num_programs(0) * 4
+    if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -153,18 +140,15 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and rank_valid:
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0:
         if end <= FAST_LIMIT:
             owner = rank ^ (target_idx + 1)
             owner_end = tl.maximum(end - owner + WORLD - 1, 0) // WORLD
-            src_base = stage_i32 + owner * (SLOT_PAGES * 2112)
-            first = pid * 8
+            src_base = stage_i32 + owner * SLOT_PAGES * 2112
+            first = tl.program_id(0).to(tl.int64) * 8
             while first < owner_end:
                 row = first + tl.arange(0, 8).to(tl.int64)
                 live = row < owner_end
@@ -177,10 +161,10 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                first += num_progs * 8
+                first += tl.num_programs(0) * 8
         else:
-            gid = pid + target_idx * num_progs
-            stride = num_progs * (WORLD - 1)
+            gid = tl.program_id(0).to(tl.int64) + target_idx.to(tl.int64) * tl.num_programs(0).to(tl.int64)
+            stride = tl.num_programs(0).to(tl.int64) * (WORLD - 1)
             first = gid * 8
             while first < end:
                 token = first + tl.arange(0, 8).to(tl.int64)
@@ -196,7 +180,7 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                          keys, live[:, None])
                 tl.store(output_i32 + destination + 2048 + token % 64, scales, live)
                 first += stride * 8
-    if pid == 0 and target_idx == 0:
+    if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -210,21 +194,17 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
+    local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
+    target_idx = tl.program_id(1)
     cross_targets: tl.constexpr = ISLANDS - 1
-    if tl.load(Completed) == 0 and rank_valid:
-        local_end = tl.maximum(end - rank + WORLD - 1, 0) // WORLD
+    if tl.load(Completed) == 0:
         if end <= FAST_LIMIT:
-            # XOR changes either the island bits or the two local bits of the rank.
             d = tl.where(target_idx < cross_targets, (target_idx + 1) * 4, target_idx - cross_targets + 1)
             peer = rank ^ d
-            dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32)) + rank * (SLOT_PAGES * 2112)
-            first = pid * 8
+            dst_base = tl.load(Addresses + peer).to(tl.pointer_type(tl.int32)) + rank * SLOT_PAGES * 2112
+            first = tl.program_id(0).to(tl.int64) * 8
             while first < local_end:
                 row = first + tl.arange(0, 8).to(tl.int64)
                 live = row < local_end
@@ -244,9 +224,9 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                     tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                              keys, live[:, None])
                     tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                first += num_progs * 8
+                first += tl.num_programs(0) * 8
         elif target_idx == 0:
-            first = pid * 4
+            first = tl.program_id(0).to(tl.int64) * 4
             while first < local_end:
                 row = first + tl.arange(0, 4).to(tl.int64)
                 live = row < local_end
@@ -260,8 +240,8 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                 tl.store(stage_i32 + destination[:, None] + (row % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(stage_i32 + destination + 2048 + row % 64, scales, live)
-                first += num_progs * 4
-    if pid == 0 and target_idx == 0:
+                first += tl.num_programs(0) * 4
+    if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -273,13 +253,10 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and rank_valid:
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0:
         if end <= FAST_LIMIT:
             d_local = target_idx + 1
             local_peer = rank ^ d_local
@@ -287,9 +264,9 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
             for c in tl.static_range(1, ISLANDS):
                 twin = rank ^ (c * 4)
                 twin_end = tl.maximum(end - twin + WORLD - 1, 0) // WORLD
-                twin_base = stage_i32 + twin * (SLOT_PAGES * 2112)
-                dst_base = peer_addr + twin * (SLOT_PAGES * 2112)
-                first = pid * 8
+                twin_base = stage_i32 + twin * SLOT_PAGES * 2112
+                dst_base = peer_addr + twin * SLOT_PAGES * 2112
+                first = tl.program_id(0).to(tl.int64) * 8
                 while first < twin_end:
                     row = first + tl.arange(0, 8).to(tl.int64)
                     live = row < twin_end
@@ -306,10 +283,10 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                         tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                                  keys, live[:, None])
                         tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                    first += num_progs * 8
+                    first += tl.num_programs(0) * 8
             peer_end = tl.maximum(end - local_peer + WORLD - 1, 0) // WORLD
-            peer_base = stage_i32 + local_peer * (SLOT_PAGES * 2112)
-            first = pid * 8
+            peer_base = stage_i32 + local_peer * SLOT_PAGES * 2112
+            first = tl.program_id(0).to(tl.int64) * 8
             while first < peer_end:
                 row = first + tl.arange(0, 8).to(tl.int64)
                 live = row < peer_end
@@ -322,10 +299,10 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                first += num_progs * 8
+                first += tl.num_programs(0) * 8
         else:
-            gid = pid + target_idx * num_progs
-            stride = num_progs * 3
+            gid = tl.program_id(0).to(tl.int64) + target_idx.to(tl.int64) * tl.num_programs(0).to(tl.int64)
+            stride = tl.num_programs(0).to(tl.int64) * 3
             first = gid * 8
             while first < end:
                 token = first + tl.arange(0, 8).to(tl.int64)
@@ -341,7 +318,7 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                          keys, live[:, None])
                 tl.store(output_i32 + destination + 2048 + token % 64, scales, live)
                 first += stride * 8
-    if pid == 0 and target_idx == 0:
+    if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -353,19 +330,16 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
     stage_i32 = tl.cast(Stage, tl.pointer_type(tl.int32))
     output_i32 = tl.cast(Output, tl.pointer_type(tl.int32))
     word = tl.arange(0, 32)
-    pid = tl.program_id(0).to(tl.int64)
-    num_progs = tl.num_programs(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(End), 0), MAXIMUM).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    rank_valid = (rank >= 0) & (rank < WORLD)
-    target_idx = tl.program_id(1).to(tl.int64)
-    if tl.load(Ready) == 0 and rank_valid and end <= FAST_LIMIT:
+    target_idx = tl.program_id(1)
+    if tl.load(Ready) == 0 and end <= FAST_LIMIT:
         d_local = target_idx + 1
         for c in tl.static_range(1, ISLANDS):
             owner = rank ^ (c * 4) ^ d_local
             owner_end = tl.maximum(end - owner + WORLD - 1, 0) // WORLD
-            src_base = stage_i32 + owner * (SLOT_PAGES * 2112)
-            first = pid * 8
+            src_base = stage_i32 + owner * SLOT_PAGES * 2112
+            first = tl.program_id(0).to(tl.int64) * 8
             while first < owner_end:
                 row = first + tl.arange(0, 8).to(tl.int64)
                 live = row < owner_end
@@ -378,8 +352,8 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
                 tl.store(output_i32 + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(output_i32 + gdst + 2048 + gtok % 64, scales, live)
-                first += num_progs * 8
-    if pid == 0 and target_idx == 0:
+                first += tl.num_programs(0) * 8
+    if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
 
@@ -661,4 +635,4 @@ class PreparedPlanarIndexHistory:
             self.publish(self.packed)
             torch.library.wrap_triton(_unpack)[(min(1024, output.shape[0] * 8),)](
                 self.addresses, end, self.ready, output, self.copied,
-                WORLD=self.world, MAXIMUM=self.maximum, Rank=self.rank, num_warps=4)
+                WORLD=self.world, MAXIMUM=self.maximum, num_warps=4)
