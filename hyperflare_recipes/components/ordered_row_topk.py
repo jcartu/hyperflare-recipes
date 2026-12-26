@@ -28,13 +28,12 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
                          WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr,
                          BLOCK: tl.constexpr, ROW_BLOCK: tl.constexpr, BITS: tl.constexpr):
     """Resolve the K-th ordered key and per-tile counts in one program per row."""
-    row = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(0)
     length = tl.load(Lengths + row)
-    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
-    if eff_length > K:
+    if length > K:
         col = tl.arange(0, ROW_BLOCK)
-        live = col < eff_length
-        value = tl.load((Scores + row * WIDTH) + col, mask=live, other=0.0)
+        live = (col < length) & (col < WIDTH)
+        value = tl.load(Scores + row * WIDTH + col, mask=live, other=0.0)
         bits = value.to(tl.uint32, bitcast=True)
         key = _ordered_key(bits)
         bins = tl.arange(0, 1 << BITS).to(tl.int64)
@@ -66,12 +65,12 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
         tl.store(Cutoffs + row, cutoff.to(tl.int32))
         greater = tl.sum(tl.reshape((live & (key > cutoff)).to(tl.int32), (ROW_BLOCK // BLOCK, BLOCK)), 1)
         ties = tl.sum(tl.reshape((live & (key == cutoff)).to(tl.int32), (ROW_BLOCK // BLOCK, BLOCK)), 1)
-        tiles = tl.arange(0, ROW_BLOCK // BLOCK).to(tl.int64)
+        tiles = tl.arange(0, ROW_BLOCK // BLOCK)
         tl.store(Greater + row * TILES + tiles, greater, mask=tiles < TILES)
         tl.store(Ties + row * TILES + tiles, ties, mask=tiles < TILES)
     else:
-        kcol = tl.arange(0, K).to(tl.int64)
-        underfull = kcol < eff_length
+        kcol = tl.arange(0, K)
+        underfull = (kcol < length) & (kcol < WIDTH)
         ids = tl.load(Indices + row * WIDTH + kcol, mask=underfull, other=-1)
         values = tl.load(Scores + row * WIDTH + kcol, mask=underfull, other=-float('inf'))
         tl.store(OutScores + row * K + kcol, values)
@@ -79,13 +78,11 @@ def _radix_cutoff_counts(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutSc
 
 
 @triton.jit
-def _cutoff(Selected, Lengths, Cutoffs, WIDTH: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    length = tl.load(Lengths + row)
-    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
+def _cutoff(Selected, Lengths, Cutoffs, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
     cutoff = tl.full((), 0, tl.uint32)
-    if eff_length > K:
-        col = tl.arange(0, BLOCK).to(tl.int64)
+    if tl.load(Lengths + row) > K:
+        col = tl.arange(0, BLOCK)
         bits = tl.load(Selected + row * K + col, col < K, other=0)
         keys = tl.where(col < K, _ordered_key(bits), 0xffffffff)
         cutoff = tl.min(keys, 0)
@@ -95,12 +92,10 @@ def _cutoff(Selected, Lengths, Cutoffs, WIDTH: tl.constexpr, K: tl.constexpr, BL
 @triton.jit
 def _counts(Scores, Lengths, Cutoffs, Greater, Ties,
             WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    row, tile = tl.program_id(0), tl.program_id(1)
     length = tl.load(Lengths + row)
-    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
-    col = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    live = (eff_length > K) & (col < eff_length)
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    live = (length > K) & (col < length) & (col < WIDTH)
     bits = tl.load(Scores + row * WIDTH + col, live, other=0)
     cutoff = tl.load(Cutoffs + row).to(tl.uint32)
     keys = _ordered_key(bits)
@@ -112,20 +107,18 @@ def _counts(Scores, Lengths, Cutoffs, Greater, Ties,
 def _emit(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutScores, OutIndices,
           WIDTH: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr,
           BLOCK: tl.constexpr, COUNT_BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    row, tile = tl.program_id(0), tl.program_id(1)
     length = tl.load(Lengths + row)
-    eff_length = tl.minimum(tl.maximum(length, 0), WIDTH)
-    if eff_length > K:
-        bins = tl.arange(0, COUNT_BLOCK).to(tl.int64)
+    if length > K:
+        bins = tl.arange(0, COUNT_BLOCK)
         greater = tl.load(Greater + row * TILES + bins, bins < TILES, other=0)
         ties = tl.load(Ties + row * TILES + bins, bins < TILES, other=0)
         greater_before = tl.sum(tl.where(bins < tile, greater, 0), 0)
         ties_before = tl.sum(tl.where(bins < tile, ties, 0), 0)
         needed = K - tl.sum(greater, 0)
         cutoff = tl.load(Cutoffs + row).to(tl.uint32)
-        col = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        live = col < eff_length
+        col = tile * BLOCK + tl.arange(0, BLOCK)
+        live = (col < length) & (col < WIDTH)
         bits = tl.load(Scores + row * WIDTH + col, live, other=0, eviction_policy="evict_first")
         keys = _ordered_key(bits)
         gt, eq = live & (keys > cutoff), live & (keys == cutoff)
@@ -137,9 +130,8 @@ def _emit(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutScores, OutIndice
         # The selector cutoff guarantees G <= K <= G + E, hence exactly K
         # disjoint destinations. Negative IDs consume slots and map to -1.
         bounded = accepted & (destination >= 0) & (destination < K)
-        offset = row * K + destination.to(tl.int64)
-        tl.store(OutScores + offset, bits, bounded)
-        tl.store(OutIndices + offset, tl.where(ids >= 0, ids, -1), bounded)
+        tl.store(OutScores + row * K + destination, bits, bounded)
+        tl.store(OutIndices + row * K + destination, tl.where(ids >= 0, ids, -1), bounded)
 
 
 def _require_strided(*tensors):
@@ -232,7 +224,7 @@ class PreparedOrderedRowTopK:
     """Select positions by FP32 bit-key rank, breaking cutoff ties by input position.
 
     Selected score bits and mapped IDs are emitted together in input order.
-    Lengths are clamped to [0,width]. IDs do not affect ranking; selected negative
+    Lengths must lie in [0,width]. IDs do not affect ranking; selected negative
     IDs map to -1. Signed zeros and NaN payloads retain the selector's ordered
     UInt32 keys. Rows with length <= K retain the selector's input-order copy
     and (-inf,-1) padding. Replicas agree when their input bytes are identical.
@@ -299,7 +291,7 @@ class PreparedOrderedRowTopK:
                 self.selection(scores, lengths, indices, output_scores, output)
                 torch.library.wrap_triton(_cutoff)[(self.rows,)](
                     output_scores.view(torch.int32), lengths, cutoffs,
-                    WIDTH=self.width, K=self.topk, BLOCK=triton.next_power_of_2(self.topk), num_warps=4)
+                    K=self.topk, BLOCK=triton.next_power_of_2(self.topk), num_warps=4)
                 torch.library.wrap_triton(_counts)[(self.rows, self.tiles)](
                     scores.view(torch.int32), lengths, cutoffs, greater, ties,
                     WIDTH=self.width, K=self.topk, TILES=self.tiles, BLOCK=_TILE, num_warps=4)
