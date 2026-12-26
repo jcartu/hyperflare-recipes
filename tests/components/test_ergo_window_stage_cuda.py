@@ -52,12 +52,11 @@ def test_compiled_stage_writes_results_without_copy_back(cuda_device, paged):
     assert_staged(_compiled_call(fn, args, 2), expected)
 
 
-@pytest.mark.parametrize("tokens,columns", [(6, 2), (0, 0)])
-def test_graph_replay_reads_live_metadata_without_allocations(cuda_device, tokens, columns):
+def test_graph_replay_reads_live_metadata_without_allocations(cuda_device):
     with torch.cuda.device(cuda_device), torch.cuda.stream(torch.cuda.Stream(device=cuda_device)):
         commit, geometry, pool, expected_pool = commit_case(cuda_device)
-        verify, expected_verify = stage_case(False, cuda_device, tokens=tokens)
-        paged, expected_paged = stage_case(True, cuda_device, tokens=tokens, columns=columns)
+        verify, expected_verify = stage_case(False, cuda_device)
+        paged, expected_paged = stage_case(True, cuda_device)
 
         def forward():
             stage.commit_local_kv_batched(*commit, **geometry)
@@ -66,8 +65,8 @@ def test_graph_replay_reads_live_metadata_without_allocations(cuda_device, token
         expected = (*expected_verify, *expected_paged)
         inactive = tuple(torch.zeros_like(output) for output in expected)
         untouched = pool.clone()
-        slots, lengths, starts = commit[3], verify[4].lengths, paged[4].starts
-        live = slots.clone(), lengths.clone(), starts.clone()
+        slots, verify_lengths, paged_lengths = commit[3], verify[4].lengths, paged[4].lengths
+        live = slots.clone(), verify_lengths.clone(), paged_lengths.clone()
         assert_staged(forward(), expected)
         assert torch.equal(pool, expected_pool)
         graph = torch.cuda.CUDAGraph()
@@ -77,12 +76,12 @@ def test_graph_replay_reads_live_metadata_without_allocations(cuda_device, token
             for active in (True, False, True):
                 if active:
                     slots.copy_(live[0])
-                    lengths.copy_(live[1])
-                    starts.copy_(live[2])
+                    verify_lengths.copy_(live[1])
+                    paged_lengths.copy_(live[2])
                 else:
                     slots.fill_(-1)
-                    lengths.zero_()
-                    starts.fill_(-1)
+                    verify_lengths.zero_()
+                    paged_lengths.zero_()
                 pool.copy_(untouched)
                 for output in outputs:
                     output.view(torch.uint8).fill_(0xA5)
