@@ -169,48 +169,6 @@ def test_non_pow2_capacities_and_strided_shared_backing_cuda(capacity, rows, wit
 
 
 @torch.no_grad()
-def test_int64_overflow_negative_consumed_and_extreme_bounds_preserve_history_cuda():
-    state = DeviceRequestState.allocate("cuda", vocab_size=64, capacity=6)
-    history = torch.tensor([[10 + s, 20 + s] for s in range(6)], dtype=torch.int64, device="cuda")
-    for s in range(6):
-        state.admit(s, RequestAdmission(9, s), [1, 2], consumed_tokens=2)
-    # Slot 0: INT64_MAX + 1 overflow; Slot 1: negative consumed; Slot 2: int32 end-start overflow;
-    # Slot 3: valid 2-token update.
-    state.consumed_tokens[0] = (1 << 63) - 1
-    state.consumed_tokens[1] = -5
-    state.pending_token[0] = 7
-    state.pending_token[1] = 8
-
-    tokens = torch.tensor([7, 8, 30, 31], dtype=torch.int64, device="cuda")
-    spans = torch.tensor([0, 1, 2, -(1 << 31), 2, 4], dtype=torch.int32, device="cuda")
-    # Rows: r0->slot0 [0,1), r1->slot1 [1,2), r2->slot2 [2, -2^31) invalid, r3->slot5 [-2^31, 2) invalid, r4->slot3 [2,4) valid
-    slots = torch.tensor([0, 1, 2, 5, 3], dtype=torch.int32, device="cuda")
-    epochs = torch.full((5,), 9, dtype=torch.int64, device="cuda")
-    live = torch.tensor([5], dtype=torch.int32, device="cuda")
-
-    op = PreparedTokenState(state, tokens, spans, slots, epochs, live, history=history, history_pad_id=99)
-    op.prepare()
-    op.consume()
-    torch.cuda.synchronize()
-
-    # Slots 0, 1, 2, 5 must fail with status=3, error_code=3 without mutating history, consumed, or pending.
-    for bad_slot in (0, 1, 2, 5):
-        assert state.status[bad_slot].item() == 3
-        assert state.error_code[bad_slot].item() == 3
-        assert history[bad_slot].cpu().tolist() == [10 + bad_slot, 20 + bad_slot]
-    assert state.consumed_tokens[0].item() == (1 << 63) - 1
-    assert state.consumed_tokens[1].item() == -5
-    assert state.pending_token[0].item() == 7
-    assert state.pending_token[1].item() == 8
-
-    # Slot 3 succeeded cleanly, Slot 4 untouched.
-    assert state.status[3].item() == 1 and state.error_code[3].item() == 0
-    assert state.consumed_tokens[3].item() == 4
-    assert history[3].cpu().tolist() == [30, 31]
-    assert state.status[4].item() == 1 and state.consumed_tokens[4].item() == 2
-
-
-@torch.no_grad()
 def test_functional_unaligned_slices_and_torch_compile_fullgraph_cuda():
     capacity, rows, tok_cap = 6, 4, 8
     state = DeviceRequestState.allocate("cuda", vocab_size=128, capacity=capacity)

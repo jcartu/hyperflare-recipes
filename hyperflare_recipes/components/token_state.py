@@ -53,29 +53,23 @@ _CONSUME_POINTER_PARAMS = (
 def _gather(Slots, Epochs, Live, Generation, Status, Pending, Consumed, History,
             PackedPending, PackedPositions, PackedHistory, PackedActive, ROWS: tl.constexpr, CS: tl.constexpr, HS: tl.constexpr, HISTORY: tl.constexpr, PAD: tl.constexpr, SLOTS: tl.constexpr = 4):
     row = tl.program_id(0)
-    row64 = row.to(tl.int64)
-    slot = tl.load(Slots + row64)
+    slot = tl.load(Slots + row)
     valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
-    safe_slot64 = tl.where(valid, slot, 0).to(tl.int64)
-    valid &= tl.load(Generation + safe_slot64, valid, other=-1) == tl.load(Epochs + row64)
-    valid &= tl.load(Status + safe_slot64, valid, other=0) == 1
-    cs64 = tl.full((), CS, tl.int64)
-    tl.store(PackedPending + row64, tl.load(Pending + safe_slot64, valid, other=-1))
-    tl.store(PackedPositions + row64, tl.load(Consumed + safe_slot64 * cs64, valid, other=0))
-    tl.store(PackedActive + row64, valid.to(tl.int32))
+    valid &= tl.load(Generation + slot, valid, other=-1) == tl.load(Epochs + row)
+    valid &= tl.load(Status + slot, valid, other=0) == 1
+    tl.store(PackedPending + row, tl.load(Pending + slot, valid, other=-1))
+    tl.store(PackedPositions + row, tl.load(Consumed + slot * CS, valid, other=0))
+    tl.store(PackedActive + row, valid.to(tl.int32))
     if HISTORY:
-        hs64 = tl.full((), HS, tl.int64)
-        history_index = tl.arange(0, 2).to(tl.int64)
-        pad64 = tl.full((2,), PAD, tl.int64)
-        history = tl.load(History + (safe_slot64 * hs64 + history_index), valid, other=pad64)
-        tl.store(PackedHistory + (row64 * 2 + history_index), history)
+        history_index = tl.arange(0, 2)
+        history = tl.load(History + slot * HS + history_index, valid, other=PAD)
+        tl.store(PackedHistory + row * 2 + history_index, history)
 
 
 @triton.jit(do_not_specialize_on_alignment=_CONSUME_POINTER_PARAMS)
 def _consume(Tokens, CuSeq, Slots, Epochs, Live, Generation, Status, Error, Pending, Consumed,
              History, ROWS: tl.constexpr, CAPACITY: tl.constexpr, CS: tl.constexpr, HS: tl.constexpr, HISTORY: tl.constexpr, SLOTS: tl.constexpr = 4):
     slot = tl.program_id(0)
-    slot64 = slot.to(tl.int64)
     _n0: tl.constexpr = 1 if ROWS <= 1 else ROWS - 1
     _n1: tl.constexpr = _n0 | (_n0 >> 1)
     _n2: tl.constexpr = _n1 | (_n1 >> 2)
@@ -85,61 +79,49 @@ def _consume(Tokens, CuSeq, Slots, Epochs, Live, Generation, Status, Error, Pend
     _pow2: tl.constexpr = 1 if ROWS <= 1 else _n5 + 1
     TILE: tl.constexpr = _pow2 if _pow2 <= 1024 else 1024
 
-    live = tl.load(Live).to(tl.int64)
-    gen = tl.load(Generation + slot64)
+    live = tl.load(Live)
+    gen = tl.load(Generation + slot)
     count = tl.full((), 0, tl.int32)
     matched_row = tl.full((), 0, tl.int32)
-    rows_limit64 = tl.full((), ROWS, tl.int64)
-    tile64 = tl.full((), TILE, tl.int64)
     num_tiles: tl.constexpr = (ROWS + TILE - 1) // TILE
-    lane_offs = tl.arange(0, TILE).to(tl.int64)
+    lane_offs = tl.arange(0, TILE)
     for tile_idx in tl.range(0, num_tiles):
-        rows64 = tile_idx.to(tl.int64) * tile64 + lane_offs
-        in_bounds = rows64 < rows_limit64
-        matches = in_bounds & (rows64 < live)
-        matches &= tl.load(Slots + rows64, in_bounds, other=-1) == slot
-        matches &= tl.load(Epochs + rows64, in_bounds, other=-1) == gen
+        rows = tile_idx * TILE + lane_offs
+        in_bounds = rows < ROWS
+        matches = in_bounds & (rows < live)
+        matches &= tl.load(Slots + rows, in_bounds, other=-1) == slot
+        matches &= tl.load(Epochs + rows, in_bounds, other=-1) == gen
         count += tl.sum(matches.to(tl.int32), 0)
-        tile_row = tl.max(tl.where(matches, rows64.to(tl.int32), 0), 0)
+        tile_row = tl.max(tl.where(matches, rows, 0), 0)
         matched_row = tl.maximum(matched_row, tile_row)
 
-    if (count > 0) & (tl.load(Status + slot64) == 1):
+    if (count > 0) & (tl.load(Status + slot) == 1):
         if count > 1:
-            tl.store(Status + slot64, 3)
-            tl.store(Error + slot64, 4)
+            tl.store(Status + slot, 3)
+            tl.store(Error + slot, 4)
         else:
-            row64 = matched_row.to(tl.int64)
-            start = tl.load(CuSeq + row64).to(tl.int64)
-            end = tl.load(CuSeq + (row64 + 1)).to(tl.int64)
+            row = matched_row
+            start, end = tl.load(CuSeq + row), tl.load(CuSeq + row + 1)
             length = end - start
-            pending = tl.load(Pending + slot64)
-            cap64 = tl.full((), CAPACITY, tl.int64)
-            first = tl.load(Tokens + start, (start >= 0) & (start < cap64), other=-1)
-            valid = (start >= 0) & (end <= cap64) & (end >= start)
+            pending = tl.load(Pending + slot)
+            first = tl.load(Tokens + start, (start >= 0) & (start < CAPACITY), other=-1)
+            valid = (start >= 0) & (end <= CAPACITY) & (end >= start)
             valid &= (length == 0) | (pending < 0) | ((length == 1) & (first == pending))
             if not valid:
-                tl.store(Status + slot64, 3)
-                tl.store(Error + slot64, 3)
+                tl.store(Status + slot, 3)
+                tl.store(Error + slot, 3)
             elif length > 0:
-                cs64 = tl.full((), CS, tl.int64)
-                consumed = tl.load(Consumed + slot64 * cs64)
-                overflow = (consumed < 0) | (consumed > 9223372036854775807 - length)
-                if overflow:
-                    tl.store(Status + slot64, 3)
-                    tl.store(Error + slot64, 3)
-                else:
-                    if HISTORY:
-                        hs64 = tl.full((), HS, tl.int64)
-                        hist_base = slot64 * hs64
-                        old_last = tl.load(History + (hist_base + 1))
-                        last = tl.load(Tokens + (end - 1))
-                        previous = tl.load(Tokens + (end - 2), length >= 2, other=0)
-                        previous = tl.where(length >= 2, previous, old_last)
-                        tl.store(History + hist_base, previous)
-                        tl.store(History + (hist_base + 1), last)
-                    final = consumed + length
-                    tl.store(Consumed + slot64 * cs64, final)
-                    tl.store(Pending + slot64, -1)
+                consumed = tl.load(Consumed + slot * CS)
+                if HISTORY:
+                    old_last = tl.load(History + slot * HS + 1)
+                    last = tl.load(Tokens + end - 1)
+                    previous = tl.load(Tokens + end - 2, length >= 2, other=0)
+                    previous = tl.where(length >= 2, previous, old_last)
+                    tl.store(History + slot * HS, previous)
+                    tl.store(History + slot * HS + 1, last)
+                final = consumed + length
+                tl.store(Consumed + slot * CS, final)
+                tl.store(Pending + slot, -1)
 
 
 def _cuda_is_available() -> bool:

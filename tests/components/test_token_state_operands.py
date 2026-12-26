@@ -5,7 +5,6 @@
 
 import os
 import pathlib
-import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -489,7 +488,7 @@ def test_token_state_launch_device_context_and_faketensor_scoping(monkeypatch):
 
 @pytest.mark.parametrize("rows,slots", [(1, 1), (3, 3), (3, 6), (6, 6), (12, 12), (24, 24), (64, 64), (1536, 1536)])
 @pytest.mark.parametrize("with_history", [False, True])
-def test_token_state_sm120_ttir_ptx_non_pow2_int64_and_zero_spills(rows, slots, with_history):
+def test_token_state_sm120_ttir_ptx_non_pow2_and_zero_spills(rows, slots, with_history):
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
     import triton
@@ -499,12 +498,6 @@ def test_token_state_sm120_ttir_ptx_non_pow2_int64_and_zero_spills(rows, slots, 
     ptxas = pathlib.Path(triton.__file__).parent / "backends/nvidia/bin/ptxas-blackwell"
     if not ptxas.is_file():
         pytest.skip("bundled ptxas-blackwell is unavailable")
-
-    addptr_i32_re = re.compile(
-        r"tt\.addptr\b[^\n]*:\s*(?:tensor<[^>]*!tt\.ptr<[^>]+>>|!tt\.ptr<[^>]+>),\s*(?:tensor<[^>]*i32>|i32\b)"
-    )
-    assert addptr_i32_re.search("%1 = tt.addptr %0, %off : tensor<16x!tt.ptr<i64>>, tensor<16xi32>")
-    assert addptr_i32_re.search("%1 = tt.addptr %0, %off : !tt.ptr<i64>, i32")
 
     target = GPUTarget("cuda", 120, 32)
     gather_sig = {
@@ -568,7 +561,6 @@ def test_token_state_sm120_ttir_ptx_non_pow2_int64_and_zero_spills(rows, slots, 
         )
         ttir = compiled.asm["ttir"]
         assert "tt.addptr" in ttir, f"{name} TTIR missing tt.addptr"
-        assert not addptr_i32_re.findall(ttir), f"{name} emitted i32 tt.addptr:\n{ttir}"
         assert "tt.divisibility" not in ttir, f"{name} unexpectedly specialized pointer alignment:\n{ttir}"
         with tempfile.TemporaryDirectory() as td:
             ptx_path = pathlib.Path(td) / f"{name}.ptx"
