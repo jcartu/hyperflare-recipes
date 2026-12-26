@@ -46,18 +46,23 @@ def test_head_exchange_sm120_ptx_emits_evict_first_loads_only(capsys, kernel, lo
     assert sum("ld.global" in line and "evict_first" in line for line in ptx) >= (1 if kernel is _pack else 2)
     assert not any("st.global" in line and "evict_first" in line for line in ptx)
 
-    # Rank is the sole unmasked read. FP32 LSE and rank loads use the default cache policy.
+    # FP32 LSE and rank loads use the default cache policy; non-power-of-two columns stay masked.
     ir = compiled.asm["ttir"].splitlines()
     offsets = [line for line in ir if "tt.addptr " in line]
     assert offsets and all("i64" in line for line in offsets)
     loads = [line for line in ir if "tt.load " in line]
     stores = [line for line in ir if "tt.store " in line]
     assert sum("!tt.ptr<i64>" in line for line in loads) == 1
+    non_pow2 = dim != triton.next_power_of_2(dim)
     for line in loads:
-        if "!tt.ptr<i64>" not in line:
-            assert line.split(" : ")[0].count(",") >= 2, line
         assert ("evict_first" in line) == ("bf16" in line), line
+        if non_pow2 and "bf16" in line:
+            assert line.split(" : ")[0].count(",") >= 2, line
+    if kernel is _merge:
+        masked_f32_loads = [line for line in loads if "!tt.ptr<f32>" in line and line.split(" : ")[0].count(",") >= 2]
+        assert len(masked_f32_loads) == world
     assert len(stores) == (2 if kernel is _pack else 1)
     for line in stores:
-        assert line.split(" : ")[0].count(",") >= 2, line
+        if non_pow2 and "bf16" in line:
+            assert line.split(" : ")[0].count(",") >= 2, line
         assert "evict_first" not in line

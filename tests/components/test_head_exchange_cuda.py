@@ -151,25 +151,6 @@ def test_head_exchange_evict_first_ptx_spills_and_cudagraph(rows, world, heads, 
 
 
 @CUDA_GATE
-@pytest.mark.parametrize("rank", [-1, 4, 999, 2**32])
-def test_invalid_device_rank_leaves_destinations_and_guards_untouched(rank):
-    from hyperflare_recipes.components.head_exchange import merge, pack, pack_width
-
-    world, rows, heads, dim = 4, 3, 16, 136
-    width = pack_width(world, heads, dim)
-    partial = torch.ones((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
-    lse = torch.zeros((rows, heads), device="cuda", dtype=torch.float32)
-    rank_t = torch.tensor([[rank]], device="cuda", dtype=torch.int64)
-    received = partial.new_zeros((rows, world * width))
-    send = partial.new_full((rows + 2, width + 16), -23)
-    output = partial.new_full((rows + 2, heads // world, dim + 16), 17)
-    pack(partial, lse, send[1:-1, 8:-8], rank_t, world)
-    merge(received, partial, lse, output[1:-1, :, 8:-8], rank_t, world)
-    torch.cuda.synchronize()
-    assert (send == -23).all() and (output == 17).all()
-
-
-@CUDA_GATE
 def test_empty_exchange_does_not_write_staging_or_output():
     from hyperflare_recipes.components.head_exchange import merge, pack, pack_width
 

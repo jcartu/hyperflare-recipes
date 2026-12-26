@@ -43,22 +43,20 @@ def _pack(Partial, Lse, Send, Rank, partial_row_stride: tl.int64, partial_head_s
     block = tl.program_id(1).to(tl.int64)
     head = tl.program_id(2).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    safe_rank = tl.where(valid_rank, rank, 0)
     # Blocks follow rank order and skip this rank's own shard.
-    target = block + (block >= safe_rank).to(tl.int64)
+    target = block + (block >= rank).to(tl.int64)
     source = target * LOCAL + head
     slot = block * LOCAL + head
     columns = tl.arange(0, BLOCK_DIM).to(tl.int64)
     col_mask = columns < DIM
     values = tl.load(Partial + row * partial_row_stride + source * partial_head_stride + columns,
-                     mask=valid_rank & col_mask, other=0.0, eviction_policy="evict_first")
-    tl.store(Send + row * send_stride + slot * DIM + columns, values, mask=valid_rank & col_mask)
+                     mask=col_mask, other=0.0, eviction_policy="evict_first")
+    tl.store(Send + row * send_stride + slot * DIM + columns, values, mask=col_mask)
     # One mutable operand owns both regions, including the aligned FP32 tail.
     values_elems = tl.full((), (WORLD - 1) * LOCAL * DIM, tl.int64)
     lse_base = (Send + row * send_stride + values_elems).to(tl.pointer_type(tl.float32))
-    lse = tl.load(Lse + row * lse_row_stride + source, mask=valid_rank, other=-float("inf"))
-    tl.store(lse_base + slot, lse, mask=valid_rank)
+    lse = tl.load(Lse + row * lse_row_stride + source)
+    tl.store(lse_base + slot, lse)
 
 
 @triton.jit
@@ -69,20 +67,18 @@ def _merge(Received, Partial, Lse, Output, Rank, received_stride: tl.int64, pack
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     rank = tl.load(Rank).to(tl.int64)
-    valid_rank = (rank >= 0) & (rank < WORLD)
-    safe_rank = tl.where(valid_rank, rank, 0)
     columns = tl.arange(0, BLOCK_DIM).to(tl.int64)
     col_mask = columns < DIM
-    own = safe_rank * LOCAL + head
-    own_lse = tl.load(Lse + row * lse_row_stride + own, mask=valid_rank, other=-float("inf"))
+    own = rank * LOCAL + head
+    own_lse = tl.load(Lse + row * lse_row_stride + own)
     largest = own_lse
     values_elems = tl.full((), (WORLD - 1) * LOCAL * DIM, tl.int64)
     peers = ()
     for source in tl.static_range(WORLD):
         source_i64 = tl.full((), source, tl.int64)
-        peer = valid_rank & (source_i64 != safe_rank)
-        safe_block = tl.where(peer, safe_rank - (safe_rank > source_i64).to(tl.int64), 0)
-        slot = safe_block * LOCAL + head
+        peer = source_i64 != rank
+        block = rank - (rank > source_i64).to(tl.int64)
+        slot = block * LOCAL + head
         peer_base = Received + row * received_stride + source_i64 * pack_stride
         peer_lse_base = (peer_base + values_elems).to(tl.pointer_type(tl.float32))
         lse = tl.load(peer_lse_base + slot, mask=peer, other=-float("inf"))
@@ -93,7 +89,7 @@ def _merge(Received, Partial, Lse, Output, Rank, received_stride: tl.int64, pack
     weight = tl.exp(own_lse - base)
     total = weight
     values = tl.load(Partial + row * partial_row_stride + own * partial_head_stride + columns,
-                     mask=valid_rank & col_mask, other=0.0, eviction_policy="evict_first")
+                     mask=col_mask, other=0.0, eviction_policy="evict_first")
     combined = tl.where(weight > 0, weight * values.to(tl.float32), 0.0)
     for source in tl.static_range(WORLD):
         peer, lse, peer_values = peers[source]
@@ -104,7 +100,7 @@ def _merge(Received, Partial, Lse, Output, Rank, received_stride: tl.int64, pack
     # The largest finite contributor has weight one. Empty heads have zero numerator and denominator.
     result = combined / tl.maximum(total, 1.0, propagate_nan=tl.PropagateNan.ALL)
     tl.store(Output + row * output_row_stride + head * output_head_stride + columns,
-             result.to(Output.dtype.element_ty), mask=valid_rank & col_mask)
+             result.to(Output.dtype.element_ty), mask=col_mask)
 
 
 def _unwrap_tensor(value):

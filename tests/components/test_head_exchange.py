@@ -11,7 +11,7 @@ import torch
 import triton
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
-from triton.runtime.interpreter import InterpretedFunction, interpreter_builder
+from triton.runtime.interpreter import InterpretedFunction
 
 from hyperflare_recipes.components import collectives, head_exchange as exchange
 
@@ -586,22 +586,3 @@ def test_interpreted_two_rank_exchange_preserves_fp32_tails_and_padding(dim):
         _interpret(x, False)
         assert torch.equal(x.output, expected.chunk(2, 1)[rank])
         assert (guarded[:, :, :2] == -7).all() and (guarded[:, :, -2:] == -7).all()
-
-
-@pytest.mark.parametrize("rank", [-1, 2, 999, 2**32, -(2**32)])
-def test_interpreted_invalid_rank_accesses_only_rank(monkeypatch, rank):
-    x = _operands(rows=1, heads=2, dim=72, device="cpu")
-    x.rank.fill_(rank)
-    x.send.fill_(-7)
-    x.output.fill_(11)
-    load = interpreter_builder.create_masked_load
-
-    def check_load(ptrs, mask, *args):
-        if mask.data.any():
-            assert ptrs.data.size == 1 and ptrs.data[0] == x.rank.data_ptr()
-        return load(ptrs, mask, *args)
-
-    monkeypatch.setattr(interpreter_builder, "create_masked_load", check_load)
-    _interpret(x, True)
-    _interpret(x, False)
-    assert (x.send == -7).all() and (x.output == 11).all()
