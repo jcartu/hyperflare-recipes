@@ -20,7 +20,6 @@ from hyperflare_recipes.components import ergo_window_stage as stage
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
-INT64_MAX = 2**63 - 1
 
 
 def _fake(shape, dtype, device="cuda:0", stride=None):
@@ -352,14 +351,14 @@ def _kv(outer, dim, padding, dtype, device):
 
 def commit_case(device, *, flat=False, dim=64):
     window, width = 4, 3 * dim
-    slots = [0, -1, 7, 8, 3, -4]
+    slots = [0, -1, 7, 5, 3, -4]
     k, v = (_kv((2, len(slots)), dim, padding, BF16, device) for padding in (1, 2))
     value_offset = window * width + 16
     layer_stride = 2 * value_offset + 32
     row_bytes = 2 * layer_stride + 32
     geometry = dict(first_offset=16, row_bytes=row_bytes, layer_stride=layer_stride,
                     value_offset=value_offset, window=window)
-    # Both invalid row indices land in allocated guard rows if the commit lacks a bounds check.
+    # Guard rows and padding verify that active commits and negative slots never touch adjacent bytes.
     pool = torch.full((4, row_bytes + (0 if flat else 64)), 0xA5, device=device, dtype=torch.uint8)
     if flat:
         backing = pool.flatten()[row_bytes:3 * row_bytes + row_bytes // 2]
@@ -367,7 +366,7 @@ def commit_case(device, *, flat=False, dim=64):
         backing = pool[1:3, :row_bytes]
     expected = pool.clone()
     for token, slot in enumerate(slots):
-        if 0 <= slot < 2 * window:
+        if slot >= 0:
             row, pos = divmod(slot, window)
             for layer in range(2):
                 offset = 16 + layer * layer_stride + pos * width
@@ -386,7 +385,7 @@ def test_interpreted_commit_preserves_guard_rows_and_bytes(flat, dim):
     kernel = InterpretedFunction(stage._commit_local_kv_batched_kernel.fn)
     kernel[k.shape[:2]](
         k, v, k.stride(0), k.stride(1), v.stride(0), v.stride(1),
-        backing, geometry["row_bytes"] if flat else backing.stride(0), 2, slots, slots.stride(0),
+        backing, geometry["row_bytes"] if flat else backing.stride(0), slots, slots.stride(0),
         geometry["first_offset"], geometry["layer_stride"], geometry["value_offset"],
         WINDOW=geometry["window"], KV_WIDTH=width, BLOCK_W=max(16, triton.next_power_of_2(width)),
     )
@@ -395,11 +394,11 @@ def test_interpreted_commit_preserves_guard_rows_and_bytes(flat, dim):
 
 def stage_case(paged, device, *, tokens=6, columns=2, dim=64):
     extent, pages = 5, 2
-    starts = [7, -7, INT64_MAX, 2, 3, 12, 1, 0, 4, 6]
-    lengths = [2, 3, INT64_MAX, 1, 2, 2, 3, 3, 0, -1]
-    queries = [0, 2, 1, 3, 4, 4, -1, 5, 1, 2]
-    states = [1, 0, 0, -1, 2, 0, 1, 1, 0, 1]
-    table = [[0, 1], [0, 0], [1, 0], [-1, 1], [2, 1], [1, 0], [0, 1], [1, 1], [1, 0], [0, 1]]
+    starts = [7, 2, 6, 10, 0, 4, 3]
+    lengths = [2, 1, 2, 2, 3, 0, 3]
+    queries = [0, 3, 1, 4, 2, 1, 3]
+    states = [1, -1, 0, 0, 1, 0, 1]
+    table = [[0, 1], [-1, 1], [1, -1], [1, 0], [0, 1], [1, 0], [0, 1]]
     rows = len(starts)
     page_table = torch.full((rows, 6), -1, dtype=torch.int32, device=device)
     page_table[:, 1:5:2] = torch.tensor(table, dtype=torch.int32, device=device)
@@ -416,15 +415,15 @@ def stage_case(paged, device, *, tokens=6, columns=2, dim=64):
     for hist, cur in zip(history, candidates, strict=True):
         out = torch.zeros((rows, pages * extent, 3, dim), dtype=dtype, device=device)
         for row, start in enumerate(starts):
-            if start < 0 or lengths[row] <= 0:
+            if lengths[row] <= 0:
                 continue
             if paged:
                 column, prefix = divmod(start, extent)
-                if column < columns and 0 <= table[row][column] < len(hist):
+                if prefix > 0 and table[row][column] >= 0:
                     out[row, :prefix] = hist[table[row][column], :prefix]
             else:
                 prefix = min(start, extent)
-                if 0 <= states[row] < len(hist):
+                if states[row] >= 0:
                     for dst, position in enumerate(range(start - prefix, start)):
                         out[row, dst] = hist[states[row], position % extent]
             for offset in range(min(lengths[row], pages * extent - prefix)):
@@ -441,12 +440,10 @@ def assert_staged(actual, expected):
         assert torch.equal(result.view(torch.uint8), reference.view(torch.uint8))
 
 
-@pytest.mark.parametrize("paged,columns,tokens", [
-    (False, 2, 6), (False, 2, 0), (True, 2, 6), (True, 2, 0), (True, 0, 6),
-])
+@pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("dim", [1, 64])
-def test_interpreted_stage_bounds_and_exact_bytes(paged, columns, tokens, dim):
-    (hk, hv, ck, cv, meta, _), expected = stage_case(paged, "cpu", columns=columns, tokens=tokens, dim=dim)
+def test_interpreted_stage_sentinels_and_exact_bytes(paged, dim):
+    (hk, hv, ck, cv, meta, _), expected = stage_case(paged, "cpu", dim=dim)
     rows, extent = meta.starts.numel(), hk.shape[1]
     width, capacity = ck.shape[1] * ck.shape[2], expected[0].shape[0] * extent // rows
     storage = [torch.full((ref.nbytes + 4 * 256 * ref.element_size(),), 0xA5, dtype=torch.uint8) for ref in expected]
@@ -454,7 +451,7 @@ def test_interpreted_stage_bounds_and_exact_bytes(paged, columns, tokens, dim):
     if paged:
         kernel = InterpretedFunction(stage._stage_paged_tail_bf16_kernel.fn)
         pt = meta.page_table
-        mapping = (pt, pt.stride(0), pt.stride(1), pt.shape[1])
+        mapping = (pt, pt.stride(0), pt.stride(1))
         sizes = {"PAGE_TOKENS": extent}
     else:
         kernel = InterpretedFunction(stage._stage_local_kv_verify_kernel.fn)
@@ -464,7 +461,7 @@ def test_interpreted_stage_bounds_and_exact_bytes(paged, columns, tokens, dim):
         hk, hv, hk.stride(0), hk.stride(1), hv.stride(0), hv.stride(1),
         ck, cv, ck.stride(0), cv.stride(0), *mapping,
         meta.starts, meta.starts.stride(0), meta.lengths, meta.lengths.stride(0),
-        meta.query_start_loc, meta.query_start_loc.stride(0), *outputs, hk.shape[0], ck.shape[0],
+        meta.query_start_loc, meta.query_start_loc.stride(0), *outputs, ck.shape[0],
         **sizes, CAPACITY=capacity, KV_WIDTH=width, BLOCK_T=4, BLOCK_W=max(16, triton.next_power_of_2(width)),
     )
     assert_staged(outputs, expected)

@@ -101,7 +101,6 @@ def _stage_local_kv_verify_kernel(
     q_start_stride,
     out_k_ptr,
     out_v_ptr,
-    max_state_rows,
     max_cur_tokens,
     WINDOW: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -109,36 +108,31 @@ def _stage_local_kv_verify_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
-    req = tl.program_id(0).to(tl.int64)
-    t64 = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    t_mask = t64 < CAPACITY
-    state_row = tl.load(state_rows_ptr + req * tl.cast(state_rows_stride, tl.int64)).to(tl.int64)
-    start = tl.load(starts_ptr + req * tl.cast(starts_stride, tl.int64)).to(tl.int64)
-    length = tl.load(lengths_ptr + req * tl.cast(lengths_stride, tl.int64)).to(tl.int64)
-    q_start = tl.load(q_start_ptr + req * tl.cast(q_start_stride, tl.int64)).to(tl.int64)
+    req = tl.program_id(0)
+    t_off = tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_off < CAPACITY
+    state_row = tl.load(state_rows_ptr + req * state_rows_stride).to(tl.int64)
+    start = tl.load(starts_ptr + req * starts_stride).to(tl.int64)
+    length = tl.load(lengths_ptr + req * lengths_stride).to(tl.int64)
+    q_start = tl.load(q_start_ptr + req * q_start_stride).to(tl.int64)
 
-    # Keep token comparisons relative to the prefix even at the largest signed start.
-    valid_start = start >= 0
-    hist_len = tl.where(valid_start, tl.minimum(start, WINDOW), 0)
-    first = tl.where(valid_start, start - hist_len, 0)
-    clamped_length = tl.minimum(tl.maximum(length, 0), CAPACITY)
-    valid = t_mask & valid_start & (clamped_length > 0) & (t64 < hist_len + clamped_length)
-    valid_row = (state_row >= 0) & (state_row < tl.cast(max_state_rows, tl.int64))
-    from_hist = valid & (t64 < hist_len) & valid_row
-    hist_slot = (first % WINDOW + t64) % WINDOW
-    safe_row = tl.where(valid_row, state_row, 0)
-    cur_off = q_start + (t64 - hist_len)
-    from_cur = valid & (t64 >= hist_len) & (cur_off >= 0) & (cur_off < tl.cast(max_cur_tokens, tl.int64))
-    safe_cur_row = tl.where(from_cur, cur_off, 0)
+    t64 = t_off.to(tl.int64)
+    first = tl.maximum(start - WINDOW, 0)
+    pos = first + t64
+    valid = t_mask & (length > 0) & (pos < start + length)
+    from_hist = valid & (pos < start) & (state_row >= 0)
+    cur_off = q_start + pos - start
+    from_cur = valid & (pos >= start) & (cur_off >= 0) & (cur_off < max_cur_tokens)
 
-    cols = tl.arange(0, BLOCK_W).to(tl.int64)[None, :]
+    cols = tl.arange(0, BLOCK_W)[None, :]
     col_mask = cols < KV_WIDTH
     hist_mask = from_hist[:, None] & col_mask
     cur_mask = from_cur[:, None] & col_mask
-    hk_idx = safe_row * tl.cast(hist_k_row_stride, tl.int64) + hist_slot[:, None] * tl.cast(hist_k_tok_stride, tl.int64) + cols
-    hv_idx = safe_row * tl.cast(hist_v_row_stride, tl.int64) + hist_slot[:, None] * tl.cast(hist_v_tok_stride, tl.int64) + cols
-    ck_idx = safe_cur_row[:, None] * tl.cast(cur_k_tok_stride, tl.int64) + cols
-    cv_idx = safe_cur_row[:, None] * tl.cast(cur_v_tok_stride, tl.int64) + cols
+    hist_slot = pos % WINDOW
+    hk_idx = state_row * hist_k_row_stride + hist_slot[:, None] * hist_k_tok_stride + cols
+    hv_idx = state_row * hist_v_row_stride + hist_slot[:, None] * hist_v_tok_stride + cols
+    ck_idx = cur_off[:, None] * cur_k_tok_stride + cols
+    cv_idx = cur_off[:, None] * cur_v_tok_stride + cols
 
     # Preserve all FP8 history bits. Only the candidate rows need conversion.
     hk = tl.load(hist_k_ptr.to(tl.pointer_type(tl.uint8)) + hk_idx, mask=hist_mask, other=0, eviction_policy="evict_first")
@@ -147,7 +141,7 @@ def _stage_local_kv_verify_kernel(
     cv = tl.load(cur_v_ptr + cv_idx, mask=cur_mask, other=0.0).to(tl.float32)
     ck_fp8 = tl.minimum(tl.maximum(ck, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     cv_fp8 = tl.minimum(tl.maximum(cv, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    out_idx = (req * CAPACITY + t64[:, None]) * KV_WIDTH + cols
+    out_idx = (req.to(tl.int64) * CAPACITY + t64[:, None]) * KV_WIDTH + cols
     out_mask = t_mask[:, None] & col_mask
     tl.store(out_k_ptr.to(tl.pointer_type(tl.uint8)) + out_idx, tl.where(from_hist[:, None], hk, ck_fp8), mask=out_mask)
     tl.store(out_v_ptr.to(tl.pointer_type(tl.uint8)) + out_idx, tl.where(from_hist[:, None], hv, cv_fp8), mask=out_mask)
@@ -188,7 +182,7 @@ def stage_local_kv_verify(
             metadata.starts, metadata.starts.stride(0),
             metadata.lengths, metadata.lengths.stride(0),
             metadata.query_start_loc, metadata.query_start_loc.stride(0),
-            out_k, out_v, history_k.shape[0], cur_k.shape[0],
+            out_k, out_v, cur_k.shape[0],
             WINDOW=window, CAPACITY=capacity, KV_WIDTH=kv_width,
             BLOCK_T=_BLOCK_T, BLOCK_W=block_w, num_warps=4,
         )
@@ -210,7 +204,6 @@ def _stage_paged_tail_bf16_kernel(
     page_table_ptr,
     pt_row_stride,
     pt_col_stride,
-    pt_cols,
     starts_ptr,
     starts_stride,
     lengths_ptr,
@@ -219,7 +212,6 @@ def _stage_paged_tail_bf16_kernel(
     q_start_stride,
     out_k_ptr,
     out_v_ptr,
-    max_hist_pages,
     max_cur_tokens,
     PAGE_TOKENS: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -227,42 +219,37 @@ def _stage_paged_tail_bf16_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
-    req = tl.program_id(0).to(tl.int64)
-    t64 = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    t_mask = t64 < CAPACITY
-    start = tl.load(starts_ptr + req * tl.cast(starts_stride, tl.int64)).to(tl.int64)
-    length = tl.load(lengths_ptr + req * tl.cast(lengths_stride, tl.int64)).to(tl.int64)
-    q_start = tl.load(q_start_ptr + req * tl.cast(q_start_stride, tl.int64)).to(tl.int64)
+    req = tl.program_id(0)
+    t_off = tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_off < CAPACITY
+    start = tl.load(starts_ptr + req * starts_stride).to(tl.int64)
+    length = tl.load(lengths_ptr + req * lengths_stride).to(tl.int64)
+    q_start = tl.load(q_start_ptr + req * q_start_stride).to(tl.int64)
 
-    valid_start = start >= 0
-    prefix = tl.where(valid_start, start % PAGE_TOKENS, 0)
+    prefix = start % PAGE_TOKENS
     page_col = start // PAGE_TOKENS
-    valid_pt = valid_start & (page_col >= 0) & (page_col < tl.cast(pt_cols, tl.int64))
-    pt_idx = req * tl.cast(pt_row_stride, tl.int64) + tl.where(valid_pt, page_col, 0) * tl.cast(pt_col_stride, tl.int64)
-    raw_page = tl.load(page_table_ptr + pt_idx, mask=valid_pt, other=-1).to(tl.int64)
-    valid_page = valid_pt & (raw_page >= 0) & (raw_page < tl.cast(max_hist_pages, tl.int64))
-    src_page = tl.where(valid_page, raw_page, 0)
+    pt_idx = req.to(tl.int64) * pt_row_stride + page_col * pt_col_stride
+    raw_page = tl.load(page_table_ptr + pt_idx, mask=(length > 0) & (prefix > 0), other=-1).to(tl.int64)
 
-    clamped_length = tl.minimum(tl.maximum(length, 0), CAPACITY)
-    valid = t_mask & valid_start & (clamped_length > 0) & (t64 < prefix + clamped_length)
-    from_hist = valid & (t64 < prefix) & valid_page
-    cur_off = q_start + (t64 - prefix)
-    from_cur = valid & (t64 >= prefix) & (cur_off >= 0) & (cur_off < tl.cast(max_cur_tokens, tl.int64))
-    safe_cur_row = tl.where(from_cur, cur_off, 0)
+    t64 = t_off.to(tl.int64)
+    valid = t_mask & (length > 0) & (t64 < prefix + length)
+    from_hist = valid & (t64 < prefix) & (raw_page >= 0)
+    cur_off = q_start + t64 - prefix
+    from_cur = valid & (t64 >= prefix) & (cur_off >= 0) & (cur_off < max_cur_tokens)
 
-    cols = tl.arange(0, BLOCK_W).to(tl.int64)[None, :]
+    cols = tl.arange(0, BLOCK_W)[None, :]
     col_mask = cols < KV_WIDTH
     hist_mask = from_hist[:, None] & col_mask
     cur_mask = from_cur[:, None] & col_mask
-    hk_idx = src_page * tl.cast(hist_k_row_stride, tl.int64) + t64[:, None] * tl.cast(hist_k_tok_stride, tl.int64) + cols
-    hv_idx = src_page * tl.cast(hist_v_row_stride, tl.int64) + t64[:, None] * tl.cast(hist_v_tok_stride, tl.int64) + cols
-    ck_idx = safe_cur_row[:, None] * tl.cast(cur_k_tok_stride, tl.int64) + cols
-    cv_idx = safe_cur_row[:, None] * tl.cast(cur_v_tok_stride, tl.int64) + cols
+    hk_idx = raw_page * hist_k_row_stride + t64[:, None] * hist_k_tok_stride + cols
+    hv_idx = raw_page * hist_v_row_stride + t64[:, None] * hist_v_tok_stride + cols
+    ck_idx = cur_off[:, None] * cur_k_tok_stride + cols
+    cv_idx = cur_off[:, None] * cur_v_tok_stride + cols
     hk = tl.load(hist_k_ptr + hk_idx, mask=hist_mask, other=0.0, eviction_policy="evict_first")
     hv = tl.load(hist_v_ptr + hv_idx, mask=hist_mask, other=0.0, eviction_policy="evict_first")
     ck = tl.load(cur_k_ptr + ck_idx, mask=cur_mask, other=0.0).to(tl.bfloat16)
     cv = tl.load(cur_v_ptr + cv_idx, mask=cur_mask, other=0.0).to(tl.bfloat16)
-    out_idx = (req * CAPACITY + t64[:, None]) * KV_WIDTH + cols
+    out_idx = (req.to(tl.int64) * CAPACITY + t64[:, None]) * KV_WIDTH + cols
     out_mask = t_mask[:, None] & col_mask
     tl.store(out_k_ptr + out_idx, tl.where(from_hist[:, None], hk, ck), mask=out_mask)
     tl.store(out_v_ptr + out_idx, tl.where(from_hist[:, None], hv, cv), mask=out_mask)
@@ -298,11 +285,11 @@ def stage_paged_tail_kv(
             history_k, history_v,
             history_k.stride(0), history_k.stride(1), history_v.stride(0), history_v.stride(1),
             cur_k, cur_v, cur_k.stride(0), cur_v.stride(0),
-            page_table, page_table.stride(0), page_table.stride(1), page_table.shape[1],
+            page_table, page_table.stride(0), page_table.stride(1),
             metadata.starts, metadata.starts.stride(0),
             metadata.lengths, metadata.lengths.stride(0),
             metadata.query_start_loc, metadata.query_start_loc.stride(0),
-            out_k, out_v, history_k.shape[0], cur_k.shape[0],
+            out_k, out_v, cur_k.shape[0],
             PAGE_TOKENS=page_tokens, CAPACITY=capacity, KV_WIDTH=kv_width,
             BLOCK_T=_BLOCK_T, BLOCK_W=block_w, num_warps=4,
         )
@@ -319,7 +306,6 @@ def _commit_local_kv_batched_kernel(
     v_tok_stride,
     backing_ptr,
     backing_row_stride,
-    max_rows,
     slots_ptr,
     slots_stride,
     first_offset,
@@ -331,26 +317,22 @@ def _commit_local_kv_batched_kernel(
 ):
     layer = tl.program_id(0).to(tl.int64)
     tok = tl.program_id(1).to(tl.int64)
-    slot = tl.load(slots_ptr + tok * tl.cast(slots_stride, tl.int64)).to(tl.int64)
-    window = tl.cast(WINDOW, tl.int64)
-    state_row = slot // window
-    if (slot < 0) | (state_row >= tl.cast(max_rows, tl.int64)):
+    slot = tl.load(slots_ptr + tok * slots_stride).to(tl.int64)
+    if slot < 0:
         return
-    pos = slot % window
-    cols = tl.arange(0, BLOCK_W).to(tl.int64)
+    state_row = slot // WINDOW
+    pos = slot % WINDOW
+    cols = tl.arange(0, BLOCK_W)
     col_mask = cols < KV_WIDTH
-    k_idx = layer * tl.cast(k_layer_stride, tl.int64) + tok * tl.cast(k_tok_stride, tl.int64) + cols
-    v_idx = layer * tl.cast(v_layer_stride, tl.int64) + tok * tl.cast(v_tok_stride, tl.int64) + cols
+    k_idx = layer * k_layer_stride + tok * k_tok_stride + cols
+    v_idx = layer * v_layer_stride + tok * v_tok_stride + cols
     kv_k = tl.load(k_ptr + k_idx, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     kv_v = tl.load(v_ptr + v_idx, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     k_fp8 = tl.minimum(tl.maximum(kv_k, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     v_fp8 = tl.minimum(tl.maximum(kv_v, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    dst = (
-        state_row * tl.cast(backing_row_stride, tl.int64) + tl.cast(first_offset, tl.int64)
-        + layer * tl.cast(layer_stride, tl.int64) + pos * KV_WIDTH + cols
-    )
+    dst = state_row * backing_row_stride + first_offset + layer * layer_stride + pos * KV_WIDTH + cols
     tl.store(backing_ptr + dst, k_fp8, mask=col_mask, eviction_policy="evict_first")
-    tl.store(backing_ptr + dst + tl.cast(value_offset, tl.int64), v_fp8, mask=col_mask, eviction_policy="evict_first")
+    tl.store(backing_ptr + dst + value_offset, v_fp8, mask=col_mask, eviction_policy="evict_first")
 
 
 def commit_local_kv_batched(
@@ -387,10 +369,8 @@ def commit_local_kv_batched(
         backing_row_stride = backing.stride(0)
         if backing.shape[1] < row_bytes or backing_row_stride < row_bytes:
             raise ValueError("backing row width and stride must cover row_bytes")
-        max_rows = backing.shape[0]
     else:
         backing_row_stride = row_bytes
-        max_rows = backing.numel() // row_bytes
 
     _check_grid(num_layers, num_tokens)
     block_w = _block_width(kv_width)
@@ -417,7 +397,7 @@ def commit_local_kv_batched(
         torch.library.wrap_triton(_commit_local_kv_batched_kernel)[(num_layers, num_tokens)](
             k_all, v_all,
             k_all.stride(0), k_all.stride(1), v_all.stride(0), v_all.stride(1),
-            backing, backing_row_stride, max_rows,
+            backing, backing_row_stride,
             slots, slots.stride(0), first_offset, layer_stride, value_offset,
             WINDOW=window, KV_WIDTH=kv_width, BLOCK_W=block_w, num_warps=4,
         )
