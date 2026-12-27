@@ -467,17 +467,21 @@ class Qwen38DenseParameters(RecipeParameters):
     def solospec(self) -> bool:
         return self.speculation is not None and self.speculation.method == "solospec"
 
-    def validate_solospec(self, checkpoint=None) -> None:
-        if checkpoint is not None:
-            target = RECIPE.checkpoints[0]
-            if (checkpoint.repository, checkpoint.revision) != (target.repository, target.revision):
-                raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+    def validate_solospec_parameters(self) -> None:
         if self.max_concurrency != 1 or (self.vision is not None and not self.vision.language_model_only):
             raise UsageError("SoloSpec requires --max-concurrency 1 --language-model-only")
         if self.online_mxfp8.enabled or self.draft_quantization.draft_head_quantization is not None:
             raise UsageError("SoloSpec shares the checkpoint-native target projections and vocabulary head")
         if not self.speculation.draft_tokens or self.speculation.draft_prefix_selection != "cpu":
             raise UsageError("SoloSpec requires positive draft depth and host-selected verification widths")
+
+    def validate_solospec(self, checkpoint) -> None:
+        if checkpoint is None:
+            raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+        target = RECIPE.checkpoints[0]
+        if (checkpoint.repository, checkpoint.revision) != (target.repository, target.revision):
+            raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+        self.validate_solospec_parameters()
 
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self

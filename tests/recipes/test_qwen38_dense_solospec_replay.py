@@ -47,6 +47,7 @@ def _preparation(decode_tokens):
         return torch.randn(shape, generator=rng) * 0.25
 
     text = dict(layer_types=("linear_attention", "full_attention"), num_key_value_heads=1, num_attention_heads=1,
+                linear_num_key_heads=1, linear_num_value_heads=1,
                 head_dim=HIDDEN, hidden_size=HIDDEN, vocab_size=VOCAB)
     config = ModelConfig(text, {}, draft=SoloSpecConfig({}, noise_token=MASK))
     tree = torch.nn.Module()

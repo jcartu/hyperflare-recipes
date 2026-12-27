@@ -165,6 +165,9 @@ def test_reject_incompatible_plans(flags, alias):
 def test_chain_plan_uses_one_target_and_stock_speculative_storage():
     model = resolve("qwen3.8-27b")
     params = _parameters(*FLAGS, "--mtp-draft-tokens", "15")
+    params.validate_solospec_parameters()
+    with pytest.raises(UsageError, match="revision"):
+        params.validate_solospec(None)
     with pytest.raises(UsageError, match="revision"):
         params.validate_solospec(replace(model.checkpoint, revision="0" * 40))
     gpu = planning.Gpu(0, "GB10", "GPU-test", 128 << 30, 127 << 30, (12, 1))

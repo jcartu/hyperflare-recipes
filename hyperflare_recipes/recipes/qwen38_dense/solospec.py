@@ -61,9 +61,10 @@ class DraftPass:
         page = metadata.page_table.gather(1, column[:, None]).flatten().long()
         prefix = torch.where(metadata.lengths > 0, start % PAGE_TOKENS, 0)
         page = torch.where(prefix > 0, page, 0)
-        tail = torch.zeros((2, *cache.shape[1:]), dtype=torch.uint8, device=cache.device)
+        cache_bytes = cache.view(torch.uint8)
+        tail = torch.zeros((2, *cache_bytes.shape[1:]), dtype=torch.uint8, device=cache.device)
         mask = torch.arange(PAGE_TOKENS, device=cache.device) < prefix
-        tail[:1].copy_(torch.where(mask[None, :, None, None], cache.view(torch.uint8).index_select(0, page), 0))
+        tail[:1].copy_(torch.where(mask[None, :, None, None], cache_bytes.index_select(0, page), 0))
         return tail.view(cache.dtype)
 
 
@@ -188,8 +189,10 @@ class SoloSpecPreparation:
         self.offset = torch.zeros_like(requests.generation)
         self.records = GDNLayerRecords.allocate(
             (i for i, kind in enumerate(weights.config.layers) if kind == "linear_attention"),
-            1, device, key_heads=16, value_heads=48, width=verification_width)
-        self.convolution = torch.zeros((2, 10240, verification_width + 2), dtype=torch.bfloat16, device=device)
+            1, device, key_heads=weights.config.gdn_key_heads, value_heads=weights.config.gdn_value_heads,
+            width=verification_width)
+        self.convolution = torch.zeros(
+            (2, weights.config.gdn_conv_dim, verification_width + 2), dtype=torch.bfloat16, device=device)
         self.draft_pass = DraftPass(weights.draft.factors, self.convolution)
         self.selector = LiteTree(weights.draft.head, weights.tree.embed_tokens.weight, weights.config.draft.noise_token)
         self.forwards = SimpleNamespace(decoder=self.target, draft=self.proposer, context=None, markov=None)

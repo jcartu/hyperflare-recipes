@@ -15,6 +15,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load
 from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast, PreparedDraftDistribution
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.model import canonical_tree
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
 from hyperflare_recipes.components.paged_batch import BatchInputs
@@ -274,151 +275,167 @@ def test_captured_solospec_round_matches_compiled_execution(width):
     completion = CompletionOutputs.allocate((2, 1, 16 + width), device=device)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
     sequence = torch.ones(1, dtype=torch.int64, device=device)
+    gd = attach_recipe_grammar_delivery(
+        requests,
+        SimpleNamespace(speculative_round_shapes=((1, width, width),)),
+        completion,
+        frame=frame,
+    )
+    try:
+        with RecordedPreparationSession(
+            device=device, checkpoint=f"qwen-solospec-round-w{width}", workload_schema="qwen-solospec-round",
+            numerical_policy="default",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            owner = SoloSpecPreparation(weights, pool, requests, inputs, target_scratch, completion=completion,
+                frame=frame, sequence=sequence, session=session, workspace=arena, verification_width=width)
+            operation = owner.round(1, width, f"solospec.round.w{width}", target_token_capacity=width)
+            target, proposals, verify, commit = operation.operations
+            assert isinstance(target, PreparedSpeculativeDistributions)
+            assert target.grammar_delivery is gd
+            assert len(proposals) == width - 1
+            assert all(isinstance(p, PreparedDraftDistribution) and p.has_shortlist_scores for p in proposals)
+            assert isinstance(operation.proposal_block, PreparedDraftBlockBroadcast)
+            assert isinstance(verify, PreparedStochasticVerification)
+            assert isinstance(commit, PreparedSpeculativeCommit)
 
-    with RecordedPreparationSession(
-        device=device, checkpoint=f"qwen-solospec-round-w{width}", workload_schema="qwen-solospec-round",
-        numerical_policy="default",
-    ) as session:
-        arena = ScratchArena(device)
-        session.register_scratch(arena)
-        owner = SoloSpecPreparation(weights, pool, requests, inputs, target_scratch, completion=completion,
-            frame=frame, sequence=sequence, session=session, workspace=arena, verification_width=width)
-        operation = owner.round(1, width, f"solospec.round.w{width}", target_token_capacity=width)
-        target, proposals, verify, commit = operation.operations
-        assert isinstance(target, PreparedSpeculativeDistributions)
-        assert len(proposals) == width - 1
-        assert all(isinstance(p, PreparedDraftDistribution) and p.has_shortlist_scores for p in proposals)
-        assert isinstance(operation.proposal_block, PreparedDraftBlockBroadcast)
-        assert isinstance(verify, PreparedStochasticVerification)
-        assert isinstance(commit, PreparedSpeculativeCommit)
+            def gdn_of(decoder):
+                return next(layer.layer.linear_attn.operation for layer in decoder.layers
+                            if layer.layer.block_type == "linear_attention")
 
-        def gdn_of(decoder):
-            return next(layer.layer.linear_attn.operation for layer in decoder.layers
-                        if layer.layer.block_type == "linear_attention")
+            target_gdn, draft_gdn = gdn_of(operation.decoder), gdn_of(operation.draft.decoder)
+            if width == 8:
+                assert target_gdn.fused_verify_plan is not None and draft_gdn.fused_verify_plan is not None
+                assert target_gdn.recovered is None and draft_gdn.recovered is None
+            else:
+                assert target_gdn.fused_verify_plan is None and draft_gdn.fused_verify_plan is None
+                assert target_gdn.recovered is not None and draft_gdn.recovered is not None
 
-        target_gdn, draft_gdn = gdn_of(operation.decoder), gdn_of(operation.draft.decoder)
-        if width == 8:
-            assert target_gdn.fused_verify_plan is not None and draft_gdn.fused_verify_plan is not None
-            assert target_gdn.recovered is None and draft_gdn.recovered is None
-        else:
-            assert target_gdn.fused_verify_plan is None and draft_gdn.fused_verify_plan is None
-            assert target_gdn.recovered is not None and draft_gdn.recovered is not None
+            def observed_round():
+                proposal, (metadata, acceptance, committed) = operation._round()
+                return {
+                    "draft_input_ids": proposal.metadata.token_ids,
+                    "target_input_ids": metadata.token_ids,
+                    "candidates": proposal.candidates,
+                    "drafts": proposal.drafts,
+                    "draft_starts": proposal.metadata.starts,
+                    "target_starts": metadata.starts,
+                    "draft_lengths": proposal.metadata.lengths,
+                    "target_lengths": metadata.lengths,
+                    "offered_drafts": acceptance.offered_drafts,
+                    "accepted_drafts": acceptance.accepted_drafts,
+                    "acceptance_valid": acceptance.valid,
+                    "survival": acceptance.survival,
+                    "emitted_ids": committed.emitted_ids,
+                    "emitted_count": committed.emitted_count,
+                }
 
-        def observed_round():
-            proposal, (metadata, acceptance, committed) = operation._round()
-            return {
-                "draft_input_ids": proposal.metadata.token_ids,
-                "target_input_ids": metadata.token_ids,
-                "candidates": proposal.candidates,
-                "drafts": proposal.drafts,
-                "draft_starts": proposal.metadata.starts,
-                "target_starts": metadata.starts,
-                "draft_lengths": proposal.metadata.lengths,
-                "target_lengths": metadata.lengths,
-                "offered_drafts": acceptance.offered_drafts,
-                "accepted_drafts": acceptance.accepted_drafts,
-                "acceptance_valid": acceptance.valid,
-                "survival": acceptance.survival,
-                "emitted_ids": committed.emitted_ids,
-                "emitted_count": committed.emitted_count,
-            }
+            session.tune()
+            if width == 8:
+                assert target_gdn.fused_verify is not None and draft_gdn.fused_verify is not None
+            owner.release_examples()
 
-        session.tune()
-        if width == 8:
-            assert target_gdn.fused_verify is not None and draft_gdn.fused_verify is not None
-        owner.release_examples()
+            def mutable_tensors():
+                return {
+                    "pool": pool.backing, "key": key_cache, "value": value_cache,
+                    **{
+                        f"request.{name}": value
+                        for name, value in vars(requests).items()
+                        if isinstance(value, torch.Tensor)
+                    },
+                    "gd.last_commit_seq": gd.last_commit_seq,
+                    "gd.last_emitted_count": gd.last_emitted_count,
+                    "gd.last_emitted_tokens": gd.last_emitted_tokens,
+                    "owner.offset": owner.offset, "owner.generation": owner.generation,
+                    "rng.generation": owner.rng.generation, "rng.target_offset": owner.rng.target_offset,
+                    "frame": frame, "sequence": sequence, **completion.buffers(),
+                }
 
-        def mutable_tensors():
-            return {
-                "pool": pool.backing, "key": key_cache, "value": value_cache,
-                **{f"request.{name}": value for name, value in vars(requests).items()},
-                "owner.offset": owner.offset, "owner.generation": owner.generation,
-                "rng.generation": owner.rng.generation, "rng.target_offset": owner.rng.target_offset,
-                "frame": frame, "sequence": sequence, **completion.buffers(),
-            }
+            baseline = {name: value.clone() for name, value in mutable_tensors().items()}
 
-        baseline = {name: value.clone() for name, value in mutable_tensors().items()}
+            def restore(committed):
+                for name, value in mutable_tensors().items():
+                    value.copy_(baseline[name])
+                requests.consumed_tokens[0] = committed
 
-        def restore(committed):
-            for name, value in mutable_tensors().items():
-                value.copy_(baseline[name])
-            requests.consumed_tokens[0] = committed
+            def snapshot():
+                return {name: value.clone() for name, value in mutable_tensors().items()}
 
-        def snapshot():
-            return {name: value.clone() for name, value in mutable_tensors().items()}
+            def assert_state(actual, expected, *, caches=True):
+                for name, value in actual.items():
+                    if caches or name not in ("key", "value"):
+                        assert torch.equal(value, expected[name]), name
 
-        def assert_state(actual, expected, *, caches=True):
-            for name, value in actual.items():
-                if caches or name not in ("key", "value"):
-                    assert torch.equal(value, expected[name]), name
+            restore(130)
+            compiled = compile_forward(observed_round)
+            compiled()
+            restore(130)
+            graph = torch.cuda.CUDAGraph()
+            with session.capture(), torch.cuda.graph(graph):
+                output = compiled()
+            session.freeze()
 
-        restore(130)
-        compiled = compile_forward(observed_round)
-        compiled()
-        restore(130)
-        graph = torch.cuda.CUDAGraph()
-        with session.capture(), torch.cuda.graph(graph):
-            output = compiled()
-        session.freeze()
+            def replay():
+                allocated = torch.cuda.memory_allocated(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == allocated
+                return output
 
-        def replay():
-            allocated = torch.cuda.memory_allocated(device)
-            graph.replay()
-            torch.cuda.synchronize(device)
-            assert torch.cuda.memory_allocated(device) == allocated
-            return output
+            def assert_outputs(observed, expected, committed):
+                for name, value in observed.items():
+                    assert torch.equal(value, expected[name]), (committed, name)
+                    if value.is_floating_point():
+                        assert torch.isfinite(value).all(), (committed, name)
+                assert observed["draft_input_ids"][0].item() == 1234
+                assert observed["draft_input_ids"][1:].eq(MASK_ID).all()
+                assert observed["drafts"].shape == (1, width - 1)
+                assert observed["drafts"].ge(0).all() and observed["drafts"].lt(config.vocabulary).all()
+                assert not observed["drafts"].eq(MASK_ID).any()
+                assert observed["target_input_ids"][0].item() == 1234
+                assert torch.equal(observed["target_input_ids"][1:], observed["drafts"][0])
+                assert observed["candidates"][0, 0].item() == 1234
+                assert torch.equal(observed["candidates"][0, 1:], observed["drafts"][0])
+                assert observed["draft_starts"].item() == observed["target_starts"].item() == committed
+                assert observed["draft_lengths"].item() == observed["target_lengths"].item() == width
+                assert observed["acceptance_valid"].all()
+                assert observed["offered_drafts"].item() == width - 1
+                assert 0 <= observed["accepted_drafts"].item() <= width - 1
+                assert 1 <= observed["emitted_count"].item() <= width
+                assert requests.error_code.item() == 0
 
-        def assert_outputs(observed, expected, committed):
-            for name, value in observed.items():
-                assert torch.equal(value, expected[name]), (committed, name)
-                if value.is_floating_point():
-                    assert torch.isfinite(value).all(), (committed, name)
-            assert observed["draft_input_ids"][0].item() == 1234
-            assert observed["draft_input_ids"][1:].eq(MASK_ID).all()
-            assert observed["drafts"].shape == (1, width - 1)
-            assert observed["drafts"].ge(0).all() and observed["drafts"].lt(config.vocabulary).all()
-            assert not observed["drafts"].eq(MASK_ID).any()
-            assert observed["target_input_ids"][0].item() == 1234
-            assert torch.equal(observed["target_input_ids"][1:], observed["drafts"][0])
-            assert observed["candidates"][0, 0].item() == 1234
-            assert torch.equal(observed["candidates"][0, 1:], observed["drafts"][0])
-            assert observed["draft_starts"].item() == observed["target_starts"].item() == committed
-            assert observed["draft_lengths"].item() == observed["target_lengths"].item() == width
-            assert observed["acceptance_valid"].all()
-            assert observed["offered_drafts"].item() == width - 1
-            assert 0 <= observed["accepted_drafts"].item() <= width - 1
-            assert 1 <= observed["emitted_count"].item() <= width
-            assert requests.error_code.item() == 0
+            table_columns = torch.arange(TABLE_PAGES * PAGE_TOKENS, device=device)
+            physical = pages[0, table_columns // PAGE_TOKENS].long() * PAGE_TOKENS + table_columns % PAGE_TOKENS
+            # Unaligned, page-aligned, and page-crossing complete rounds after a committed prefix.
+            for committed in (1, 125, 127, 128, 130, 255, 300):
+                restore(committed)
+                expected = {name: value.clone() for name, value in compiled().items()}
+                expected_state = snapshot()
+                restore(committed)
+                assert_outputs(replay(), expected, committed)
+                assert_state(snapshot(), expected_state)
 
-        table_columns = torch.arange(TABLE_PAGES * PAGE_TOKENS, device=device)
-        physical = pages[0, table_columns // PAGE_TOKENS].long() * PAGE_TOKENS + table_columns % PAGE_TOKENS
-        # Unaligned, page-aligned, and page-crossing complete rounds after a committed prefix.
-        for committed in (1, 125, 127, 128, 130, 255, 300):
-            restore(committed)
-            expected = {name: value.clone() for name, value in compiled().items()}
-            expected_state = snapshot()
-            restore(committed)
-            assert_outputs(replay(), expected, committed)
-            assert_state(snapshot(), expected_state)
-
-            # Stale draft scratch and rows beyond the verification block cannot affect the round.
-            restore(committed)
-            owner.convolution.fill_(float("nan"))
-            uncommitted = physical[committed + width:]
-            poisoned = {}
-            for name, cache in (("key", key_cache), ("value", value_cache)):
-                cache.view(torch.uint8).view(-1, KV_HEADS, DIM)[uncommitted] = FP8_NAN
-                poisoned[name] = cache.clone()
-            assert_outputs(replay(), expected, committed)
-            observed_state = snapshot()
-            assert_state(observed_state, expected_state, caches=False)
-            verified = physical[:committed + width]
-            for name, cache in (("key", key_cache), ("value", value_cache)):
-                actual_rows = cache.view(torch.uint8).view(-1, KV_HEADS, DIM)
-                expected_rows = expected_state[name].view(torch.uint8).view(-1, KV_HEADS, DIM)
-                poisoned_rows = poisoned[name].view(torch.uint8).view(-1, KV_HEADS, DIM)
-                assert torch.equal(actual_rows[verified], expected_rows[verified]), (committed, name)
-                assert torch.equal(actual_rows[uncommitted], poisoned_rows[uncommitted]), (committed, name)
-        graph.reset()
+                # Stale draft scratch and rows beyond the verification block cannot affect the round.
+                restore(committed)
+                owner.convolution.fill_(float("nan"))
+                uncommitted = physical[committed + width:]
+                poisoned = {}
+                for name, cache in (("key", key_cache), ("value", value_cache)):
+                    cache.view(torch.uint8).view(-1, KV_HEADS, DIM)[uncommitted] = FP8_NAN
+                    poisoned[name] = cache.clone()
+                assert_outputs(replay(), expected, committed)
+                observed_state = snapshot()
+                assert_state(observed_state, expected_state, caches=False)
+                verified = physical[:committed + width]
+                for name, cache in (("key", key_cache), ("value", value_cache)):
+                    actual_rows = cache.view(torch.uint8).view(-1, KV_HEADS, DIM)
+                    expected_rows = expected_state[name].view(torch.uint8).view(-1, KV_HEADS, DIM)
+                    poisoned_rows = poisoned[name].view(torch.uint8).view(-1, KV_HEADS, DIM)
+                    assert torch.equal(actual_rows[verified], expected_rows[verified]), (committed, name)
+                    assert torch.equal(actual_rows[uncommitted], poisoned_rows[uncommitted]), (committed, name)
+            graph.reset()
+    finally:
+        gd.close()
     print(f"device={torch.cuda.get_device_name(device)} width={width} "
           f"peak_allocated_gib={torch.cuda.max_memory_allocated(device) / 2**30:.2f}", flush=True)

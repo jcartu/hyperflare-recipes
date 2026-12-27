@@ -221,7 +221,7 @@ class PreparationConfig(BasePreparationConfig):
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("draft head quantization requires DFlash or DFlash2")
         if self.parameters.solospec:
-            self.parameters.validate_solospec()
+            self.parameters.validate_solospec_parameters()
             if selection is not None and selection.speculation_study:
                 raise ValueError("SoloSpec does not use the DFlash2 speculation study")
             if self.draft_snapshot is None:
