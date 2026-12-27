@@ -37,6 +37,20 @@ def _is_8byte_aligned_base(tensor: torch.Tensor) -> bool:
     return True
 
 
+@torch.library.custom_op(
+    "flare::ring_commit_require_u64_aligned",
+    mutates_args=("backing",),
+)
+def _require_u64_aligned(backing: torch.Tensor, staging: torch.Tensor) -> None:
+    if backing.data_ptr() % 8 != 0 or staging.data_ptr() % 8 != 0:
+        raise ValueError("compiled u64 ring commit requires 8-byte-aligned backing and staging bases")
+
+
+@_require_u64_aligned.register_fake
+def _require_u64_aligned_fake(backing: torch.Tensor, staging: torch.Tensor) -> None:
+    return None
+
+
 @triton.jit
 def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.constexpr,
             STAGED_STRIDE: tl.constexpr, REGION_STRIDE: tl.constexpr,
@@ -76,7 +90,10 @@ class PreparedRingCommit:
     records are preserved; when an accepted prefix exceeds ``window_tokens``,
     only its last ``window_tokens`` records are written. The kernel receives the
     complete ``uint8`` backing tensor directly so compiled forwards mutate it
-    in place.
+    in place. Compiled ``torch.compile`` and ``aot_forward`` paths select
+    64-bit word transfers when the prepared geometry and tensor strides are
+    8-byte aligned and guard base-pointer alignment before launch, raising
+    ``ValueError`` instead of issuing misaligned 64-bit loads or stores.
     """
 
     def __init__(self, backing, offsets, rows, starts, *, token_capacity, window_tokens, record_bytes, staging=None):
@@ -155,6 +172,12 @@ class PreparedRingCommit:
         block = self._u64_block if use_u64 else self._byte_block
         if block > _MAX_TRITON_BLOCK:
             raise ValueError("ring commit record exceeds Triton block size limit")
+        if use_u64 and (
+            torch.compiler.is_dynamo_compiling()
+            or detect_fake_mode(backing) is not None
+            or detect_fake_mode(staging) is not None
+        ):
+            _require_u64_aligned(backing, staging)
 
         with _launch_device_context(self.backing):
             torch.library.wrap_triton(_commit)[self.grid](

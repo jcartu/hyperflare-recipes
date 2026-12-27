@@ -282,5 +282,50 @@ def test_inductor_commits_in_place(request_major):
         assert "clone" not in code
         assert "aten.copy_" not in code
         assert "empty_strided_cuda(" not in code
+    joined = "\n".join(codes)
+    assert "ring_commit_require_u64_aligned" in joined
+    assert "def _commit(" in joined
+    assert "'USE_U64': True" in joined
     assert operation.backing is backing and backing.data_ptr() == pointer
     assert torch.equal(backing.cpu(), expected)
+
+
+@torch.no_grad()
+def test_inductor_rejects_unaligned_staging_base_for_u64():
+    device = torch.device("cuda:0")
+    window, capacity, record = 3, 5, 528
+    offsets = (256, 2304)
+    batch = 5
+    rows = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64, device=device)
+    starts = torch.tensor([1, 4, 2, 1, 2**32 + 1], dtype=torch.int64, device=device)
+    counts = torch.tensor([3, 0, 2, capacity, 4], dtype=torch.int32, device=device)
+    backing = torch.full((5, 4096), 0xA5, dtype=torch.uint8, device=device)
+    operation = PreparedRingCommit(backing, offsets, rows, starts, token_capacity=capacity,
+                                   window_tokens=window, record_bytes=record).functional()
+    width = operation.staging_shape[2]
+    workspace = torch.full((len(offsets), batch + 1, width + 16), 0xCC, dtype=torch.uint8, device=device)
+    unaligned_staging = workspace[:, :batch, 1:1 + width]
+    aligned_staging = workspace[:, :batch, 8:8 + width]
+    assert unaligned_staging.data_ptr() % 8 == 1
+    assert aligned_staging.data_ptr() % 8 == 0
+
+    @torch.compile(fullgraph=True, dynamic=False)
+    def forward(staging):
+        operation(counts, staging=staging, rows=rows, starts=starts)
+
+    before = backing.cpu().clone()
+    with pytest.raises(ValueError, match="8-byte-aligned"):
+        forward(unaligned_staging)
+    torch.cuda.synchronize()
+    assert torch.equal(backing.cpu(), before)
+
+    aligned_staging.copy_(torch.arange(aligned_staging.numel(), device=device).remainder(251).byte().view_as(aligned_staging))
+    forward(aligned_staging)
+    torch.cuda.synchronize()
+    assert not torch.equal(backing.cpu(), before)
+
+    after_aligned = backing.cpu().clone()
+    with pytest.raises(ValueError, match="8-byte-aligned"):
+        forward(unaligned_staging)
+    torch.cuda.synchronize()
+    assert torch.equal(backing.cpu(), after_aligned)

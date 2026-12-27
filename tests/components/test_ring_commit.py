@@ -188,3 +188,45 @@ def test_interpreted_request_major_commit_matches_sequential_writes(
     rows, starts, counts = torch.tensor(requests, dtype=torch.int64).unbind(1)
     operation(counts.to(count_dtype), staging=staging, rows=rows, starts=starts)
     assert torch.equal(storage, expected)
+
+
+def test_compiled_u64_alignment_guard_behavior_and_tracing():
+    backing_buf = torch.zeros((4, 64), dtype=torch.uint8)
+    staging_buf = torch.zeros((2, 2, 128), dtype=torch.uint8)
+    ring_commit._require_u64_aligned(backing_buf[:, 8:56], staging_buf[:, :, 8:120])
+    with pytest.raises(ValueError, match="8-byte-aligned"):
+        ring_commit._require_u64_aligned(backing_buf[:, 8:56], staging_buf[:, :, 1:113])
+    with pytest.raises(ValueError, match="8-byte-aligned"):
+        ring_commit._require_u64_aligned(backing_buf[:, 1:49], staging_buf[:, :, 8:120])
+
+    device = torch.device("cuda:0")
+    with FakeTensorMode():
+        backing = torch.empty_strided((4, 128), (128, 1), dtype=torch.uint8, device=device)
+        rows = torch.empty(2, dtype=torch.int64, device=device)
+        starts = torch.empty_like(rows)
+        counts = torch.empty_like(rows, dtype=torch.int32)
+        workspace = torch.empty((2, 2, 8 * 16), dtype=torch.uint8, device=device)
+        operation_u64 = ring_commit.PreparedRingCommit(
+            backing, (8, 64), rows, starts, token_capacity=5, window_tokens=3, record_bytes=16, staging=workspace
+        ).functional()
+        byte_workspace = torch.empty((2, 2, 8 * 13), dtype=torch.uint8, device=device)
+        operation_byte = ring_commit.PreparedRingCommit(
+            backing, (8, 64), rows, starts, token_capacity=5, window_tokens=3, record_bytes=13, staging=byte_workspace
+        ).functional()
+
+    gm_u64 = make_fx(
+        lambda c, s, r, st: operation_u64(c, staging=s, rows=r, starts=st),
+        tracing_mode="fake",
+    )(counts, workspace, rows, starts)
+    targets_u64 = [str(node.target) for node in gm_u64.graph.nodes]
+    guard_idx = next(i for i, t in enumerate(targets_u64) if "ring_commit_require_u64_aligned" in t)
+    kernel_idx = next(i for i, t in enumerate(targets_u64) if "triton_kernel_wrapper" in t)
+    assert guard_idx < kernel_idx
+
+    gm_byte = make_fx(
+        lambda c, s, r, st: operation_byte(c, staging=s, rows=r, starts=st),
+        tracing_mode="fake",
+    )(counts, byte_workspace, rows, starts)
+    targets_byte = [str(node.target) for node in gm_byte.graph.nodes]
+    assert not any("ring_commit_require_u64_aligned" in t for t in targets_byte)
+    assert any("triton_kernel_wrapper" in t for t in targets_byte)

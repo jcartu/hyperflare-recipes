@@ -1197,7 +1197,10 @@
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
 
 [ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
-    `tests/components/test_ring_commit_cuda.py` with qualification-enabled
-    Heliopause on discrete SM103 and SM121 hardware. Close once byte parity,
-    staging reuse after commit, and stable replay allocations pass across all
-    cases on both architectures.
+    (1) `tests/components/test_ring_commit_cuda.py` with qualification-enabled
+    Heliopause on discrete SM103 and SM121 hardware, (2) a Layer-3 TP=4
+    `DeepSeek-V4.1-Flash-1214` `ignition export` and live `flare run CORE`
+    serving check exercising the ring-commit path, and (3) standalone multi-GPU
+    dispatch on a non-zero CUDA device (`cuda:1`). Close once byte parity,
+    staging reuse after commit, stable replay allocations, non-zero device
+    dispatch, and live serving verification pass across all targets.
