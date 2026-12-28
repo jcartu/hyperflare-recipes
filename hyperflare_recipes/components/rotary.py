@@ -91,12 +91,22 @@ class PreparedRotaryAngles:
 
     def __call__(self, positions=None):
         positions = self.positions if positions is None else positions
+        if positions.ndim != 1 or (positions.stride(0) != 1 and positions.numel() > 1):
+            raise ValueError("rotary angles require a contiguous 1D positions tensor")
+        if positions.device != self.frequencies.device:
+            raise ValueError("rotary positions and frequencies must be on the same device")
+        rows = positions.shape[0]
         values = self.values
         if values is None:
-            shape = (self.rows, 64) if self.split else (self.rows, 32, 2)
+            shape = (rows, 64) if self.split else (rows, 32, 2)
             values = torch.empty(shape, dtype=torch.float32, device=positions.device)
-        torch.library.wrap_triton(_angles)[(positions.numel(),)](
-            positions, self.frequencies, values, self.split)
+        elif rows != values.shape[0]:
+            raise ValueError(
+                f"rotary positions length {rows} does not match allocated angles rows {values.shape[0]}"
+            )
+        if not isinstance(rows, int) or rows > 0:
+            torch.library.wrap_triton(_angles)[(rows,)](
+                positions, self.frequencies, values, self.split)
         return values
 
     def apply(self, tensor, values=None, *, inverse=False):

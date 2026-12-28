@@ -23,7 +23,7 @@ def test_ergo_qk_norm_rope_kernels_sm120_ptx_emit_evict_first():
             {
                 "qkv_ptr": "*bf16", "qkv_stride": "i64", "positions_ptr": "*i64",
                 "q_weight_ptr": "*fp32", "k_weight_ptr": "*fp32",
-                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64",
+                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64", "cos_sin_rows": "i64",
                 "q_out_ptr": "*bf16", "q_out_stride": "i64",
                 "k_out_ptr": "*bf16", "k_out_stride": "i64",
                 "v_out_ptr": "*bf16", "v_out_stride": "i64", "num_tokens": "i32",
@@ -36,7 +36,7 @@ def test_ergo_qk_norm_rope_kernels_sm120_ptx_emit_evict_first():
             {
                 "qkv_ptr": "*bf16", "qkv_stride": "i64", "positions_ptr": "*i64",
                 "q_weight_ptr": "*fp32", "k_weight_ptr": "*fp32",
-                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64",
+                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64", "cos_sin_rows": "i64",
                 "q_out_ptr": "*bf16", "q_out_stride": "i64",
                 "k_cache_ptr": "*bf16", "k_cache_s0": "i64", "k_cache_s1": "i64", "k_cache_s2": "i64",
                 "v_cache_ptr": "*bf16", "v_cache_s0": "i64", "v_cache_s1": "i64", "v_cache_s2": "i64",
@@ -50,7 +50,7 @@ def test_ergo_qk_norm_rope_kernels_sm120_ptx_emit_evict_first():
             {
                 "qkv_ptr": "*bf16", "qkv_stride": "i64", "positions_ptr": "*i64",
                 "q_weight_ptr": "*fp32", "k_weight_ptr": "*fp32",
-                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64",
+                "cos_sin_ptr": "*fp32", "cos_sin_stride": "i64", "cos_sin_rows": "i64",
                 "q_out_ptr": "*bf16", "q_out_stride": "i64",
                 "k_out_ptr": "*bf16", "k_out_stride": "i64",
                 "v_out_ptr": "*bf16", "v_out_stride": "i64",

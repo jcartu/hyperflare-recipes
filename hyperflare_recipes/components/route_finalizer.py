@@ -17,21 +17,23 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 def _normalize_weight_sum(routes, gain, weights, ids, valid_tokens, output,
                           HIDDEN: tl.constexpr, TOP_K: tl.constexpr, EXPERTS: tl.constexpr, EPS: tl.constexpr,
                           BLOCK: tl.constexpr):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, BLOCK)
     slots = tl.arange(0, TOP_K)
-    valid = token < tl.load(valid_tokens)
-    expert_ids = tl.load(ids + token * TOP_K + slots)
+    slots_i64 = slots.to(tl.int64)
+    columns_i64 = columns.to(tl.int64)
+    valid = token < tl.load(valid_tokens).to(tl.int64)
+    expert_ids = tl.load(ids + token * TOP_K + slots_i64)
     route_valid = valid & (expert_ids >= 0) & (expert_ids < EXPERTS)
-    x = tl.load(routes + (token * TOP_K + slots[:, None]) * HIDDEN + columns[None, :],
+    x = tl.load(routes + (token * TOP_K + slots_i64[:, None]) * HIDDEN + columns_i64[None, :],
                 mask=route_valid[:, None] & (columns[None, :] < HIDDEN), other=0).to(tl.float32)
-    scale = tl.load(gain + columns, mask=columns < HIDDEN, other=0).to(tl.float32)
+    scale = tl.load(gain + columns_i64, mask=columns < HIDDEN, other=0).to(tl.float32)
     # The centered gain addition and the scaled input each round to BF16.
     scale = (1.0 + scale).to(tl.bfloat16).to(tl.float32)
     x = (x * scale[None, :]).to(tl.bfloat16).to(tl.float32)
     variance = tl.sum(x * x, axis=1) / HIDDEN
     normalized = (x * tl.rsqrt(variance[:, None] + EPS)).to(tl.bfloat16).to(tl.float32)
-    weight = tl.load(weights + token * TOP_K + slots)
+    weight = tl.load(weights + token * TOP_K + slots_i64)
     weighted = (normalized * weight[:, None]).to(tl.bfloat16).to(tl.float32)
     remaining = tl.where(route_valid, expert_ids, 2147483647)
     total = tl.full((BLOCK,), 0, tl.float32)
@@ -42,7 +44,7 @@ def _normalize_weight_sum(routes, gain, weights, ids, valid_tokens, output,
         contribution = tl.sum(tl.where(selected[:, None], weighted, 0.), axis=0)
         total = (total + contribution).to(tl.bfloat16).to(tl.float32)
         remaining = tl.where(selected, 2147483647, remaining)
-    tl.store(output + token * HIDDEN + columns, total, mask=columns < HIDDEN)
+    tl.store(output + token * HIDDEN + columns_i64, total, mask=columns < HIDDEN)
 
 
 class PreparedRouteFinalizer:

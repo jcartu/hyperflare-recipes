@@ -47,6 +47,7 @@ def _ergo_qk_norm_rope_pair(
     k_weight_ptr,
     cos_sin_ptr,
     cos_sin_stride,
+    cos_sin_rows,
     tokens,
     tok64,
     token_mask,
@@ -88,9 +89,11 @@ def _ergo_qk_norm_rope_pair(
             sin = libdevice.sin(angles).to(tl.float32)
         else:
             pos = tl.load(positions_ptr + tokens, mask=token_mask, other=0).to(tl.int64)[:, None]
-            cs = cos_sin_ptr + pos * cos_sin_stride + pairs
-            cos = tl.load(cs, mask=mask, other=1.0).to(tl.float32)
-            sin = tl.load(cs + half, mask=mask, other=0.0).to(tl.float32)
+            pos_valid = mask & (pos >= 0) & (pos < cos_sin_rows)
+            safe_pos = tl.where(pos_valid, pos, 0)
+            cs = cos_sin_ptr + safe_pos * cos_sin_stride + pairs
+            cos = tl.load(cs, mask=pos_valid, other=1.0).to(tl.float32)
+            sin = tl.load(cs + half, mask=pos_valid, other=0.0).to(tl.float32)
         r0 = f0 * cos - f1 * sin
         r1 = f1 * cos + f0 * sin
         n0 = r0.to(out_ty)
@@ -107,6 +110,7 @@ def _ergo_qk_norm_rope_kernel(
     k_weight_ptr,
     cos_sin_ptr,
     cos_sin_stride,
+    cos_sin_rows,
     q_out_ptr,
     q_out_stride,
     k_out_ptr,
@@ -146,6 +150,7 @@ def _ergo_qk_norm_rope_kernel(
         k_weight_ptr,
         cos_sin_ptr,
         cos_sin_stride,
+        cos_sin_rows,
         tokens,
         tok64,
         token_mask,
@@ -177,6 +182,7 @@ def _ergo_qk_norm_rope_scatter_kernel(
     k_weight_ptr,
     cos_sin_ptr,
     cos_sin_stride,
+    cos_sin_rows,
     q_out_ptr,
     q_out_stride,
     k_cache_ptr,
@@ -239,6 +245,7 @@ def _ergo_qk_norm_rope_scatter_kernel(
         k_weight_ptr,
         cos_sin_ptr,
         cos_sin_stride,
+        cos_sin_rows,
         tokens,
         tok64,
         token_mask,
@@ -277,6 +284,7 @@ def _ergo_qk_norm_rope_scatter_out_kernel(
     k_weight_ptr,
     cos_sin_ptr,
     cos_sin_stride,
+    cos_sin_rows,
     q_out_ptr,
     q_out_stride,
     k_out_ptr,
@@ -340,6 +348,7 @@ def _ergo_qk_norm_rope_scatter_out_kernel(
         k_weight_ptr,
         cos_sin_ptr,
         cos_sin_stride,
+        cos_sin_rows,
         tokens,
         tok64,
         token_mask,
@@ -415,16 +424,36 @@ def ergo_qk_norm_rope(
     apply_rope = cos_sin_cache is not None
     use_inv_freq = False
     if apply_rope:
-        if positions is None or positions.ndim != 1 or positions.shape[0] < qkv.shape[0]:
-            raise ValueError("RoPE layers require 1D positions with length >= num_tokens")
+        if (
+            positions is None
+            or positions.ndim != 1
+            or positions.shape[0] < qkv.shape[0]
+            or (positions.stride(0) != 1 and positions.numel() > 1)
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != qkv.device
+        ):
+            raise ValueError(
+                "RoPE layers require contiguous 1D int32/int64 positions on qkv.device with length >= num_tokens"
+            )
+        if cos_sin_cache.device != qkv.device:
+            raise ValueError("cos_sin_cache must be on the same device as qkv")
         if (
             cos_sin_cache.ndim == 1
             and cos_sin_cache.shape[0] == head_dim // 2
             and cos_sin_cache.dtype in (torch.float64, torch.float32)
+            and (cos_sin_cache.stride(0) == 1 or cos_sin_cache.numel() <= 1)
         ):
             use_inv_freq = True
-        elif cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != head_dim or cos_sin_cache.dtype != torch.float32:
-            raise ValueError("cos_sin_cache must be FP64/FP32 [head_dim//2] inv_freq or FP32 [max_position, head_dim]")
+        elif (
+            cos_sin_cache.ndim != 2
+            or cos_sin_cache.shape[1] != head_dim
+            or cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.stride(1) != 1
+        ):
+            raise ValueError(
+                "cos_sin_cache must be contiguous FP64/FP32 [head_dim//2] inv_freq "
+                "or row-contiguous FP32 [max_position, head_dim]"
+            )
 
     cache_flags = (k_cache is not None, v_cache is not None, cache_slots is not None)
     if any(cache_flags) and not all(cache_flags):
@@ -477,6 +506,7 @@ def ergo_qk_norm_rope(
                 k_weight,
                 cos_sin_cache if apply_rope else q_weight,
                 cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
+                cos_sin_cache.shape[0] if (apply_rope and not use_inv_freq) else 0,
                 q_flat,
                 q_flat.stride(0),
                 k_cache,
@@ -514,6 +544,7 @@ def ergo_qk_norm_rope(
             k_weight,
             cos_sin_cache if apply_rope else q_weight,
             cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
+            cos_sin_cache.shape[0] if (apply_rope and not use_inv_freq) else 0,
             q_flat,
             q_flat.stride(0),
             k_flat,
@@ -556,6 +587,7 @@ def ergo_qk_norm_rope(
         k_weight,
         cos_sin_cache if apply_rope else q_weight,
         cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
+        cos_sin_cache.shape[0] if (apply_rope and not use_inv_freq) else 0,
         q_flat,
         q_flat.stride(0),
         k_flat,

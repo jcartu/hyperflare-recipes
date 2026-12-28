@@ -37,7 +37,7 @@ def test_ergo_qk_norm_rope_scatter_evict_first_ptx_parity_and_cudagraph():
     block_t = 16 if tokens >= 64 else 4
     grid = (triton.cdiv(tokens, block_t), q_heads + 2 * kv_heads)
     compiled = eq._ergo_qk_norm_rope_scatter_kernel[grid](
-        qkv, qkv.stride(0), positions, qw, kw, cos_sin, cos_sin.stride(0),
+        qkv, qkv.stride(0), positions, qw, kw, cos_sin, cos_sin.stride(0), cos_sin.shape[0],
         q_out, q_out.stride(0),
         k_cache, k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
         v_cache, v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
