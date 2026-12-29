@@ -2921,11 +2921,13 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_default, slots_default) == (
         1,
         2,
+        3,
         4,
         6,
         8,
         12,
         16,
+        18,
         24,
         32,
         256,
@@ -2950,6 +2952,7 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_capped, slots_capped) == (
         1,
         2,
+        3,
         4,
         6,
         8,
@@ -3304,7 +3307,7 @@ def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
     cfg_7 = PreparationConfig(parameters=params_7, devices=(0,))
     assert cfg_7.mtp is True
     assert cfg_7.max_draft_tokens == 7
-    assert cfg_7.speculative_widths == (1, 2, 4, 8)
+    assert cfg_7.speculative_widths == (1, 2, 3, 4, 5, 8)
     assert (8, 8) in cfg_7.speculative_shapes
     assert cfg_7.completion_token_capacity == 8
 
