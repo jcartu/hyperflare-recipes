@@ -203,16 +203,37 @@ class VisionScratch:
 
         features = patches // 4
         windows = window_capacity(patches, 1)
+        patches_buf = zeros((patches, PIXEL_WIDTH))
+        hidden_buf = zeros((patches, VISION_HIDDEN))
+        if buffers is not None:
+            # Allocate the wider MLP intermediate tensor first so GraphBufferPool's
+            # chunk accommodates the narrower attention intermediates when forked.
+            mlp_cursor = buffers.fork()
+            intermediate_buf = mlp_cursor.zeros((patches, VISION_INTERMEDIATE), torch.bfloat16)
+            attn_cursor = buffers.fork()
+            qkv_buf = attn_cursor.zeros((patches, 3 * VISION_HIDDEN), torch.bfloat16)
+            query_buf = attn_cursor.zeros((patches, VISION_HEADS, VISION_HEAD_DIM), torch.bfloat16)
+            key_buf = attn_cursor.zeros((patches, VISION_HEADS, VISION_HEAD_DIM), torch.bfloat16)
+            value_buf = attn_cursor.zeros((patches, VISION_HEADS, VISION_HEAD_DIM), torch.bfloat16)
+            attended_buf = attn_cursor.zeros((patches, VISION_HIDDEN), torch.bfloat16)
+            buffers.join(mlp_cursor, attn_cursor)
+        else:
+            qkv_buf = zeros((patches, 3 * VISION_HIDDEN))
+            query_buf = zeros((patches, VISION_HEADS, VISION_HEAD_DIM))
+            key_buf = zeros((patches, VISION_HEADS, VISION_HEAD_DIM))
+            value_buf = zeros((patches, VISION_HEADS, VISION_HEAD_DIM))
+            attended_buf = zeros((patches, VISION_HIDDEN))
+            intermediate_buf = zeros((patches, VISION_INTERMEDIATE))
         return cls(
-            patches=zeros((patches, PIXEL_WIDTH)),
-            hidden=zeros((patches, VISION_HIDDEN)),
-            qkv=zeros((patches, 3 * VISION_HIDDEN)),
-            query=zeros((patches, VISION_HEADS, VISION_HEAD_DIM)),
-            key=zeros((patches, VISION_HEADS, VISION_HEAD_DIM)),
-            value=zeros((patches, VISION_HEADS, VISION_HEAD_DIM)),
-            attended=zeros((patches, VISION_HIDDEN)),
+            patches=patches_buf,
+            hidden=hidden_buf,
+            qkv=qkv_buf,
+            query=query_buf,
+            key=key_buf,
+            value=value_buf,
+            attended=attended_buf,
             projected=zeros((patches, VISION_HIDDEN)),
-            intermediate=zeros((patches, VISION_INTERMEDIATE)),
+            intermediate=intermediate_buf,
             merged=zeros((features, MERGED_HIDDEN)),
             adapter_intermediate=zeros((features, ADAPTER_HIDDEN)),
             adapted=zeros((features, ADAPTER_HIDDEN)),

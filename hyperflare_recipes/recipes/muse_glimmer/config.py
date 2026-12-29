@@ -78,6 +78,16 @@ def _is_mxfp8_entry(entry: object) -> bool:
     return group == 32 or (group is None and block == [1, 32])
 
 
+def _is_tensor_fp8_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, Mapping)
+        and entry.get("quant_algo") == "FP8"
+        and entry.get("group_size") is None
+        and entry.get("weight_scale_encoding") is None
+        and entry.get("weight_block_size") is None
+    )
+
+
 def _layer_format_tag(entry: object) -> str | None:
     if _is_nvfp4_entry(entry, "W4A16_NVFP4"):
         return "w4a16_nvfp4"
@@ -141,10 +151,21 @@ class ModelConfig:
 
         quant, kv_algo = glimmer_quantized_layers(config)
         embed_name = PREFIX + ".embed_tokens"
-        if embed_name in quant and not _is_nvfp4_entry(quant[embed_name], "W4A16_NVFP4"):
-            raise ValueError(f"{embed_name} requires ModelOpt W4A16_NVFP4 (group size 16) or unquantized BF16")
-        if "lm_head" in quant and _layer_format_tag(quant["lm_head"]) is None:
-            raise ValueError("lm_head requires ModelOpt W4A16_NVFP4 (group size 16), MXFP8 (group size 32), or BF16")
+        if embed_name in quant and not (
+            _is_nvfp4_entry(quant[embed_name], "W4A16_NVFP4")
+            or _is_nvfp4_entry(quant[embed_name], "NVFP4")
+        ):
+            raise ValueError(
+                f"{embed_name} requires ModelOpt W4A16_NVFP4 or NVFP4 (group size 16) or unquantized BF16"
+            )
+        if (
+            "lm_head" in quant
+            and _layer_format_tag(quant["lm_head"]) is None
+            and not _is_tensor_fp8_entry(quant["lm_head"])
+        ):
+            raise ValueError(
+                "lm_head requires ModelOpt W4A16_NVFP4 (group size 16), MXFP8 (group size 32), per-tensor FP8, or BF16"
+            )
         for layer in range(c["num_hidden_layers"]):
             base = f"{PREFIX}.layers.{layer}"
             qkvg_tags = []
