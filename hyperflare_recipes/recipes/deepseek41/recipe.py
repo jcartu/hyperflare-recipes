@@ -43,11 +43,13 @@ from .config import (
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
+    TRELLISMX_DUO_LAYOUTS,
     dcp_page_tokens,
     is_dcp_roce_topology,
     is_sm121_topology,
     validate_dcp_degree,
     validate_dcp_topology,
+    validate_trellismx_duo_layout,
 )
 
 
@@ -234,6 +236,16 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    engram_presharded: str | None = param(
+        None,
+        flag="--engram-presharded",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a JSON manifest mapping DeepSeek V4.1 Engram layers and canonical LCM buckets to pre-sharded blob spans (omitting unsharded Engram shards)",
+        status_label=lambda v: f"pre-sharded Engram ({Path(v).name})" if v else None,
+    )
     packed_prefill: bool = param(
         False,
         flag="--packed-prefill",
@@ -278,6 +290,15 @@ class DeepSeek41Parameters(RecipeParameters):
              " resident entries in a unified offload+resident export",
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
+    )
+    trellismx_duo_layout: str | None = param(
+        None,
+        flag="--trellismx-duo-layout",
+        choices=TRELLISMX_DUO_LAYOUTS,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="share TrellisMX weights across LCM=2 deployments with 512-row local Engram projection",
+        status_label=lambda v: f"TrellisMX DUO layout ({v})" if v is not None else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
@@ -342,6 +363,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or self.resident_max_concurrency < 1
         ):
             raise ValueError("resident_max_concurrency must be a positive integer")
+        if self.trellismx_duo_layout is not None and self.trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+            raise ValueError(
+                f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {self.trellismx_duo_layout!r}"
+            )
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -446,12 +471,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 and _trellismx_sidecar_bytes(context.checkpoint) is not None
             )
         )
+        if self.trellismx_duo_layout is not None and not is_trellismx:
+            raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
         multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
+        is_discrete_sm120 = not gpus or all(
+            gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+            for gpu in gpus
+        )
         policy = DeepSeek41TP3Policy.resolve(
             world_size=world,
             prefill_chunk_size=self.prefill_chunk,
@@ -466,12 +497,16 @@ class DeepSeek41Parameters(RecipeParameters):
             is_sm103=is_sm103,
             is_sm121=resolved_sm121,
             is_roce=resolved_roce,
+            is_discrete_sm120=is_discrete_sm120,
             tiered_offload=offload_enabled,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
+            lcm_shards=lcm_shards,
             trellismx=is_trellismx,
+            is_exl3=bool(context is not None and _is_exl3_checkpoint(context.checkpoint)),
             dcp=self.dcp_enabled,
             dcp_degree=self.dcp_degree,
+            trellismx_duo_layout=self.trellismx_duo_layout,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
@@ -544,6 +579,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size in (2, 3, 4) and size % req_d == 0)
             else:
                 sizes = tuple(size for size in sizes if size in (2, 3, 4))
+        if self.trellismx_duo_layout is not None:
+            allow_tp1 = self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
+            allowed_duo = (1, 2) if allow_tp1 else (2,)
+            sizes = tuple(size for size in sizes if size in allowed_duo)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -627,6 +666,14 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.engram_presharded is not None:
+            engram_manifest = Path(self.engram_presharded).expanduser()
+            if not engram_manifest.is_file():
+                raise UsageError(f"--engram-presharded file does not exist: {engram_manifest}")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --engram-presharded")
+            if _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
         if self.zero_rep_attention and (
             not self.row_shard_attention
             or self.multi_host
@@ -685,6 +732,42 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
             raise UsageError("--resident-max-concurrency cannot accompany --offload-max-concurrency")
+        if self.trellismx_duo_layout is not None:
+            duo_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            gpus = tuple(context.gpus or ())
+            gpu_hosts = {
+                host
+                for gpu in gpus
+                if (host := getattr(gpu, "host", None)) is not None
+            }
+            is_roce = is_dcp_roce_topology(
+                spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
+                roce_ring=self.roce_ring,
+                roce_chain=self.roce_chain,
+            )
+            is_discrete_sm120 = (
+                not gpus
+                or all(
+                    gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+                    for gpu in gpus
+                )
+            )
+            validate_trellismx_duo_layout(
+                trellismx_duo_layout=self.trellismx_duo_layout,
+                world_size=duo_world,
+                trellismx=_trellismx_sidecar_bytes(context.checkpoint) is not None,
+                is_exl3=_is_exl3_checkpoint(context.checkpoint),
+                is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
+                is_roce=is_roce,
+                is_discrete_sm120=is_discrete_sm120,
+                tiered_offload=self.tiered_moe_offload.enabled,
+                allow_tp1=self._is_unified_offload_export(context),
+                lcm_shards=getattr(context, "lcm_shards", None),
+                row_shard_prefill=self.row_shard_prefill,
+                row_shard_attention=self.row_shard_attention,
+                prefill_chunk_size=self.prefill_chunk,
+                error_cls=UsageError,
+            )
         if _preencoded_mxfp4_csf(context.checkpoint):
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
@@ -793,7 +876,8 @@ class DeepSeek41Parameters(RecipeParameters):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
             # unified-memory GPUs (>16 GiB), tight integrated preparation zeroes that 1 GiB
-            # growth reserve while host_memory retains the 8 GiB OS headroom, checkpoint and
+            # growth reserve (and caps integrated host headroom at 2 GiB during tuning and
+            # forward compilation on >64 GiB TP=2 resident TrellisMX), checkpoint and
             # sidecar page cache is dropped after load, and plan.reserve_bytes still adds on top.
             return 0
         if (
@@ -906,8 +990,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
         policy = self.resolve_policy(context) if context.world_size is not None else None
-        if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
-            weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
+        if exl3_estimate is None and policy is not None:
+            offload_credit = policy.memory.planner_host_offload_credit(
+                context.world_size,
+                per_rank_checkpoint_only=self.trellismx_duo_layout is not None,
+            )
+            if offload_credit:
+                weights_bytes = max(0, weights_bytes - offload_credit)
         if self.shard_embed_tokens and context.world_size is not None:
             # The base checkpoint estimate already divides total bytes by TP; EXL3 counts a full table.
             vocab = TEXT_GEOMETRY["vocab_size"]
@@ -962,6 +1051,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.engram_presharded is not None:
+            from hashlib import file_digest
+
+            engram_manifest = Path(self.engram_presharded).expanduser()
+            if not engram_manifest.is_file():
+                raise UsageError(f"--engram-presharded file does not exist: {engram_manifest}")
+            try:
+                with engram_manifest.open("rb") as manifest_file:
+                    engram_digest = file_digest(manifest_file, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --engram-presharded file {engram_manifest}: {exc}") from exc
+            entries.append(("deepseek41.engram_presharded_sha256", ParameterScope.TARGET_WEIGHT, engram_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
