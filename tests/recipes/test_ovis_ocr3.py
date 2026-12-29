@@ -378,16 +378,21 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
     with pytest.raises(ValueError, match="contiguous torch.float8_e4m3fn q_out"):
         ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_bf16, k_fp8, v_fp8)
 
-    # validate_fp8_vision_attn_support rejects non-SM120 GPUs and missing FlashInfer symbols.
-    for cap in ((12, 1), (10, 3), (9, 0)):
+    # validate_fp8_vision_attn_support admits SM120/SM121 and rejects unsupported GPUs or missing symbols.
+    for cap in ((10, 3), (9, 0), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", SimpleNamespace())
-    with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+    fake_fmha = SimpleNamespace(compile_sm120_fmha_fp8_ragged_kernel=lambda *a, **k: None)
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", fake_fmha)
         ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
+
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", SimpleNamespace())
+        with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+            ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
 
     # precompile_all compiles both pos_cols=1 and pos_cols=3 for FP8 Q + FP8 KV and threads eps.
     qk_calls: list[tuple] = []

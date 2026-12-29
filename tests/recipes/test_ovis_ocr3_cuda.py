@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 CUDA parity, reduced-grid cooperative clamping, and prepared-module tests for OvisOCR3."""
+"""SM120/SM121 CUDA parity, reduced-grid cooperative clamping, and prepared-module tests for OvisOCR3."""
 
 from __future__ import annotations
 
@@ -614,15 +614,16 @@ def test_ovis_ocr3_single_layer_tight_parity(active_layer: int):
         torch.testing.assert_close(v_run[fi].float(), ref_v[fi].float(), atol=1e-2, rtol=1e-2)
 
 
-def test_ovis_ocr3_megakernel_torch_compile_fullgraph():
-    """Verify fullgraph=True compilation with default Inductor backend succeeds with zero graph breaks."""
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8-fp8kv"])
+def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
+    """Compare eager and fullgraph Inductor decode using the same weights and KV history."""
     device = torch.device("cuda", 0)
     batch_size = 1
     problem = _make_synthetic_problem(
         device,
         batch_size=batch_size,
-        is_mxfp8=True,
-        kv_fp8=True,
+        is_mxfp8=quantized,
+        kv_fp8=quantized,
         history_lens=(133,),
         fresh_flags=(False,),
     )
@@ -693,8 +694,6 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     cu = torch.tensor([0, 128, seq_len], dtype=torch.int32, device=device)
 
     ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
-    ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
-    torch.cuda.synchronize(device)
 
     # Independent PyTorch reference on 12 heads x D=64 with 2D RoPE over [0:128], [128:256].
     q_r, k_r, v_r = qkv.view(seq_len, 3, 12, 64).unbind(dim=1)
@@ -721,6 +720,21 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     torch.testing.assert_close(k_fp8.float(), k_fp8_ref.float(), atol=1e-1, rtol=5e-2)
     torch.testing.assert_close(v_fp8.float(), v_fp8_ref.float(), atol=1e-1, rtol=5e-2)
 
+    # Non-float32 cos/sin must fail closed with ValueError (preventing 2x OOB reads).
+    with pytest.raises(ValueError, match="contiguous float32 cos"):
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos.to(torch.bfloat16), sin, q_fp8, k_fp8, v_fp8)
+    with pytest.raises(ValueError, match="contiguous float32 sin"):
+        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
+
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        out.fill_(float("nan"))
+        with pytest.raises(ValueError, match="requires SM120"):
+            ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
+        assert torch.isnan(out).all()
+        return
+
+    ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
+    torch.cuda.synchronize(device)
     out_ref = torch.empty((seq_len, 12, 64), dtype=torch.float32, device=device)
     for start, end in ((0, 128), (128, seq_len)):
         qs = q_rot[start:end].transpose(0, 1)
@@ -731,12 +745,6 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     cos_sim = F.cosine_similarity(out.float().flatten(), out_ref.flatten(), dim=0).item()
     assert cos_sim >= 0.998, f"FP8 vision attention cosine similarity too low: {cos_sim:.6f}"
     torch.testing.assert_close(out.float(), out_ref, atol=7e-2, rtol=7e-2)
-
-    # Non-float32 cos/sin must fail closed with ValueError (preventing 2x OOB reads).
-    with pytest.raises(ValueError, match="contiguous float32 cos"):
-        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos.to(torch.bfloat16), sin, q_fp8, k_fp8, v_fp8)
-    with pytest.raises(ValueError, match="contiguous float32 sin"):
-        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
 
 
 def test_ovis_ocr3_vision_pos_and_rope2d():
@@ -1039,10 +1047,13 @@ def test_ovis_ocr3_attn_output_gate_and_mxfp8():
     assert (sm_out != 0).all()
 
 
-@pytest.mark.parametrize(("mxfp8_vit", "use_fp8_attn"), [(False, False), (True, True)])
+@pytest.mark.parametrize(("mxfp8_vit", "use_fp8_attn"), [(False, False), (True, False), (True, True)])
 def test_ovis_ocr3_prepared_vision_module_end_to_end(mxfp8_vit: bool, use_fp8_attn: bool):
-    """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger on SM120."""
+    """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger."""
     device = torch.device("cuda", 0)
+    if use_fp8_attn and torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("FP8 vision attention requires SM120")
+
     gen = torch.Generator(device=device).manual_seed(4010 + int(mxfp8_vit))
     cap = 512
 
@@ -1327,3 +1338,70 @@ def test_ovis_ocr3_prepared_decoder_prefill_and_decode_parity():
         assert cos_h >= 0.999, f"B=1 megakernel vs B=2 decode hidden cosine too low: {cos_h:.6f}"
         assert cos_l >= 0.999, f"B=1 megakernel vs B=2 decode logits cosine too low: {cos_l:.6f}"
         assert int(logits_d1[0].argmax().item()) == int(logits_d2[0].argmax().item())
+
+
+def test_ovis_ocr3_vision_sm120_fp8_attn_cuda_graph_replay():
+    """Verify multi-sequence OvisOCR3 FP8 ViT attention CUDA Graph replay on SM120/SM121."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121 FP8 ragged FMHA requires compute capability 12.0 or 12.1")
+
+    ovis_ck.precompile_all(device, include_vision=True, include_mxfp8=True, include_fp8_vit=True)
+    seq_lens = (128, 192, 192)
+    cap = sum(seq_lens)
+    cu = torch.tensor([0, 128, 320, 512], dtype=torch.int32, device=device)
+
+    def make_inputs(seed: int):
+        gen = torch.Generator(device=device).manual_seed(seed)
+        qkv = (torch.randn((cap, 3 * 768), generator=gen, device=device, dtype=torch.float32) * 0.8).to(torch.bfloat16)
+        angles = torch.randn((cap, 32), generator=gen, device=device, dtype=torch.float32)
+        return qkv, torch.cos(angles).contiguous(), torch.sin(angles).contiguous()
+
+    qkv, cos, sin = make_inputs(2201)
+    q_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    k_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    v_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    out = torch.full((cap, 12, 64), float("nan"), dtype=torch.bfloat16, device=device)
+
+    def run():
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
+        ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, max(seq_lens))
+
+    run()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+
+    out.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    torch.cuda.synchronize(device)
+
+    qkv2, cos2, sin2 = make_inputs(2202)
+    qkv.copy_(qkv2)
+    cos.copy_(cos2)
+    sin.copy_(sin2)
+    out.fill_(float("nan"))
+    torch.cuda.synchronize(device)
+
+    alloc_before = torch.cuda.memory_stats(device).get("allocation.all.allocated", 0)
+    mem_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.cuda.memory_stats(device).get("allocation.all.allocated", 0) == alloc_before
+    assert torch.cuda.memory_allocated(device) == mem_before
+    assert torch.isfinite(out).all()
+
+    offset = 0
+    for seq_len in seq_lens:
+        end = offset + seq_len
+        q_ref = (q_fp8[offset:end].float() / ovis_ck.VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        k_ref = (k_fp8[offset:end].float() / ovis_ck.VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        v_ref = (v_fp8[offset:end].float() / ovis_ck.VISION_FP8_V_SCALE).transpose(0, 1).unsqueeze(0)
+        ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=False)[0].transpose(0, 1)
+        cos_sim = F.cosine_similarity(out[offset:end].float().flatten(), ref.flatten(), dim=0).item()
+        max_diff = (out[offset:end].float() - ref).abs().max().item()
+        assert cos_sim > 0.999, f"slice [{offset}:{end}]: cosine={cos_sim}, max_diff={max_diff}"
+        assert max_diff < 0.12, f"slice [{offset}:{end}]: max_diff={max_diff}"
+        offset = end

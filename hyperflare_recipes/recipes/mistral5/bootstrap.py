@@ -118,6 +118,7 @@ from .decoder import (
     Mistral5Metadata,
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
+    decoder_indexer_q_scratch_flags,
     decoder_needs_tiered_prefill_acc,
     decoder_weights_have_mxfp8_inputs,
     decoder_weights_have_tiered_moe,
@@ -537,19 +538,6 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def mtp_local_window(self) -> int | None:
         return self.parameters.localspark.mtp_local_window
-
-    @property
-    def speculative_widths(self) -> tuple[int, ...]:
-        base = super().speculative_widths
-        if (
-            self.parameters.speculation is not None
-            and self.parameters.speculation.adaptive
-            and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
-            and 3 not in base
-        ):
-            return tuple(sorted((*base, 3)))
-        return base
 
     @property
     def lm_head_quantization(self) -> str | None:
@@ -1811,6 +1799,14 @@ class _SpeculativeContext:
             session=session,
             device=device,
         )
+        verify_idx_mx, verify_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_verify_tokens,
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         self.shared_verify_scratch = DecoderScratch.allocate(
             max_verify_tokens,
@@ -1826,6 +1822,8 @@ class _SpeculativeContext:
             allocate_intermediate=not verify_all_fused,
             include_mxfp8_gdp_gated=verify_gdp_mx,
             include_bf16_gdp_gated=verify_gdp_bf16,
+            include_mxfp8_indexer_q=verify_idx_mx,
+            include_bf16_indexer_q=verify_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=has_tiered_moe,
             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
@@ -2912,6 +2910,13 @@ def _configure_tiered_moe(
     """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
     model_cfg: Mistral5Config = manifest.config
     include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    if (config.tiered_moe_offload.enabled or config.tiered_moe_offload.extents_dir is not None) and bool(
+        model_cfg.pruned_expert_hidden_dims
+    ):
+        raise ValueError(
+            "Tiered MoE offload (--enable-offload / --offload-extents-dir) does not support "
+            "pruned heterogeneous-width Mistral 5 checkpoints"
+        )
     num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
     max_decode_tokens = max(
         max(config.batch_capacities, default=1),
@@ -3565,6 +3570,14 @@ def _prepare_rank_body(
             session=session,
             device=device,
         )
+        prefill_idx_mx, prefill_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_shared_tokens,
+            max_shared_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_logit_rows = max(1, config.packed_prefill_max_batch, config.mixed_max_samples)
         shared_full_logit_rows = max(
             1,
@@ -3587,6 +3600,8 @@ def _prepare_rank_body(
             allocate_intermediate=not prefill_all_fused,
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
+            include_mxfp8_indexer_q=prefill_idx_mx,
+            include_bf16_indexer_q=prefill_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=tiered.enabled,
             allocate_tiered_prefill_acc=tiered.enabled,

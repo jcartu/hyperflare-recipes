@@ -392,15 +392,14 @@ def _tether_identity(config, draft_config):
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
               tether_identity=None):
-    sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-               for path in sorted(Path(__file__).parent.glob("*.py"))}
-    components = Path(__file__).parents[2] / "components"
-    sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
-                    for path in sorted(components.glob("*.py"))})
+    """Namespace in-memory and persistent Helios/Selene prefix caches; bump `"contract"` if a recipe or
+    component change alters KV or continuation-state semantics under unchanged checkpoint and config inputs."""
     geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
              "headers": manifest.headers_sha256,
-             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+             "config": manifest.metadata_sha256["config.json"],
+             "contract": "qwen38.graph-inputs.v1",
+             "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:

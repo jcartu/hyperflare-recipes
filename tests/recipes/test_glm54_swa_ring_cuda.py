@@ -131,6 +131,9 @@ def test_glm54_spec_ring_batched_rejects_invalid_layout_before_empty_launch():
 def _ring_stack(rings):
     stack = object.__new__(glm54_stack.PreparedGlm54Stack)
     stack.device = rings[0].device
+    stack.mode = "decode"
+    stack.dcp = None
+    stack.dcp_size = 1
     stack.record_swa, stack.paged_swa = True, False
     stack.loop_start, stack.loop_count = 1, len(rings)
     stack.loop_swa_window = rings[0].shape[1]
@@ -631,7 +634,9 @@ def test_glm54_warmup_and_cycle1_ring_staged_commit_cuda():
             extra_slots,
             num_valid_tokens,
             token_scale,
+            linear_latent_cache=None,
         ):
+            assert linear_latent_cache is None
             flat = extra_cache.view(-1, LATENT_RECORD_BYTES)
             if verify_prior:
                 # Seq 0 started at pos=4, so prior 4 records must be staged at flat[0..3].

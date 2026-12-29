@@ -45,8 +45,13 @@
   reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
-  `--packed-prefill` and `--mixed-prefill` are rejected with circular
-  sliding-window KV; `--native-dense-activations` remains available.
+  `--packed-prefill` batches short text prompts. `--mixed-prefill` combines
+  one text prompt with decode or Assistant verification. Each request stages
+  its own sliding window. Verification commits the entire prompt and only
+  the accepted input prefix for each decode request. Both flags are opt-in;
+  SM120 packed and mixed sliding parity and rollback tests pass, while
+  exported-core serving remains unqualified. Image prompts and
+  prompt scoring use single-request prefill.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.
@@ -66,16 +71,32 @@
   pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
   2,048-token prefill chunks, and `--prompt-logprobs`. Sampling follows the
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
-- **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
-  attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
-  expanded on load. Each continuation stores 39 circular sliding windows of
-  2,048 tokens; the 13 global NoPE layers use 128-token paged KV storage.
+- **Text precision and KV storage:** Target text layers support both
+  `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
+  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
+  `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
+  checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks
+  `lm_head` to `MXFP8` on load (leaving the DFlash2 draft body unchanged);
+  native per-tensor `FP8` `lm_head` checkpoints (such as
+  `original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD` rev `b65c2b7376`,
+  qualified at TP2 on SM121 with FP8 KV, vision, and DFlash2 without
+  `--online-mxfp8`) load directly via `TensorFP8Weight`. Each
+  continuation stores 39 circular sliding windows of 2,048 tokens; the 13
+  global NoPE layers use 128-token paged KV storage.
   `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with
   DFlash2, 851,968 B/page at TP1) or BF16 (100 MiB/row with DFlash2,
-  1,703,936 B/page at TP1).
+  1,703,936 B/page at TP1). When the checkpoint sets
+  `kv_cache_quant_algo="FP8"`, required paired per-layer `k_scale`/`v_scale`
+  tensors are applied in paged KV writes, paged attention, and sliding-window
+  staging/commit (and bypassed under `--kv-cache-dtype bf16`). Two-host TP2
+  SM121 (2× GB10) qualification covers mixed-precision MXFP8/BF16 export
+  (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with `--online-mxfp8`,
+  calibrated FP8 KV, 50-layer MXFP8 vision, 15-token DFlash2 (`--include-no-mtp`),
+  and `--steering-sidecar`, followed by live `flare run` serving.
 - **Multimodal vision (`PATCH_MERGE_IMAGE_PREPARATION` + `BRACKETED_IMAGE_LAYOUT`):**
   Prepares the 50-layer windowed/global vision tower (`MXFP8` attention and
-  `mlp.fc2`, `W4A16_NVFP4` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
+  `mlp.fc2`, `W4A16_NVFP4` or `MXFP8` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
   column permutation, GELU adapter, text-space projection, and weightless
   perception RMSNorm) with on-GPU 32×32 bilinear position-embedding
   interpolation and 32×32-patch window partitioning across capacities
@@ -91,6 +112,23 @@
   supports recipient headers (`self` reasoning, `commentary`/`user` content),
   ATEM tool calls, and `low`, `medium`, `high`, or `xhigh` reasoning effort
   (default `xhigh`).
+- **Runtime steering (`--steering-sidecar PATH`):** Loads a Flare Schema-v2
+  safetensors sidecar (`format = "flare-runtime-steering-v2"`, rank 1..3
+  orthonormal `basis` `[R, 6656]`, scalar or `[R]` `strength` in `[0, 2]`,
+  optional `post_o_proj` `read_basis` `[R, 6656]`; `pre_o_proj` is not
+  implemented) indexed by decoder layer `0..51` and applies
+  `project_subspace_steering` to each active layer's post-MLP block residual
+  output before DFlash2 context capture. Per-request
+  `core_parameters.steering_scale` in `[0.0, 1.0]` defaults to `0.0` (bit-exact
+  passthrough), isolates prefix caches across scales, and hashes the sidecar
+  under `muse_glimmer.steering_sidecar_sha256` (`ParameterScope.TARGET_WEIGHT`)
+  so `--reuse-weights` never mixes unsteered and steered cores. SM120 TP1
+  qualification covers CPU contract/decoder/manifest tests, SM120 CUDA parity,
+  CUDA Graph replay, `torch.compile(fullgraph=True)`, compiled
+  `ignition export`, `--reuse-weights` mismatch/match verification, and live
+  `flare run` serving (`0.0` bit-exact parity, active `0.5`/`1.0` and mixed-scale
+  concurrent batch isolation, prefix-cache isolation, and multimodal vision);
+  two-host TP2 and SM103/SM121 remain tracked in `docs/TODO.txt`.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

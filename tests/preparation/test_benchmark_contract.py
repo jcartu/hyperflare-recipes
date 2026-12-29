@@ -129,6 +129,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedAllReduceAdd": 1,
         "PreparedAllGather": 4,  # DMA, SM-P2P, RoCE, and column-gather declarations
         "PreparedVarlenGather": 1,
+        "PreparedDynamicDcpReconstruct": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
     "components.dense_epilogues": {"PreparedFusedActDown:self.act_plan": 1},
@@ -191,7 +192,6 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "recipes.deepseek41.dcp": {
         "PreparedDCPKVGather:self.plan_no_req": 1,
         "PreparedDCPKVGather:self.plan_req": 1,
-        "_DynamicReconOp": 1,
     },
     "recipes.deepseek41.decoder": {
         "PreparedLayer:self.attn_quantizer_plan": 1,
@@ -208,6 +208,9 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedGlmIndexer:self.expand_plan": 1,
     },
     "recipes.glm53.kda": {"PreparedGlmKDA:self.fused_plan": 1},
+    "recipes.glm54.dcp": {
+        "Glm54DcpHeadExchange:ag_plan": 1,
+    },
     "recipes.glm54.indexer": {
         "PreparedGlm54Indexer:self.key_plan": 1,
         "PreparedGlm54Indexer:self.query_plan": 1,
