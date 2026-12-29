@@ -34,6 +34,7 @@ from .config import (
     ModelConfig,
     row_shard_attention_encoder_layers,
     supports_direct_view_attention,
+    token_embedding_rows,
 )
 from .steering import SteeringSidecar
 from hyperflare_recipes.components.lcm_partitions import (
@@ -409,22 +410,28 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    shard_embed_tokens: bool = False
+
+    @property
+    def replicated_embedding(self) -> bool:
+        """Whether every rank holds the complete global token embedding table."""
+        return not self.shard_embed_tokens
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+             row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
+             tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
         mem = None if policy is None else policy.memory
-        park_embedding = bool(mem is not None and mem.embed_host and host_allocator is not None)
+        park_embedding = bool(not shard_embed_tokens and mem is not None and mem.embed_host and host_allocator is not None)
         park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
-        zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
@@ -437,7 +444,11 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers) as loader:
-            if park_embedding:
+            if shard_embed_tokens:
+                rows = token_embedding_rows(config.text["vocab_size"], shard.world_size, lcm_shards)
+                embedding = loader.load_padded_tensor("embed.weight", rows=(shard.rank * rows, (shard.rank + 1) * rows))
+                norm = loader.load_tensor("norm.weight")
+            elif park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
                         host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
@@ -462,8 +473,14 @@ class ModelWeights:
             if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            auto_zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
             replicated_attention = None
-            if row_shard_attention and shard.world_size > 1 and not zero_rep_attention:
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and not zero_rep_attention
+                and not auto_zero_rep_attention
+            ):
                 encoder_layers = frozenset(row_shard_attention_encoder_layers(config))
                 replicated_attention = {}
                 loaded_layers = []
@@ -490,7 +507,12 @@ class ModelWeights:
             if config.vision is not None and not park_vision:
                 vision = {name: loader.load_tensor(name) for name in loader._sources
                           if name.startswith(("vision.", "aligner.", "image_"))}
-            if row_shard_attention and shard.world_size > 1 and zero_rep_attention:
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and not zero_rep_attention
+                and auto_zero_rep_attention
+            ):
                 replicated_attention = {
                     i: loader.load_replicated_attention_sinks(i)
                     for i in row_shard_attention_encoder_layers(config)
@@ -506,7 +528,7 @@ class ModelWeights:
             )
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, shard_embed_tokens)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -820,7 +842,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return super()._queue_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
     def _validate_padded_source_shape(self, name: str, source) -> None:
-        if name == "head.weight":
+        if name in ("embed.weight", "head.weight"):
             expected = (
                 int(self.config.text["vocab_size"]),
                 int(self.config.text["hidden_size"]),
@@ -1396,7 +1418,13 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    annotate_partition(weights.embedding, replicated)
+    if weights.shard_embed_tokens:
+        rows = token_embedding_rows(vocab_size, shard.world_size, lcm_shards)
+        if tuple(weights.embedding.shape) != (rows, text["hidden_size"]):
+            raise ValueError("embedding does not match the canonical LCM row partition")
+        annotate_partition(weights.embedding, partition_dim0(weights.embedding, lcm_shards, my_shards))
+    else:
+        annotate_partition(weights.embedding, replicated)
     annotate_partition(weights.norm, replicated)
     if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
         annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))

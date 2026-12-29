@@ -6,9 +6,9 @@
 from functools import partial
 
 from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
+from hyperflare_recipes.components.linear import projection_activation_mode
 from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
 
-from .attention import projection_activation_mode
 from .config import PAGE_TOKENS
 from .recipe import RECIPE
 
@@ -20,7 +20,18 @@ def _target_decoder(weights, tables, scratch, metadata, pool, *, compact_logits:
 
 
 class SpeculativePreparation(DFlash2Preparation):
-    def __init__(self, weights, pool, requests, inputs, scratch, *, embedding_runtime, **kwargs):
+    def __init__(
+        self,
+        weights,
+        pool,
+        requests,
+        inputs,
+        scratch,
+        *,
+        embedding_runtime,
+        replicated_convolutions: bool = False,
+        **kwargs,
+    ):
         top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
         draft_head = weights.head if getattr(weights, "draft_head", None) is None else weights.draft_head
         super().__init__(
@@ -39,6 +50,6 @@ class SpeculativePreparation(DFlash2Preparation):
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
             head_activation_mode=projection_activation_mode(draft_head),
-            convolution_runtime=embedding_runtime,
+            convolution_runtime=None if replicated_convolutions else embedding_runtime,
             **kwargs,
         )

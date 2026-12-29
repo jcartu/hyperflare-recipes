@@ -49,7 +49,7 @@ def _make_block_fp8_weight(rows: int, cols: int, device, seed: int):
 def test_glm53_parameters_draft_quantization_defaults_and_validation():
     params = GLM53_RECIPE.parameters
     assert params.draft_quantization.draft_head_quantization is None
-    assert params.draft_quantization.draft_head_choices == ("nvfp4",)
+    assert params.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
     assert params.draft_projection_quantization is None
 
     enabled = replace(

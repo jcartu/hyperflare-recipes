@@ -243,6 +243,11 @@
     memory measurement against default CSF; preparation wiring, native-scale
     memory costs, and CPU tests are complete).
 
+[ ] Qualify DeepSeek V4.1 multi-GPU serving with --shard-embed-tokens and
+    --zero-rep-attention separately and together. Export unified TP3 and TP4
+    cores and compare prefill and decode logits, KV capacity, and throughput
+    against replicated weights in `flare run`. Check offloaded entries with
+    sharded embeddings and without attention gathers.
 [ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps
     before changing shared storage lowering.
@@ -525,6 +530,17 @@
     `ignition export` + live `flare run` serving (`gb10-tp2-202612282027`) are
     verified. Close when isolated exported-core serving (`nvfp4` and `mxfp8`),
     qualification-feature replay tests, and SM120/SM103 runs pass.
+
+[ ] Qualify Muse Glimmer unquantized BF16 DFlash2 assistant and opt-in
+    `--draft-body-quantization nvfp4` (online MSE-NVFP4 dense draft layers and
+    replicated NVFP4 grouped-convolution projections) through isolated
+    single-PR exported-core serving (`ignition export` + live `flare run CORE`)
+    on SM121 and discrete SM120/SM103 GPUs. CPU contract/parameter/loader tests,
+    SM121 CUDA `PreparedGroupedConvolution` `ScratchArena` + `CUDAGraph` parity
+    tests, real-checkpoint TP2 `load_draft` smoke tests, and combined-stack
+    SM121 TP2 `ignition export` + live `flare run` serving are verified. Close
+    when isolated single-PR exported-core serving on SM121 and SM120/SM103
+    passes.
 
 [ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
     Muse Glimmer (`muse_glimmer` / `muse-glimmer-1.5-30b-nvfp4`) at two-host
@@ -933,16 +949,18 @@
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
 
-[ ] Qualify active-SM component wiring (`dense_epilogues`, `megamoe`,
-    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`, and
-    `vocabulary_topk`) under live CUDA Green Context partitions and across
+[ ] Qualify active-SM component and recipe wiring (`dense_epilogues`, `megamoe`,
+    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`,
+    `vocabulary_topk`, `mistral5/decoder.py`, `deepseek41/attention.py`, and
+    `deepseek41/bootstrap.py`) under live CUDA Green Context partitions and across
     SM103, SM120, and multi-GPU TP2 (`test_vocabulary_topk_cuda.py` TP2 cases,
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
-    and exported-core `ignition export` + `flare run` serving), and evaluate
-    whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
-    analogous single-wave SM-relative stage-1 chunk schedule. Close once live
-    Green Context, SM103/SM120, TP2, and
-    exported-core checks pass.
+    and exported-core `ignition export` + `flare run` serving; full Mistral 5
+    and DeepSeek-V4.1 safetensors checkpoints were absent on the GB10 host),
+    and evaluate whether `hyperflare_recipes/components/shortlist_topk.py`
+    benefits from an analogous single-wave SM-relative stage-1 chunk schedule.
+    Close once live Green Context, SM103/SM120, TP2, and exported-core checks
+    pass.
 
 [ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
     `kv_splits` tuning in `hyperflare_recipes/components/tether.py` through Layer-3
@@ -1020,12 +1038,13 @@
     `hyperflare_recipes/recipes/glm54/`,
     `hyperflare_recipes/recipes/minimax_m3/`,
     `hyperflare_recipes/recipes/nemotron_h/`,
-    `hyperflare_recipes/recipes/qwen38/`, and
-    `hyperflare_recipes/recipes/step5/`) through full-checkpoint Layer-3
-    `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
-    SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
-    (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
-    `split_down=True` once open PR `#598` settles). Close once
+    `hyperflare_recipes/recipes/qwen38/`,
+    `hyperflare_recipes/recipes/step5/`, and
+    `hyperflare_recipes/recipes/deepseek41/` standard FFN including
+    `split_down=True`) through full-checkpoint Layer-3 `ignition export` + live
+    `flare run CORE` on GB10 (SM121), discrete SM120, SM103, and multi-GPU
+    TP>1 topologies, and wire remaining unscheduled overlap call sites (such as
+    `ergo_parallax` and row-shard prefill paths). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
 
@@ -1417,3 +1436,20 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     prefill and decode throughput, and KL/accuracy parity against checkpoint
     BF16 dense weights. Close when hardware export, live serving, and parity
     checks pass on SM120 and SM121.
+
+[ ] Run live GPU qualification for the uniform K4 TrellisMX overlay alias
+    (`glm-5.3-flash-trellismx`,
+    `brandonmusic/glm-5.3-flash-tr3-fp8@80cbe535eabbeddfbd567e376a09ac559bcbac75`,
+    schema `trellismx.hf-overlay-release.v1`) via `qualify/glm53_trellismx.py`.
+    Live SM120 qualification has been executed only against the per-expert
+    2.375 bpw QEC overlay alias (`glm-5.3-flash-trellismx-2375-qec`). Close
+    when `qualify/glm53_trellismx.py` passes against the pinned uniform K4
+    release or the alias is removed.
+
+[ ] Consolidate TrellisMX overlay and sidecar-loading conventions across
+    `hyperflare_recipes/components/trellismx_release.py` (declarative
+    `CheckpointOverlay` used by `recipes/glm53/`) and
+    `hyperflare_recipes/recipes/deepseek41/trellismx.py` (recipe-local
+    guarded-import loader). Close once both recipes share a single overlay
+    manifest/validation contract and duplicate sidecar-parsing helpers are
+    removed.

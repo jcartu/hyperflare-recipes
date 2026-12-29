@@ -70,6 +70,7 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         draft_head_quantization: str | None = None,
+        draft_body_quantization: str | None = None,
         vision: bool = False,
         steering_sidecar: str | Path | None = None,
         expected_steering_sha256: str | None = None,
@@ -102,7 +103,7 @@ class ModelWeights:
         if draft_snapshot is not None:
             from .draft_weights import load_draft
             with transient_storage_context(core_storage):
-                draft = load_draft(draft_snapshot, config.draft, device, shard, progress=progress)
+                draft = load_draft(draft_snapshot, config.draft, device, shard, progress=progress, draft_body_quantization=draft_body_quantization)
         with transient_storage_context(core_storage), GlimmerLoader(
             manifest, device, prefixes=(PREFIX + ".", "lm_head."), progress=progress
         ) as loader:
