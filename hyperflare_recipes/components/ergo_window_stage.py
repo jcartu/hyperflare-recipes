@@ -6,21 +6,32 @@
 import contextlib
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 import triton
 import triton.language as tl
+
+from ._cuda_device import _has_cuda_device, unwrap_functional_tensor
 
 
 _BLOCK_T = 4
 
 
 def _launch_device_context(tensor: torch.Tensor):
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import is_fake
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
     device = tensor.device
+    if device.type != "cuda" or not _has_cuda_device(device.index):
+        return contextlib.nullcontext()
     if torch.compiler.is_dynamo_compiling():
         return torch.cuda.device(device)
-    if device.type != "cuda" or isinstance(tensor, FakeTensor) or not torch.cuda.is_available():
-        return contextlib.nullcontext()
-    if device.index is not None and device.index >= torch.cuda.device_count():
+    inner = unwrap_functional_tensor(tensor)
+    if (
+        get_proxy_mode() is not None
+        or detect_fake_mode((inner,)) is not None
+        or is_fake(inner)
+        or getattr(inner, "is_meta", False)
+    ):
         return contextlib.nullcontext()
     return torch.cuda.device(device)
 

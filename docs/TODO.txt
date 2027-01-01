@@ -1688,3 +1688,15 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Qualify `hyperflare_recipes/components/ergo_window_stage.py`
+    (`stage_local_kv_verify`, `stage_paged_tail_kv`, and
+    `commit_local_kv_batched`) on target SM103 (GB300) hardware across all
+    three `ergo_parallax` call sites (`attention.py:343`, `dspark.py:296`,
+    `decoder.py:383`), Layer-3 `ignition export` + live `flare run CORE`,
+    multi-GPU physical `cuda:1` dispatch, and paired end-to-end cold-L2
+    `evict_first` A/B/B/A timings, and record the cross-model inspection
+    outcome for equivalent PyTorch `stage_paged_tail` helpers
+    (`recipes/ergo/dspark.py`, `recipes/inkling2/dspark_state.py`,
+    `components/dflash.py`). Close once SM103 exported-core serving parity
+    and paired timing measurements pass and are recorded.

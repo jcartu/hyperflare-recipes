@@ -467,3 +467,68 @@ def test_interpreted_stage_sentinels_and_exact_bytes(paged, dim):
     assert_staged(outputs, expected)
     for buf, ref in zip(storage, expected, strict=True):
         assert (buf[ref.nbytes:] == 0xA5).all()
+
+
+def test_launch_device_context_guards_dynamo_availability_ordinal_and_wrapped_fake(monkeypatch):
+    """Real eager CUDA execution and in-range Dynamo compilation scope launches; fake/unavailable/OOB ordinals use nullcontext."""
+    import contextlib
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    entered: list[torch.device] = []
+
+    @contextlib.contextmanager
+    def record_device(dev):
+        entered.append(dev)
+        yield
+
+    def forbid_device(dev):
+        raise AssertionError(f"torch.cuda.device({dev}) must not be entered")
+
+    target = torch.device("cuda", 1)
+    with FakeTensorMode():
+        fake_c1 = torch.empty((4,), dtype=torch.bfloat16, device=target)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", record_device)
+
+    # Non-CUDA tensor skips torch.cuda.device.
+    with stage._launch_device_context(torch.empty((4,), dtype=torch.bfloat16, device="cpu")):
+        pass
+    assert entered == []
+
+    # Concrete CUDA tensor enters torch.cuda.device(target) when available and in range.
+    class _ConcreteCudaStub:
+        device = target
+        is_meta = False
+
+    with stage._launch_device_context(_ConcreteCudaStub()):
+        pass
+    assert entered == [target]
+
+    # Escaped FakeTensor and FunctionalTensor-wrapped FakeTensor skip torch.cuda.device outside Dynamo.
+    monkeypatch.setattr(torch.cuda, "device", forbid_device)
+    with stage._launch_device_context(fake_c1):
+        pass
+    with FunctionalTensorMode():
+        wrapped = FunctionalTensor.to_functional(fake_c1)
+        with stage._launch_device_context(wrapped):
+            pass
+
+    # Under Dynamo: unavailable CUDA and out-of-range ordinals skip torch.cuda.device,
+    # while an in-range ordinal enters torch.cuda.device(target).
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with stage._launch_device_context(fake_c1):
+        pass
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with stage._launch_device_context(fake_c1):
+        pass
+
+    entered.clear()
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", record_device)
+    with stage._launch_device_context(fake_c1):
+        assert entered == [target]
+    assert entered == [target]
